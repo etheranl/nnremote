@@ -1,0 +1,19 @@
+[package]
+name = "nn-win"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "NNRemote Windows native Host & Controller GUI application"
+
+[[bin]]
+name = "NNRemote"
+path = "src/main.rs"
+
+[dependencies]
+bytes.workspace = true
+iroh.workspace = true
+nn-core = { path = "../../crates/nn-core" }
+nn-win-platform = { path = "nn-win-platform" }
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

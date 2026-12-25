@@ -1,0 +1,145 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 450" width="880" height="450" role="img" aria-label="NNRemote 与 RustDesk、网易UU远程、Moonlight 性能与规格对比图">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#070B16"/>
+      <stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+    <linearGradient id="gCyan" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0284C7"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+    <linearGradient id="gGreen" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#059669"/>
+      <stop offset="100%" stop-color="#34D399"/>
+    </linearGradient>
+    <linearGradient id="gAmber" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#B45309"/>
+      <stop offset="100%" stop-color="#F59E0B"/>
+    </linearGradient>
+    <linearGradient id="gViolet" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#6D28D9"/>
+      <stop offset="100%" stop-color="#A78BFA"/>
+    </linearGradient>
+    <linearGradient id="gRose" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#BE123C"/>
+      <stop offset="100%" stop-color="#FB7185"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="880" height="450" rx="16" fill="url(#bg)" stroke="#1E293B" stroke-width="1.5"/>
+
+  <!-- 标题 -->
+  <text x="24" y="34" fill="#F8FAFC" font-family="-apple-system,PingFang SC,Microsoft YaHei,sans-serif" font-size="18" font-weight="700">硬核性能横评：NNRemote vs 主流远控软件</text>
+  <text x="24" y="53" fill="#94A3B8" font-family="-apple-system,PingFang SC,Microsoft YaHei,sans-serif" font-size="11.5">从安装包轻量度、免费版最高画质帧率、弱网抗丢包机制与输入/多窗口效率四维度直观对比</text>
+
+  <!-- 面板 1（左上）：macOS 安装包体量 -->
+  <rect x="24" y="66" width="408" height="174" rx="12" fill="#0D1527" stroke="#1E293B"/>
+  <text x="40" y="90" fill="#F8FAFC" font-family="-apple-system,PingFang SC,Microsoft YaHei,sans-serif" font-size="13.5" font-weight="700">安装包体量对比（macOS 压缩包）</text>
+  <text x="40" y="106" fill="#94A3B8" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.5">越轻巧 = 启动越快、后台内存占用越低（柱条越短越好）</text>
+
+  <text x="40" y="131" fill="#38BDF8" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.5" font-weight="700">NNRemote</text>
+  <rect x="122" y="120" width="292" height="14" rx="7" fill="#1E293B"/>
+  <rect x="122" y="120" width="18" height="14" rx="7" fill="url(#gCyan)"/>
+  <text x="148" y="131" fill="#38BDF8" font-family="-apple-system,PingFang SC,monospace" font-size="11" font-weight="700">6.8 MB（轻巧 16.6 倍！）</text>
+
+  <text x="40" y="159" fill="#CBD5E1" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.5" font-weight="600">RustDesk</text>
+  <rect x="122" y="148" width="292" height="14" rx="7" fill="#1E293B"/>
+  <rect x="122" y="148" width="74" height="14" rx="7" fill="url(#gAmber)"/>
+  <text x="204" y="159" fill="#F59E0B" font-family="ui-monospace,PingFang SC,sans-serif" font-size="11">约 30 MB（Flutter）</text>
+
+  <text x="40" y="187" fill="#CBD5E1" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.5" font-weight="600">Moonlight</text>
+  <rect x="122" y="176" width="292" height="14" rx="7" fill="#1E293B"/>
+  <rect x="122" y="176" width="184" height="14" rx="7" fill="url(#gViolet)"/>
+  <text x="314" y="187" fill="#A78BFA" font-family="ui-monospace,PingFang SC,sans-serif" font-size="11">约 75 MB（Qt）</text>
+
+  <text x="40" y="215" fill="#CBD5E1" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.5" font-weight="600">网易 UU 远程</text>
+  <rect x="122" y="204" width="292" height="14" rx="7" fill="#1E293B"/>
+  <rect x="122" y="204" width="276" height="14" rx="7" fill="url(#gRose)"/>
+  <text x="390" y="215" text-anchor="end" fill="#FFE4E6" font-family="ui-monospace,PingFang SC,sans-serif" font-size="10.5" font-weight="700">约 113 MB</text>
+
+  <!-- 面板 2（右上）：免费版最高画质与帧率 -->
+  <rect x="448" y="66" width="408" height="174" rx="12" fill="#0D1527" stroke="#1E293B"/>
+  <text x="464" y="90" fill="#F8FAFC" font-family="-apple-system,PingFang SC,Microsoft YaHei,sans-serif" font-size="13.5" font-weight="700">免费版最高帧率与画质上限</text>
+  <text x="464" y="106" fill="#94A3B8" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.5">不花一分钱能直接用到的最高流畅度与清晰度（越长越好）</text>
+
+  <text x="464" y="131" fill="#34D399" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.5" font-weight="700">NNRemote</text>
+  <rect x="546" y="120" width="292" height="14" rx="7" fill="#1E293B"/>
+  <rect x="546" y="120" width="292" height="14" rx="7" fill="url(#gGreen)"/>
+  <text x="830" y="131" text-anchor="end" fill="#042F2E" font-family="-apple-system,PingFang SC,monospace" font-size="10.5" font-weight="700">4K · 120 fps（内外网均免费）</text>
+
+  <text x="464" y="159" fill="#CBD5E1" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.5" font-weight="600">Moonlight</text>
+  <rect x="546" y="148" width="292" height="14" rx="7" fill="#1E293B"/>
+  <rect x="546" y="148" width="292" height="14" rx="7" fill="url(#gViolet)"/>
+  <text x="830" y="159" text-anchor="end" fill="#F5F3FF" font-family="-apple-system,PingFang SC,monospace" font-size="10.5" font-weight="700">4K · 120 fps（仅限局域网）</text>
+
+  <text x="464" y="187" fill="#CBD5E1" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.5" font-weight="600">RustDesk</text>
+  <rect x="546" y="176" width="292" height="14" rx="7" fill="#1E293B"/>
+  <rect x="546" y="176" width="146" height="14" rx="7" fill="url(#gAmber)"/>
+  <text x="700" y="187" fill="#F59E0B" font-family="ui-monospace,PingFang SC,sans-serif" font-size="10.5" font-weight="600">4K · 60 fps</text>
+
+  <text x="464" y="215" fill="#CBD5E1" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.5" font-weight="600">网易 UU 远程</text>
+  <rect x="546" y="204" width="292" height="14" rx="7" fill="#1E293B"/>
+  <rect x="546" y="204" width="73" height="14" rx="7" fill="url(#gRose)"/>
+  <text x="627" y="215" fill="#FB7185" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.5" font-weight="600">1080p · 30 fps（4K 需会员）</text>
+
+  <!-- 面板 3（左下）：弱网抗卡顿引擎 -->
+  <rect x="24" y="252" width="408" height="164" rx="12" fill="#0D1527" stroke="#1E293B"/>
+  <text x="40" y="276" fill="#F8FAFC" font-family="-apple-system,PingFang SC,Microsoft YaHei,sans-serif" font-size="13.5" font-weight="700">弱 Wi-Fi / 5G 抗卡顿与丢包恢复机制</text>
+  <text x="40" y="292" fill="#94A3B8" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.5">网络波动掉包时，各款软件如何保持画面不卡死、不花屏</text>
+
+  <g font-family="-apple-system,PingFang SC,Microsoft YaHei,sans-serif" font-size="10.8">
+    <rect x="40" y="303" width="376" height="24" rx="6" fill="#0C243D" stroke="#38BDF8" stroke-opacity="0.45"/>
+    <text x="50" y="319" fill="#38BDF8" font-weight="700">NNRemote</text>
+    <text x="128" y="319" fill="#E2E8F0">0-RTT RS-FEC（5% 丢包 99% 直出）+ 250ms ABR</text>
+
+    <rect x="40" y="331" width="376" height="24" rx="6" fill="#141C2F"/>
+    <text x="50" y="347" fill="#FB7185" font-weight="700">UU 远程</text>
+    <text x="128" y="347" fill="#94A3B8">私有 UDP 协议 + 官方商业中继（不可自建）</text>
+
+    <rect x="40" y="359" width="376" height="24" rx="6" fill="#141C2F"/>
+    <text x="50" y="375" fill="#A78BFA" font-weight="700">Moonlight</text>
+    <text x="128" y="375" fill="#94A3B8">偏重局域网高带宽 FEC · 无内置公网穿透/中继</text>
+
+    <rect x="40" y="387" width="376" height="24" rx="6" fill="#141C2F"/>
+    <text x="50" y="403" fill="#F59E0B" font-weight="700">RustDesk</text>
+    <text x="128" y="403" fill="#94A3B8">拥塞时降帧/降码率 · 无应用层 0-RTT RS-FEC</text>
+  </g>
+
+  <!-- 面板 4（右下）：输入通道与多任务效率 -->
+  <rect x="448" y="252" width="408" height="164" rx="12" fill="#0D1527" stroke="#1E293B"/>
+  <text x="464" y="276" fill="#F8FAFC" font-family="-apple-system,PingFang SC,Microsoft YaHei,sans-serif" font-size="13.5" font-weight="700">键鼠响应通道与多任务效率对照</text>
+  <text x="464" y="292" fill="#94A3B8" font-family="-apple-system,PingFang SC,sans-serif" font-size="10.5">底层输入通道隔离、单应用独立窗口与网络自由度</text>
+
+  <g font-family="-apple-system,PingFang SC,sans-serif" font-size="10.5" font-weight="700" fill="#64748B">
+    <text x="464" y="313">软件</text>
+    <text x="546" y="313">键鼠通道</text>
+    <text x="670" y="313">单应用窗口</text>
+    <text x="760" y="313">网络自由度</text>
+  </g>
+  <line x1="464" y1="319" x2="840" y2="319" stroke="#1E293B"/>
+
+  <g font-family="-apple-system,PingFang SC,Microsoft YaHei,sans-serif" font-size="10.8">
+    <rect x="458" y="324" width="388" height="22" rx="5" fill="#062B22" fill-opacity="0.7"/>
+    <text x="464" y="339" fill="#34D399" font-weight="700">NNRemote</text>
+    <text x="546" y="339" fill="#A7F3D0">0.41 µs 专道直发</text>
+    <text x="670" y="339" fill="#34D399" font-weight="600">原生独立窗</text>
+    <text x="760" y="339" fill="#38BDF8" font-weight="600">三网全自控</text>
+
+    <text x="464" y="362" fill="#F59E0B" font-weight="600">RustDesk</text>
+    <text x="546" y="362" fill="#94A3B8">TCP/UDP + Flutter</text>
+    <text x="670" y="362" fill="#64748B">仅整屏</text>
+    <text x="760" y="362" fill="#94A3B8">可自建中继</text>
+
+    <text x="464" y="384" fill="#FB7185" font-weight="600">UU 远程</text>
+    <text x="546" y="384" fill="#94A3B8">商业私有 UDP</text>
+    <text x="670" y="384" fill="#94A3B8">悬浮小窗</text>
+    <text x="760" y="384" fill="#FB7185">仅官方云</text>
+
+    <text x="464" y="406" fill="#A78BFA" font-weight="600">Moonlight</text>
+    <text x="546" y="406" fill="#94A3B8">RTSP / UDP</text>
+    <text x="670" y="406" fill="#64748B">仅整屏</text>
+    <text x="760" y="406" fill="#94A3B8">仅局域网</text>
+  </g>
+
+  <text x="440" y="438" text-anchor="middle" fill="#64748B" font-family="-apple-system,PingFang SC,sans-serif" font-size="10">注：NNRemote 数据来自 Release 实测（nn-cli 与 macOS arm64 打包产物）；竞品数据来自各软件公开 macOS 安装包与免费版规格。</text>
+</svg>

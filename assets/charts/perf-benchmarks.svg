@@ -1,0 +1,126 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 420" width="880" height="420" role="img" aria-label="NNRemote Speed &amp; Smoothness Benchmarks">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#070B16"/>
+      <stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+    <linearGradient id="cyanGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0284C7"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+    <linearGradient id="emeraldGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#059669"/>
+      <stop offset="100%" stop-color="#34D399"/>
+    </linearGradient>
+    <linearGradient id="amberGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#B45309"/>
+      <stop offset="100%" stop-color="#F59E0B"/>
+    </linearGradient>
+    <linearGradient id="barCyanV" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#0284C7"/>
+    </linearGradient>
+    <linearGradient id="barSlateV" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#64748B"/>
+      <stop offset="100%" stop-color="#334155"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="880" height="420" rx="16" fill="url(#bg)" stroke="#1E293B" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="24" y="36" fill="#F8FAFC" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Inter,sans-serif" font-size="18" font-weight="700">Why NNRemote Feels Instant — Real Measured Speed</text>
+  <text x="24" y="56" fill="#94A3B8" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Inter,sans-serif" font-size="11.5">Reproducible benchmarks from release build (nn-cli bench-perf · bench-d3 · bench-fec)</text>
+  <rect x="706" y="18" width="150" height="26" rx="13" fill="#0C243D" stroke="#38BDF8" stroke-opacity="0.45"/>
+  <text x="781" y="35" text-anchor="middle" fill="#38BDF8" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Inter,sans-serif" font-size="11" font-weight="600">QUIC + BBR3 + FEC</text>
+
+  <!-- Left Panel: Mouse &amp; Keyboard Responsiveness -->
+  <rect x="24" y="72" width="408" height="240" rx="12" fill="#0D1527" stroke="#1E293B"/>
+  <text x="42" y="98" fill="#F8FAFC" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Inter,sans-serif" font-size="14" font-weight="700">Mouse &amp; Keyboard Response</text>
+  <text x="42" y="115" fill="#94A3B8" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Inter,sans-serif" font-size="11">Wait time per input event (shorter bar = snappier feel)</text>
+
+  <!-- Row 1 -->
+  <text x="42" y="146" fill="#CBD5E1" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Inter,sans-serif" font-size="12" font-weight="600">Traditional Remote Apps</text>
+  <text x="414" y="146" text-anchor="end" fill="#F59E0B" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="11.5" font-weight="700">62.90 µs (1×)</text>
+  <rect x="42" y="155" width="372" height="14" rx="7" fill="#1E293B"/>
+  <rect x="42" y="155" width="340" height="14" rx="7" fill="url(#amberGrad)"/>
+  <text x="42" y="181" fill="#64748B" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Inter,sans-serif" font-size="10">JSON RPC + round-trip ACK wait · 15.9k ops/s</text>
+
+  <!-- Row 2 -->
+  <text x="42" y="208" fill="#F8FAFC" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Inter,sans-serif" font-size="12" font-weight="600">NNRemote Fast Mouse</text>
+  <text x="414" y="208" text-anchor="end" fill="#38BDF8" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="11.5" font-weight="700">0.41 µs (153.6×)</text>
+  <rect x="42" y="217" width="372" height="14" rx="7" fill="#1E293B"/>
+  <rect x="42" y="217" width="20" height="14" rx="7" fill="url(#cyanGrad)"/>
+  <text x="70" y="228" fill="#38BDF8" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10.5">QUIC Datagram · 1000Hz smooth cursor</text>
+
+  <!-- Row 3 -->
+  <text x="42" y="262" fill="#F8FAFC" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Inter,sans-serif" font-size="12" font-weight="600">NNRemote Instant Keys &amp; Clicks</text>
+  <text x="414" y="262" text-anchor="end" fill="#34D399" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="11.5" font-weight="700">0.02 µs (4,006×)</text>
+  <rect x="42" y="271" width="372" height="14" rx="7" fill="#1E293B"/>
+  <rect x="42" y="271" width="12" height="14" rx="6" fill="url(#emeraldGrad)"/>
+  <text x="62" y="282" fill="#34D399" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10.5">Priority-120 stream · 10,000/10,000 delivered</text>
+
+  <!-- Right Panel: Smooth Video on Spotty Wi-Fi / 5G -->
+  <rect x="448" y="72" width="408" height="240" rx="12" fill="#0D1527" stroke="#1E293B"/>
+  <text x="466" y="98" fill="#F8FAFC" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Inter,sans-serif" font-size="14" font-weight="700">Smooth Video on Spotty Wi-Fi / 5G</text>
+  <text x="466" y="115" fill="#94A3B8" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Inter,sans-serif" font-size="11">Frames delivered instantly with zero stall (GF(256) RS-FEC)</text>
+
+  <!-- Legend cleanly positioned -->
+  <rect x="466" y="126" width="10" height="10" rx="2" fill="#64748B"/>
+  <text x="481" y="135" fill="#94A3B8" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Inter,sans-serif" font-size="10.5">Without FEC</text>
+  <rect x="562" y="126" width="10" height="10" rx="2" fill="#38BDF8"/>
+  <text x="577" y="135" fill="#38BDF8" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Inter,sans-serif" font-size="10.5">NNRemote Instant Recovery (0-RTT)</text>
+
+  <!-- Gridlines: y=160 is 100%, y=270 is 0%, height=110 -->
+  <line x1="500" y1="160" x2="838" y2="160" stroke="#1E293B" stroke-dasharray="3,3"/>
+  <line x1="500" y1="215" x2="838" y2="215" stroke="#1E293B" stroke-dasharray="3,3"/>
+  <line x1="500" y1="270" x2="838" y2="270" stroke="#334155"/>
+  <text x="493" y="164" text-anchor="end" fill="#64748B" font-family="ui-monospace,monospace" font-size="10">100%</text>
+  <text x="493" y="219" text-anchor="end" fill="#64748B" font-family="ui-monospace,monospace" font-size="10">50%</text>
+  <text x="493" y="274" text-anchor="end" fill="#64748B" font-family="ui-monospace,monospace" font-size="10">0%</text>
+
+  <!-- Group 1: 5% Loss (25% -> 99%) -->
+  <rect x="520" y="242" width="32" height="28" rx="4" fill="url(#barSlateV)"/>
+  <text x="536" y="236" text-anchor="middle" fill="#94A3B8" font-family="ui-monospace,monospace" font-size="10" font-weight="600">25%</text>
+  <rect x="558" y="161" width="32" height="109" rx="4" fill="url(#barCyanV)"/>
+  <text x="574" y="155" text-anchor="middle" fill="#38BDF8" font-family="ui-monospace,monospace" font-size="10.5" font-weight="700">99%</text>
+  <text x="555" y="286" text-anchor="middle" fill="#CBD5E1" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Inter,sans-serif" font-size="11" font-weight="600">5% Loss</text>
+  <text x="555" y="299" text-anchor="middle" fill="#64748B" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Inter,sans-serif" font-size="9.5">Weak Wi-Fi</text>
+
+  <!-- Group 2: 10% Loss (10% -> 96%) -->
+  <rect x="635" y="259" width="32" height="11" rx="4" fill="url(#barSlateV)"/>
+  <text x="651" y="253" text-anchor="middle" fill="#94A3B8" font-family="ui-monospace,monospace" font-size="10" font-weight="600">10%</text>
+  <rect x="673" y="164" width="32" height="106" rx="4" fill="url(#barCyanV)"/>
+  <text x="689" y="158" text-anchor="middle" fill="#38BDF8" font-family="ui-monospace,monospace" font-size="10.5" font-weight="700">96%</text>
+  <text x="670" y="286" text-anchor="middle" fill="#CBD5E1" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Inter,sans-serif" font-size="11" font-weight="600">10% Loss</text>
+  <text x="670" y="299" text-anchor="middle" fill="#64748B" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Inter,sans-serif" font-size="9.5">Crowded 5G</text>
+
+  <!-- Group 3: 4-Packet Burst (0% -> 100%) -->
+  <rect x="750" y="268" width="32" height="2" rx="1" fill="#475569"/>
+  <text x="766" y="261" text-anchor="middle" fill="#94A3B8" font-family="ui-monospace,monospace" font-size="10" font-weight="600">0%</text>
+  <rect x="788" y="160" width="32" height="110" rx="4" fill="url(#emeraldGrad)"/>
+  <text x="804" y="154" text-anchor="middle" fill="#34D399" font-family="ui-monospace,monospace" font-size="10.5" font-weight="700">100%</text>
+  <text x="785" y="286" text-anchor="middle" fill="#CBD5E1" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Inter,sans-serif" font-size="11" font-weight="600">Burst Drop</text>
+  <text x="785" y="299" text-anchor="middle" fill="#64748B" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Inter,sans-serif" font-size="9.5">4 Packets Lost</text>
+
+  <!-- Bottom 4 KPI Cards -->
+  <rect x="24" y="326" width="196" height="74" rx="10" fill="#0D1527" stroke="#1E293B"/>
+  <text x="38" y="347" fill="#94A3B8" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Inter,sans-serif" font-size="10.5" font-weight="600">INSTANT CONNECT</text>
+  <text x="38" y="373" fill="#38BDF8" font-family="ui-monospace,monospace" font-size="21" font-weight="700">5.17 ms</text>
+  <text x="38" y="390" fill="#64748B" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Inter,sans-serif" font-size="10">1-RTT encrypted handshake</text>
+
+  <rect x="236" y="326" width="196" height="74" rx="10" fill="#0D1527" stroke="#1E293B"/>
+  <text x="250" y="347" fill="#94A3B8" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Inter,sans-serif" font-size="10.5" font-weight="600">LAG UNDER FULL VIDEO</text>
+  <text x="250" y="373" fill="#34D399" font-family="ui-monospace,monospace" font-size="21" font-weight="700">0.31 ms</text>
+  <text x="250" y="390" fill="#64748B" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Inter,sans-serif" font-size="10">Median echo · Zero glitches</text>
+
+  <rect x="448" y="326" width="196" height="74" rx="10" fill="#0D1527" stroke="#1E293B"/>
+  <text x="462" y="347" fill="#94A3B8" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Inter,sans-serif" font-size="10.5" font-weight="600">LOSS REPAIR SPEED</text>
+  <text x="462" y="373" fill="#38BDF8" font-family="ui-monospace,monospace" font-size="21" font-weight="700">44.8 µs</text>
+  <text x="462" y="390" fill="#64748B" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Inter,sans-serif" font-size="10">523 MB/s · 0.3 µs on LAN</text>
+
+  <rect x="660" y="326" width="196" height="74" rx="10" fill="#0D1527" stroke="#1E293B"/>
+  <text x="674" y="347" fill="#94A3B8" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Inter,sans-serif" font-size="10.5" font-weight="600">TINY APP SIZE</text>
+  <text x="674" y="373" fill="#A78BFA" font-family="ui-monospace,monospace" font-size="21" font-weight="700">18 MB</text>
+  <text x="674" y="390" fill="#64748B" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Inter,sans-serif" font-size="10">Pure native · Zero bloat</text>
+</svg>

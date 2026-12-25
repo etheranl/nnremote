@@ -1,0 +1,1759 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#F5F5F7" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#161618" media="(prefers-color-scheme: dark)" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <title>NNRemote — Web Viewer</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <link rel="apple-touch-icon" href="/icon-192.png" />
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #F5F5F7;
+      --surface: rgba(255, 255, 255, 0.84);
+      --surface-solid: #FFFFFF;
+      --well: rgba(0, 0, 0, 0.042);
+      --input-bg: #FFFFFF;
+      --border: rgba(0, 0, 0, 0.09);
+      --border-strong: rgba(0, 0, 0, 0.18);
+      --text: #1D1D1F;
+      --muted: #6E6E73;
+      --accent: #007AFF;
+      --accent-hover: #0066D6;
+      --focus-ring: rgba(0, 122, 255, 0.28);
+      --green: #34C759;
+      --red: #FF3B30;
+      --amber: #FF9500;
+      --shadow-card: 0 12px 32px rgba(0, 0, 0, 0.06), 0 1px 2px rgba(0, 0, 0, 0.04);
+      --hud-bg: rgba(250, 250, 252, 0.82);
+      --hud-border: rgba(0, 0, 0, 0.11);
+      --hud-shadow: 0 10px 30px rgba(0, 0, 0, 0.16);
+      --backdrop-scrim: rgba(0, 0, 0, 0.34);
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #161618;
+        --surface: rgba(36, 36, 39, 0.88);
+        --surface-solid: #242427;
+        --well: rgba(255, 255, 255, 0.065);
+        --input-bg: rgba(0, 0, 0, 0.28);
+        --border: rgba(255, 255, 255, 0.11);
+        --border-strong: rgba(255, 255, 255, 0.22);
+        --text: #F5F5F7;
+        --muted: #98989D;
+        --accent: #0A84FF;
+        --accent-hover: #2E95FF;
+        --focus-ring: rgba(10, 132, 255, 0.36);
+        --green: #30D158;
+        --red: #FF453A;
+        --amber: #FF9F0A;
+        --shadow-card: 0 18px 44px rgba(0, 0, 0, 0.42);
+        --hud-bg: rgba(28, 28, 31, 0.82);
+        --hud-border: rgba(255, 255, 255, 0.14);
+        --hud-shadow: 0 14px 36px rgba(0, 0, 0, 0.55);
+        --backdrop-scrim: rgba(0, 0, 0, 0.62);
+      }
+    }
+
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    html, body {
+      margin: 0; padding: 0; width: 100%; height: 100%;
+      background: var(--bg); color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "PingFang SC", system-ui, sans-serif;
+      overflow: hidden;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .app {
+      display: flex; flex-direction: column; width: 100%; height: 100%;
+      position: relative;
+    }
+
+    /* Clean landing header (auto-hides during active session so video gets 100% viewport) */
+    header.landing-bar {
+      display: flex; align-items: center; justify-content: space-between;
+      gap: 12px; padding: 12px 20px;
+      border-bottom: 1px solid var(--border);
+      background: var(--surface);
+      backdrop-filter: blur(20px) saturate(160%);
+      -webkit-backdrop-filter: blur(20px) saturate(160%);
+      z-index: 20;
+    }
+    body.in-session header.landing-bar { display: none; }
+
+    .brand {
+      display: flex; align-items: center; gap: 9px;
+      font-weight: 600; font-size: 14.5px; letter-spacing: -0.01em;
+    }
+    .brand img {
+      width: 24px; height: 24px; border-radius: 6px;
+      border: 0.5px solid var(--border);
+    }
+
+    .icon-svg {
+      width: 15px; height: 15px; flex-shrink: 0;
+      stroke: currentColor; fill: none;
+      stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round;
+    }
+
+    button, select, input, textarea {
+      font: inherit; color: var(--text);
+      background: var(--surface-solid);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 7px 12px;
+      font-size: 13px;
+      outline: none;
+      transition: border-color 0.15s ease, background 0.15s ease, box-shadow 0.15s ease;
+    }
+    button {
+      cursor: pointer; font-weight: 500;
+      display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+      white-space: nowrap;
+    }
+    button:hover { border-color: var(--border-strong); background: var(--well); }
+    button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-visible {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 3px var(--focus-ring);
+    }
+    button.primary {
+      background: var(--accent); border-color: transparent; color: #FFFFFF; font-weight: 600;
+    }
+    button.primary:hover { background: var(--accent-hover); border-color: transparent; }
+    button.ghost {
+      background: transparent; border-color: transparent;
+    }
+    button.ghost:hover { background: var(--well); border-color: transparent; }
+    button.danger { color: var(--red); border-color: rgba(255, 59, 48, 0.28); background: rgba(255, 59, 48, 0.08); }
+    button.danger:hover { background: rgba(255, 59, 48, 0.15); border-color: rgba(255, 59, 48, 0.42); }
+    button.active {
+      border-color: var(--accent);
+      background: rgba(0, 122, 255, 0.12);
+      color: var(--accent);
+    }
+
+    main {
+      position: relative; flex: 1; min-height: 0;
+      display: flex; align-items: center; justify-content: center;
+      padding: 20px;
+    }
+    body.in-session main {
+      padding: 0; background: #000000;
+    }
+
+    /* Centered frosted glass landing card */
+    .connect-panel {
+      width: min(460px, 94vw);
+      max-height: 86vh; overflow-y: auto;
+      background: var(--surface);
+      backdrop-filter: blur(24px) saturate(160%);
+      -webkit-backdrop-filter: blur(24px) saturate(160%);
+      border: 1px solid var(--border);
+      border-radius: 18px;
+      padding: 24px;
+      box-shadow: var(--shadow-card);
+      display: flex; flex-direction: column; gap: 16px;
+    }
+    .connect-hero {
+      display: flex; align-items: center; gap: 13px;
+    }
+    .connect-hero img {
+      width: 44px; height: 44px; border-radius: 11px;
+      border: 0.5px solid var(--border);
+    }
+    .connect-hero h1 {
+      margin: 0; font-size: 17.5px; font-weight: 600; letter-spacing: -0.015em;
+    }
+    .connect-hero p {
+      margin: 2px 0 0; font-size: 12.5px; color: var(--muted);
+    }
+
+    .field { display: flex; flex-direction: column; gap: 7px; }
+    .field label { font-size: 12px; color: var(--muted); font-weight: 500; }
+
+    .input-row { display: flex; gap: 8px; }
+    .input-well {
+      flex: 1; display: flex; align-items: center; gap: 4px;
+      background: var(--input-bg);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 3px 6px 3px 11px;
+      transition: border-color 0.15s ease, box-shadow 0.15s ease;
+    }
+    .input-well:focus-within {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 3px var(--focus-ring);
+    }
+    .input-well input {
+      flex: 1; min-width: 0; border: none; background: transparent;
+      padding: 5px 0; font-size: 13px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      box-shadow: none !important;
+    }
+    .paste-chip {
+      padding: 4px 8px; font-size: 11.5px; border-radius: 7px;
+      background: var(--well); border: none; color: var(--muted);
+    }
+    .paste-chip:hover { color: var(--text); }
+
+    .qr-actions {
+      display: grid; grid-template-columns: 1fr 1fr; gap: 8px;
+    }
+    .qr-actions button {
+      background: var(--well); border-color: var(--border);
+      font-size: 12.5px; padding: 8px 10px;
+    }
+    @media (max-width: 440px) {
+      .qr-actions { grid-template-columns: 1fr; }
+    }
+
+    .status-msg {
+      font-size: 12.5px; color: var(--amber);
+      padding: 8px 11px; border-radius: 10px;
+      background: rgba(255, 149, 0, 0.10);
+      border: 1px solid rgba(255, 149, 0, 0.24);
+      display: none;
+    }
+    .status-msg:not(:empty) { display: block; }
+
+    .saved-list {
+      display: flex; flex-direction: column;
+      background: var(--well);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      overflow: hidden;
+    }
+    .saved-item {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      padding: 10px 12px;
+      border-bottom: 1px solid var(--border);
+    }
+    .saved-item:last-child { border-bottom: none; }
+    .saved-item .meta { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+    .saved-item .title { font-size: 13px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .saved-item .id { font-size: 11px; color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .saved-item button { padding: 5px 12px; font-size: 12px; border-radius: 8px; }
+
+    details.adv-net {
+      border-top: 1px solid var(--border);
+      padding-top: 12px;
+      margin-top: 2px;
+    }
+    details.adv-net > summary {
+      cursor: pointer; list-style: none;
+      font-size: 12.5px; color: var(--muted);
+      display: flex; align-items: center; justify-content: space-between;
+      user-select: none;
+    }
+    details.adv-net > summary::-webkit-details-marker { display: none; }
+    details.adv-net > summary:hover { color: var(--text); }
+    details.adv-net .adv-body {
+      display: flex; flex-direction: column; gap: 10px;
+      margin-top: 12px;
+    }
+
+    /* Floating Frosted Glass Session HUD Pill */
+    .hud-zone {
+      display: none;
+      position: fixed; top: 0; left: 50%; transform: translateX(-50%);
+      z-index: 30;
+      padding-top: max(10px, env(safe-area-inset-top));
+      pointer-events: none;
+    }
+    body.in-session .hud-zone { display: flex; flex-direction: column; align-items: center; }
+
+    .hud-pill {
+      pointer-events: auto;
+      display: flex; align-items: center; gap: 6px;
+      padding: 5px 8px;
+      border-radius: 999px;
+      background: var(--hud-bg);
+      border: 1px solid var(--hud-border);
+      box-shadow: var(--hud-shadow);
+      backdrop-filter: blur(22px) saturate(180%);
+      -webkit-backdrop-filter: blur(22px) saturate(180%);
+      transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.22s ease;
+      max-width: 96vw;
+    }
+    .hud-zone.collapsed .hud-pill {
+      transform: translateY(calc(-100% - 16px));
+      opacity: 0;
+      pointer-events: none;
+    }
+    .hud-handle {
+      pointer-events: auto;
+      position: fixed; top: max(6px, env(safe-area-inset-top)); left: 50%; transform: translateX(-50%);
+      width: 52px; height: 14px;
+      display: none; align-items: center; justify-content: center;
+      cursor: pointer; z-index: 31;
+    }
+    .hud-handle::after {
+      content: ""; width: 38px; height: 4px; border-radius: 999px;
+      background: rgba(255, 255, 255, 0.55);
+      box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
+    }
+    body.in-session .hud-zone.collapsed + .hud-handle { display: flex; }
+
+    .hud-status {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 0 8px 0 6px;
+      font-size: 12px; color: var(--text);
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+    .status-dot {
+      width: 7px; height: 7px; border-radius: 999px;
+      background: var(--muted); flex-shrink: 0;
+    }
+    .status-dot.live { background: var(--green); }
+    .hud-meta { color: var(--muted); font-size: 11.5px; }
+    .hud-divider {
+      width: 1px; height: 18px; background: var(--border); flex-shrink: 0;
+    }
+    .hud-pill select {
+      border-radius: 999px; padding: 4px 10px; font-size: 12px;
+      max-width: 190px; background: var(--well); border-color: transparent;
+    }
+    #scaleSelect { max-width: 136px; font-variant-numeric: tabular-nums; }
+    #resSelect { max-width: 146px; font-variant-numeric: tabular-nums; }
+    .adv-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+    .adv-check { display: flex; align-items: center; gap: 7px; font-size: 12px; color: var(--text); cursor: pointer; }
+    .adv-check input { width: auto; margin: 0; padding: 0; }
+    .hud-pill button {
+      border-radius: 999px; padding: 5px 10px; font-size: 12px;
+    }
+    .hud-pill button.icon-only { padding: 5px 8px; }
+
+    /* More Popover inside HUD */
+    .more-wrap { position: relative; }
+    .more-menu {
+      display: none; position: absolute; right: 0; top: calc(100% + 8px);
+      min-width: 184px; padding: 6px;
+      border-radius: 13px;
+      background: var(--hud-bg);
+      border: 1px solid var(--hud-border);
+      box-shadow: var(--hud-shadow);
+      backdrop-filter: blur(24px) saturate(180%);
+      -webkit-backdrop-filter: blur(24px) saturate(180%);
+      flex-direction: column; gap: 2px;
+      z-index: 35;
+    }
+    .more-menu.open { display: flex; }
+    .more-menu button {
+      width: 100%; justify-content: flex-start;
+      border-radius: 8px; padding: 7px 10px; font-size: 12.5px;
+      background: transparent; border-color: transparent;
+    }
+    .more-menu button:hover { background: var(--well); }
+    .more-menu button.active { background: rgba(0, 122, 255, 0.14); color: var(--accent); }
+
+    @media (max-width: 640px) {
+      .hud-meta { display: none; }
+      .hud-pill select { max-width: 125px; }
+    }
+
+    /* Remote video stage */
+    .stage-wrap {
+      display: none; position: relative; width: 100%; height: 100%;
+      align-items: center; justify-content: center; touch-action: none; user-select: none;
+    }
+    .stage-wrap.visible { display: flex; }
+    #remoteVideo {
+      width: 100%; height: 100%;
+      object-fit: contain;
+      background: #000000;
+      outline: none;
+    }
+    .hidden-ime {
+      position: fixed; left: -9999px; top: 0; width: 1px; height: 1px; opacity: 0;
+    }
+
+    /* Mobile virtual modifier & hotkey bar */
+    .mobile-bar {
+      display: none;
+      gap: 6px; padding: 7px 10px;
+      background: var(--hud-bg);
+      border-top: 1px solid var(--hud-border);
+      backdrop-filter: blur(20px);
+      overflow-x: auto; white-space: nowrap;
+      padding-bottom: max(7px, env(safe-area-inset-bottom));
+      z-index: 25;
+    }
+    .mobile-bar.visible { display: flex; }
+    .mobile-bar button { padding: 6px 10px; font-size: 12px; flex: 0 0 auto; border-radius: 8px; }
+
+    /* Frosted modal */
+    .modal-backdrop {
+      display: none; position: fixed; inset: 0; background: var(--backdrop-scrim);
+      backdrop-filter: blur(6px);
+      z-index: 40; align-items: center; justify-content: center; padding: 16px;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal {
+      width: min(460px, 94vw);
+      background: var(--surface-solid);
+      border: 1px solid var(--border);
+      border-radius: 16px; padding: 20px;
+      box-shadow: var(--shadow-card);
+      display: flex; flex-direction: column; gap: 12px;
+    }
+    .modal h3 { margin: 0; font-size: 15px; font-weight: 600; }
+    .modal textarea { width: 100%; height: 120px; resize: vertical; background: var(--input-bg); }
+    .modal .row { display: flex; gap: 8px; justify-content: flex-end; }
+  </style>
+</head>
+<body>
+<div class="app">
+  <!-- Clean Landing Top Bar -->
+  <header class="landing-bar">
+    <div class="brand">
+      <img src="/favicon.svg" alt="NNRemote" />
+      <span>NNRemote</span>
+    </div>
+    <select id="langSelect" aria-label="Language">
+      <option value="auto" data-i18n="lang_auto">System Default</option>
+      <option value="en">English</option>
+      <option value="zh-CN">简体中文</option>
+      <option value="ru">Русский</option>
+      <option value="fr">Français</option>
+    </select>
+  </header>
+
+  <!-- Floating Frosted Glass Session HUD -->
+  <div id="hudZone" class="hud-zone">
+    <div class="hud-pill" id="sessionToolbar">
+      <div class="hud-status">
+        <span id="statusDot" class="status-dot"></span>
+        <span id="pathPill" data-i18n="disconnected">Disconnected</span>
+        <span id="statsPill" class="hud-meta" style="display:none"></span>
+      </div>
+      <span class="hud-divider"></span>
+      <select id="windowSelect" aria-label="Remote Window"></select>
+      <select id="resSelect" style="display:none" aria-label="Remote Resolution"></select>
+      <select id="scaleSelect" style="display:none" aria-label="Windows Display Scale"></select>
+      <button id="fullscreenBtn" class="ghost icon-only" data-i18n-title="fullscreen" title="Fullscreen" aria-label="Fullscreen">
+        <svg class="icon-svg" viewBox="0 0 24 24"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>
+      </button>
+      <div class="more-wrap">
+        <button id="moreMenuBtn" class="ghost" aria-haspopup="true" aria-expanded="false">
+          <svg class="icon-svg" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.4" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.4" fill="currentColor" stroke="none"/><circle cx="19" cy="12" r="1.4" fill="currentColor" stroke="none"/></svg>
+        </button>
+        <div id="moreMenu" class="more-menu">
+          <button id="refreshWinBtn">
+            <svg class="icon-svg" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.64-6.36M21 4v5h-5"/></svg>
+            <span data-i18n="refresh">Refresh</span>
+          </button>
+          <button id="viewModeBtn">
+            <svg class="icon-svg" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M8 9h8v6H8z"/></svg>
+            <span id="viewModeLabel" data-i18n="view_fit">Fit</span>
+          </button>
+          <button id="touchModeBtn">
+            <svg class="icon-svg" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="M4 15h16"/></svg>
+            <span id="touchModeLabel" data-i18n="touch_direct">Direct Touch</span>
+          </button>
+          <button id="mobileBarToggle">
+            <svg class="icon-svg" viewBox="0 0 24 24"><rect x="2.5" y="6" width="19" height="12" rx="2.5"/><path d="M6.5 10h1M10.5 10h1M14.5 10h1M17.5 10h0.5M7 14h10"/></svg>
+            <span data-i18n="keys_bar">Keys</span>
+          </button>
+          <button id="clipBtn">
+            <svg class="icon-svg" viewBox="0 0 24 24"><rect x="6" y="4" width="12" height="16" rx="2"/><path d="M9 4.5h6"/></svg>
+            <span data-i18n="clipboard">Clipboard</span>
+          </button>
+          <button id="keyframeBtn">
+            <svg class="icon-svg" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M10 9.5l5 2.5-5 2.5z"/></svg>
+            <span data-i18n="refresh_video">Refresh Video</span>
+          </button>
+        </div>
+      </div>
+      <span class="hud-divider"></span>
+      <button id="disconnectBtn" class="danger" data-i18n="disconnect">Disconnect</button>
+    </div>
+  </div>
+  <div id="hudHandle" class="hud-handle" title="Show Controls"></div>
+
+  <main>
+    <!-- Landing connect card -->
+    <section id="connectPanel" class="connect-panel">
+      <div class="connect-hero">
+        <img src="/favicon.svg" alt="NNRemote" />
+        <div>
+          <h1 data-i18n="hero_title">Connect to a Computer</h1>
+          <p data-i18n="hero_sub">Encrypted browser remote desktop · Hardware H.264</p>
+        </div>
+      </div>
+
+      <div class="field">
+        <label for="ticketInput" data-i18n="pair_label">Paste a pairing code or scan the Host QR code</label>
+        <div class="input-row">
+          <div class="input-well">
+            <input id="ticketInput" type="text" data-i18n-placeholder="ticket_ph" placeholder="Paste pairing code (nnr1:...)" autocomplete="off" />
+            <button id="pasteBtn" type="button" class="paste-chip" data-i18n="paste">Paste</button>
+          </div>
+          <button id="connectBtn" class="primary" data-i18n="connect">Connect</button>
+        </div>
+        <div class="qr-actions">
+          <button id="scanQrBtn" type="button">
+            <svg class="icon-svg" viewBox="0 0 24 24"><path d="M4 8V5a1 1 0 0 1 1-1h3M16 4h3a1 1 0 0 1 1 1v3M4 16v3a1 1 0 0 0 1 1h3M16 20h3a1 1 0 0 0 1-1v-3"/><rect x="8" y="8" width="8" height="8" rx="1"/></svg>
+            <span data-i18n="scan_qr">Scan QR Code</span>
+          </button>
+          <button id="uploadQrBtn" type="button">
+            <svg class="icon-svg" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2.5"/><circle cx="8.5" cy="9.5" r="1.4"/><path d="M21 15.5l-5-5-6 6-2.5-2.5L3 18.5"/></svg>
+            <span data-i18n="upload_qr">Import QR Image</span>
+          </button>
+          <input id="qrFileInput" type="file" accept="image/*" style="display:none" />
+        </div>
+      </div>
+
+      <div id="statusMsg" class="status-msg" role="status"></div>
+
+      <div class="field" id="savedSection" style="display:none">
+        <label data-i18n="saved_label">Computers You've Connected To</label>
+        <div id="savedList" class="saved-list"></div>
+      </div>
+
+      <details id="advancedNetDetails" class="adv-net">
+        <summary>
+          <span data-i18n="adv_net_summary">Display, Quality &amp; Network Settings</span>
+          <span>▾</span>
+        </summary>
+        <div class="adv-body">
+          <div class="field">
+            <label for="resModeSelect" data-i18n="res_on_connect">Resolution on Connect</label>
+            <select id="resModeSelect">
+              <option value="keep_host" data-i18n="res_keep_host">Keep Host Resolution</option>
+              <option value="match_client" data-i18n="res_match_client">Use Browser Screen Resolution</option>
+              <option value="1920x1080">1920 × 1080 (FHD)</option>
+              <option value="2560x1440">2560 × 1440 (2K)</option>
+              <option value="3840x2160">3840 × 2160 (4K)</option>
+            </select>
+          </div>
+          <label class="adv-check">
+            <input id="restoreDispCheck" type="checkbox" checked />
+            <span data-i18n="res_restore_disc">Restore Host resolution &amp; scale on disconnect</span>
+          </label>
+          <div class="adv-grid">
+            <div class="field">
+              <label for="fpsSelect" data-i18n="fps_label">Frame Rate</label>
+              <select id="fpsSelect">
+                <option value="30">30 FPS</option>
+                <option value="60" selected>60 FPS</option>
+                <option value="120">120 FPS</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="bitrateSelect" data-i18n="bitrate_label">Bandwidth Limit</label>
+              <select id="bitrateSelect">
+                <option value="0" selected data-i18n="bitrate_auto">Auto (ABR)</option>
+                <option value="10">10 Mbps</option>
+                <option value="20">20 Mbps</option>
+                <option value="35">35 Mbps</option>
+                <option value="50">50 Mbps</option>
+              </select>
+            </div>
+          </div>
+          <div class="field">
+            <label for="policySelect" data-i18n="policy_label">Network Mode</label>
+            <select id="policySelect">
+              <option value="public-p2p" selected data-i18n="policy_public_p2p">Auto P2P Hole-Punch (Recommended)</option>
+              <option value="lan-and-tailnet" data-i18n="policy_lan">LAN + Tailscale (No Internet)</option>
+              <option value="tailnet-only" data-i18n="policy_tailnet">Tailscale Only (Fail-Closed)</option>
+              <option value="wan" data-i18n="policy_wan">Self-Hosted Relay (WAN)</option>
+            </select>
+          </div>
+          <div class="field" id="relayField" style="display:none">
+            <label for="relayInput" data-i18n="relay_label">Self-Hosted Relay URL (optional)</label>
+            <input id="relayInput" type="text" placeholder="https://relay.example.com" />
+          </div>
+        </div>
+      </details>
+    </section>
+
+    <!-- Remote video stage -->
+    <div id="stageWrap" class="stage-wrap">
+      <video id="remoteVideo" autoplay playsinline muted tabindex="0"></video>
+      <input id="imeInput" class="hidden-ime" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" />
+    </div>
+  </main>
+
+  <!-- Mobile virtual key bar -->
+  <div id="mobileBar" class="mobile-bar">
+    <button data-hid="0x29">Esc</button>
+    <button data-hid="0x2B">Tab</button>
+    <button data-mod="0xE0">Ctrl</button>
+    <button data-mod="0xE2">Alt</button>
+    <button data-mod="0xE3">Cmd/Win</button>
+    <button data-mod="0xE1">Shift</button>
+    <button data-hid="0x52">↑</button>
+    <button data-hid="0x51">↓</button>
+    <button data-hid="0x50">←</button>
+    <button data-hid="0x4F">→</button>
+    <button id="softKbBtn" data-i18n="ime_btn">Keyboard</button>
+    <button id="rightClickBtn" data-i18n="right_click">Right Click</button>
+  </div>
+</div>
+
+<!-- Clipboard modal -->
+<div id="clipModal" class="modal-backdrop">
+  <div class="modal">
+    <h3 data-i18n="clip_title">Shared Clipboard</h3>
+    <textarea id="clipArea" data-i18n-placeholder="clip_ph" placeholder="Type or paste text to send to the remote computer..."></textarea>
+    <div class="row">
+      <button id="clipCloseBtn" data-i18n="close">Close</button>
+      <button id="clipCopyLocalBtn" data-i18n="clip_copy">Copy Locally</button>
+      <button id="clipSendBtn" class="primary" data-i18n="clip_send">Send to Remote</button>
+    </div>
+  </div>
+</div>
+
+<!-- Camera QR modal -->
+<div id="qrModal" class="modal-backdrop">
+  <div class="modal">
+    <h3 data-i18n="qr_title">Scan QR Code on Host Computer</h3>
+    <video id="qrVideo" autoplay playsinline muted style="width:100%;max-height:320px;border-radius:10px;background:#000;object-fit:cover"></video>
+    <div id="qrHint" class="status-msg"></div>
+    <div class="row">
+      <button id="qrCloseBtn" data-i18n="qr_close">Close Camera</button>
+    </div>
+  </div>
+</div>
+
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+
+  // ==================== 4-Language i18n (EN primary, ZH-CN, RU, FR; auto system default) ====================
+  const I18N = {
+    en: {
+      lang_auto: 'System Default',
+      disconnected: 'Disconnected',
+      connected: 'Connected',
+      refresh: 'Refresh Windows',
+      touch_direct: 'Direct Touch',
+      touch_trackpad: 'Trackpad Mode',
+      keys_bar: 'Virtual Keys',
+      clipboard: 'Clipboard',
+      refresh_video: 'Refresh Video',
+      fullscreen: 'Fullscreen',
+      disconnect: 'Disconnect',
+      hero_title: 'Connect to a Computer',
+      hero_sub: 'Encrypted browser remote desktop · Hardware H.264',
+      policy_label: 'Network Mode',
+      adv_net_summary: 'Advanced Network Settings (Default: Auto P2P)',
+      policy_public_p2p: 'Auto P2P Hole-Punch (Recommended)',
+      policy_lan: 'LAN + Tailscale (No Internet)',
+      policy_tailnet: 'Tailscale Only (Fail-Closed)',
+      policy_wan: 'Self-Hosted Relay (WAN)',
+      relay_label: 'Self-Hosted Relay URL (optional)',
+      pair_label: 'Paste a pairing code or scan the Host QR code',
+      ticket_ph: 'Paste pairing code (nnr1:...)',
+      paste: 'Paste',
+      connect: 'Connect',
+      reconnect: 'Reconnect',
+      scan_qr: 'Scan QR Code',
+      upload_qr: 'Import QR Image',
+      saved_label: 'Computers You’ve Connected To',
+      ime_btn: 'Keyboard',
+      right_click: 'Right Click',
+      clip_title: 'Shared Clipboard',
+      clip_ph: 'Type or paste text to send to the remote computer...',
+      clip_send: 'Send to Remote',
+      clip_copy: 'Copy Locally',
+      close: 'Close',
+      qr_title: 'Scan QR Code on Host Computer',
+      qr_close: 'Close Camera',
+      qr_hint: 'Point the camera at the Host QR code...',
+      fullscreen_opt: 'Full Screen (Main Display)',
+      scale_rec: 'Recommended',
+      scale_title: 'Windows Display Scale',
+      res_title: 'Remote Display Resolution',
+      res_on_connect: 'Resolution on Connect',
+      res_keep_host: 'Keep Host Resolution',
+      res_match_client: 'Use This Screen Resolution',
+      res_restore: 'Restore Native',
+      res_restore_disc: 'Restore Host resolution & scale on disconnect',
+      fps_label: 'Frame Rate',
+      bitrate_label: 'Bandwidth Limit',
+      bitrate_auto: 'Auto (ABR)',
+      view_fit: 'View: Fit',
+      view_fill: 'View: Fill',
+      view_original: 'View: 1:1',
+      connecting: 'Establishing encrypted connection...',
+      connect_err: 'Could not connect: ',
+      gw_err: 'Cannot reach local gateway: ',
+      no_ticket_qr: 'No valid nnr1: pairing code found in QR image',
+      no_barcode_api: 'Browser lacks BarcodeDetector — paste the pairing code directly',
+    },
+    'zh-CN': {
+      lang_auto: '跟随系统',
+      disconnected: '未连接',
+      connected: '已连接',
+      refresh: '刷新窗口列表',
+      touch_direct: '直触模式',
+      touch_trackpad: '触控板模式',
+      keys_bar: '虚拟快捷键栏',
+      clipboard: '共享剪贴板',
+      refresh_video: '刷新画面',
+      fullscreen: '全屏显示',
+      disconnect: '断开',
+      hero_title: '连接到其他电脑',
+      hero_sub: '浏览器免装直连 · 端到端加密 · 硬件 H.264',
+      policy_label: '网络策略',
+      adv_net_summary: '高级网络设置（默认：自动公网打洞）',
+      policy_public_p2p: '自动公网打洞（推荐 · 免配置）',
+      policy_lan: '仅局域网 + Tailscale（无外网）',
+      policy_tailnet: '仅系统 Tailscale（Fail-Closed）',
+      policy_wan: '自建公网中继（私有部署）',
+      relay_label: '自建中继地址（可选）',
+      pair_label: '粘贴对方的连接码，或扫码 / 拖入二维码截图',
+      ticket_ph: '粘贴对方的连接码',
+      paste: '粘贴',
+      connect: '连接',
+      reconnect: '重连',
+      scan_qr: '摄像头扫码',
+      upload_qr: '导入二维码图片',
+      saved_label: '我连接过的电脑',
+      ime_btn: '输入法',
+      right_click: '右键',
+      clip_title: '共享剪贴板',
+      clip_ph: '在此输入或粘贴文本发送到远端，远端复制的文本也会同步到这里...',
+      clip_send: '发送到远端',
+      clip_copy: '复制到本机',
+      close: '关闭',
+      qr_title: '扫描电脑上的二维码',
+      qr_close: '关闭摄像头',
+      qr_hint: '请将电脑上的配对二维码对准取景框...',
+      fullscreen_opt: '整屏桌面（主显示器）',
+      scale_rec: '推荐',
+      scale_title: 'Windows 显示缩放倍率',
+      res_title: '远端显示器分辨率',
+      res_on_connect: '连入分辨率模式',
+      res_keep_host: '保持被控端原生分辨率',
+      res_match_client: '自适应本机屏幕分辨率',
+      res_restore: '恢复被控端原生',
+      res_restore_disc: '断开后自动恢复被控端分辨率与缩放',
+      fps_label: '目标帧率',
+      bitrate_label: '最大码率',
+      bitrate_auto: '自动自适应 (ABR)',
+      view_fit: '画面：等比适应',
+      view_fill: '画面：铺满窗口',
+      view_original: '画面：1:1 像素',
+      connecting: '正在建立加密连接…',
+      connect_err: '未能连接：',
+      gw_err: '无法连接本地网关：',
+      no_ticket_qr: '二维码中未识别到有效的连接码',
+      no_barcode_api: '当前浏览器不支持本地扫码，请直接粘贴连接码',
+    },
+    ru: {
+      lang_auto: 'Язык системы',
+      disconnected: 'Не подключено',
+      connected: 'Подключено',
+      refresh: 'Обновить окна',
+      touch_direct: 'Касание',
+      touch_trackpad: 'Трекпад',
+      keys_bar: 'Клавиши',
+      clipboard: 'Буфер обмена',
+      refresh_video: 'Обновить видео',
+      fullscreen: 'На весь экран',
+      disconnect: 'Отключить',
+      hero_title: 'Подключиться к ПК',
+      hero_sub: 'Доступ из браузера · Сквозное шифрование · H.264',
+      policy_label: 'Режим сети',
+      adv_net_summary: 'Расширенные настройки сети (Авто P2P)',
+      policy_public_p2p: 'Авто P2P-проброс (рекомендуется)',
+      policy_lan: 'Только LAN + Tailscale',
+      policy_tailnet: 'Только Tailscale',
+      policy_wan: 'Свой ретранслятор (WAN)',
+      relay_label: 'URL ретранслятора (необязательно)',
+      pair_label: 'Вставьте код доступа или отсканируйте QR-код',
+      ticket_ph: 'Вставьте код доступа',
+      paste: 'Вставить',
+      connect: 'Войти',
+      reconnect: 'Подключить',
+      scan_qr: 'Сканировать QR',
+      upload_qr: 'Загрузить QR',
+      saved_label: 'Мои компьютеры',
+      ime_btn: 'Клавиатура',
+      right_click: 'ПКМ',
+      clip_title: 'Общий буфер обмена',
+      clip_ph: 'Введите или вставьте текст для отправки...',
+      clip_send: 'Отправить',
+      clip_copy: 'Копировать',
+      close: 'Закрыть',
+      qr_title: 'Наведите камеру на QR-код',
+      qr_close: 'Закрыть камеру',
+      qr_hint: 'Поместите QR-код в рамку...',
+      fullscreen_opt: 'Весь экран (основной)',
+      scale_rec: 'рек.',
+      scale_title: 'Масштаб Windows',
+      res_title: 'Разрешение хоста',
+      res_on_connect: 'Разрешение при входе',
+      res_keep_host: 'Оставить как на хосте',
+      res_match_client: 'Под этот экран',
+      res_restore: 'Вернуть исходное',
+      res_restore_disc: 'Восстанавливать экран при выходе',
+      fps_label: 'Лимит FPS',
+      bitrate_label: 'Битрейт',
+      bitrate_auto: 'Авто (ABR)',
+      view_fit: 'Вид: Вписать',
+      view_fill: 'Вид: Заполнить',
+      view_original: 'Вид: 1:1',
+      connecting: 'Установка защищённого соединения…',
+      connect_err: 'Ошибка подключения: ',
+      gw_err: 'Нет связи со шлюзом: ',
+      no_ticket_qr: 'В QR-коде не найден код nnr1:',
+      no_barcode_api: 'Браузер не поддерживает BarcodeDetector — вставьте код вручную',
+    },
+    fr: {
+      lang_auto: 'Langue du système',
+      disconnected: 'Déconnecté',
+      connected: 'Connecté',
+      refresh: 'Actualiser fenêtres',
+      touch_direct: 'Tactile direct',
+      touch_trackpad: 'Pavé tactile',
+      keys_bar: 'Touches',
+      clipboard: 'Presse-papiers',
+      refresh_video: 'Actualiser vidéo',
+      fullscreen: 'Plein écran',
+      disconnect: 'Déconnecter',
+      hero_title: 'Se connecter à un PC',
+      hero_sub: 'Accès navigateur chiffré · Décodage matériel H.264',
+      policy_label: 'Mode réseau',
+      adv_net_summary: 'Paramètres réseau avancés (P2P Auto)',
+      policy_public_p2p: 'P2P Auto Internet (recommandé)',
+      policy_lan: 'LAN + Tailscale uniquement',
+      policy_tailnet: 'Tailscale uniquement',
+      policy_wan: 'Relais auto-hébergé (WAN)',
+      relay_label: 'URL du relais (optionnel)',
+      pair_label: 'Collez le code d’appairage ou scannez le QR code',
+      ticket_ph: 'Collez le code d’appairage',
+      paste: 'Coller',
+      connect: 'Connecter',
+      reconnect: 'Reconnecter',
+      scan_qr: 'Scanner le QR',
+      upload_qr: 'Importer une image QR',
+      saved_label: 'Ordinateurs connectés',
+      ime_btn: 'Clavier',
+      right_click: 'Clic droit',
+      clip_title: 'Presse-papiers partagé',
+      clip_ph: 'Saisissez ou collez du texte...',
+      clip_send: 'Envoyer',
+      clip_copy: 'Copier ici',
+      close: 'Fermer',
+      qr_title: 'Scannez le QR code affiché sur l’ordinateur',
+      qr_close: 'Fermer la caméra',
+      qr_hint: 'Placez le QR code dans le cadre...',
+      fullscreen_opt: 'Plein écran (écran principal)',
+      scale_rec: 'rec.',
+      scale_title: 'Échelle d’affichage Windows',
+      res_title: 'Résolution distante',
+      res_on_connect: 'Résolution à la connexion',
+      res_keep_host: 'Conserver celle de l’hôte',
+      res_match_client: 'Adapter à cet écran',
+      res_restore: 'Rétablir d’origine',
+      res_restore_disc: 'Rétablir l’écran hôte à la déconnexion',
+      fps_label: 'Images/sec',
+      bitrate_label: 'Débit max',
+      bitrate_auto: 'Auto (ABR)',
+      view_fit: 'Affichage : Ajuster',
+      view_fill: 'Affichage : Remplir',
+      view_original: 'Affichage : 1:1',
+      connecting: 'Connexion chiffrée en cours…',
+      connect_err: 'Échec de connexion : ',
+      gw_err: 'Passerelle locale inaccessible : ',
+      no_ticket_qr: 'Aucun code nnr1: valide détecté dans cette image',
+      no_barcode_api: 'BarcodeDetector indisponible — collez directement le code',
+    },
+  };
+
+  function detectSystemLang() {
+    const list = navigator.languages && navigator.languages.length ? navigator.languages : [navigator.language || 'en'];
+    for (const raw of list) {
+      const low = String(raw || '').toLowerCase();
+      if (low.startsWith('zh')) return 'zh-CN';
+      if (low.startsWith('ru')) return 'ru';
+      if (low.startsWith('fr')) return 'fr';
+      if (low.startsWith('en')) return 'en';
+    }
+    return 'en';
+  }
+
+  let langPref = localStorage.getItem('nnremote.lang') || 'auto';
+  function activeLang() {
+    return langPref === 'auto' ? detectSystemLang() : (I18N[langPref] ? langPref : 'en');
+  }
+  function t(key) {
+    const l = activeLang();
+    return (I18N[l] && I18N[l][key]) || I18N.en[key] || key;
+  }
+  function applyI18n() {
+    const lang = activeLang();
+    document.documentElement.lang = lang;
+    document.querySelectorAll('[data-i18n]').forEach((el) => {
+      const key = el.getAttribute('data-i18n');
+      if (key === 'disconnected' && $('statusDot').classList.contains('live')) return;
+      if (key === 'touch_direct') {
+        el.textContent = trackpadMode ? t('touch_trackpad') : t('touch_direct');
+        return;
+      }
+      el.textContent = t(key);
+    });
+    document.querySelectorAll('[data-i18n-placeholder]').forEach((el) => {
+      el.setAttribute('placeholder', t(el.getAttribute('data-i18n-placeholder')));
+    });
+    document.querySelectorAll('[data-i18n-title]').forEach((el) => {
+      el.setAttribute('title', t(el.getAttribute('data-i18n-title')));
+    });
+    if (windowSelect && windowSelect.options.length > 0 && windowSelect.options[0].value === 'display:0') {
+      windowSelect.options[0].textContent = t('fullscreen_opt');
+    }
+    if (typeof currentDisplayScale !== 'undefined' && currentDisplayScale) {
+      renderDisplayScale(currentDisplayScale);
+    }
+    if (typeof currentDisplayModes !== 'undefined' && currentDisplayModes) {
+      renderDisplayModes(currentDisplayModes);
+    }
+    if (typeof updateViewModeUi === 'function') {
+      updateViewModeUi();
+    }
+    document.querySelectorAll('.saved-item button').forEach((b) => { b.textContent = t('reconnect'); });
+  }
+
+  const langSelect = $('langSelect');
+  langSelect.value = langPref;
+  langSelect.addEventListener('change', () => {
+    langPref = langSelect.value;
+    localStorage.setItem('nnremote.lang', langPref);
+    applyI18n();
+  });
+
+  const connectPanel = $('connectPanel');
+  const stageWrap = $('stageWrap');
+  const video = $('remoteVideo');
+  const imeInput = $('imeInput');
+  const hudZone = $('hudZone');
+  const hudHandle = $('hudHandle');
+  const moreMenu = $('moreMenu');
+  const moreMenuBtn = $('moreMenuBtn');
+  const pathPill = $('pathPill');
+  const statusDot = $('statusDot');
+  const statsPill = $('statsPill');
+  const statusMsg = $('statusMsg');
+  const policySelect = $('policySelect');
+  const relayField = $('relayField');
+  const relayInput = $('relayInput');
+  const ticketInput = $('ticketInput');
+  const savedSection = $('savedSection');
+  const savedList = $('savedList');
+  const windowSelect = $('windowSelect');
+  const resSelect = $('resSelect');
+  const scaleSelect = $('scaleSelect');
+  const resModeSelect = $('resModeSelect');
+  const restoreDispCheck = $('restoreDispCheck');
+  const fpsSelect = $('fpsSelect');
+  const bitrateSelect = $('bitrateSelect');
+  const mobileBar = $('mobileBar');
+
+  let pc = null;
+  let dc = null;
+  let currentWindowEpoch = 0;
+  let currentDisplayScale = null;
+  let currentDisplayModes = null;
+  let viewScaleMode = localStorage.getItem('nnremote.view_mode') || 'fit';
+
+  resModeSelect.value = localStorage.getItem('nnremote.res_mode') || 'keep_host';
+  restoreDispCheck.checked = (localStorage.getItem('nnremote.restore_disp') ?? 'true') !== 'false';
+  fpsSelect.value = localStorage.getItem('nnremote.fps') || '60';
+  bitrateSelect.value = localStorage.getItem('nnremote.bitrate') || '0';
+
+  resModeSelect.onchange = () => localStorage.setItem('nnremote.res_mode', resModeSelect.value);
+  restoreDispCheck.onchange = () => localStorage.setItem('nnremote.restore_disp', String(restoreDispCheck.checked));
+  fpsSelect.onchange = () => localStorage.setItem('nnremote.fps', fpsSelect.value);
+  bitrateSelect.onchange = () => localStorage.setItem('nnremote.bitrate', bitrateSelect.value);
+
+  function updateViewModeUi() {
+    video.style.objectFit = viewScaleMode === 'fill' ? 'cover' : (viewScaleMode === 'original' ? 'none' : 'contain');
+    const lbl = $('viewModeLabel');
+    if (lbl) lbl.textContent = t(viewScaleMode === 'fill' ? 'view_fill' : (viewScaleMode === 'original' ? 'view_original' : 'view_fit'));
+  }
+  updateViewModeUi();
+  let trackpadMode = false;
+  let virtualCursor = { x: 0.5, y: 0.5 };
+  let activeMods = new Set();
+  let lastTouch = null;
+  let touchMoved = false;
+  let statsTimer = null;
+  let hudHideTimer = null;
+
+  function revealHudTemporarily() {
+    hudZone.classList.remove('collapsed');
+    clearTimeout(hudHideTimer);
+    if (!document.body.classList.contains('in-session')) return;
+    hudHideTimer = setTimeout(() => {
+      if (!moreMenu.classList.contains('open') && !hudZone.matches(':hover')) {
+        hudZone.classList.add('collapsed');
+      }
+    }, 4500);
+  }
+
+  hudHandle.addEventListener('mouseenter', revealHudTemporarily);
+  hudHandle.addEventListener('click', revealHudTemporarily);
+  hudZone.addEventListener('mouseenter', () => clearTimeout(hudHideTimer));
+  hudZone.addEventListener('mouseleave', revealHudTemporarily);
+
+  moreMenuBtn.onclick = (e) => {
+    e.stopPropagation();
+    const open = moreMenu.classList.toggle('open');
+    moreMenuBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    if (open) clearTimeout(hudHideTimer);
+  };
+  document.addEventListener('click', (e) => {
+    if (!moreMenu.contains(e.target) && e.target !== moreMenuBtn) {
+      moreMenu.classList.remove('open');
+      moreMenuBtn.setAttribute('aria-expanded', 'false');
+    }
+  });
+
+  $('pasteBtn').onclick = async () => {
+    try {
+      const txt = await navigator.clipboard.readText();
+      if (txt && txt.trim()) {
+        ticketInput.value = txt.trim();
+        ticketInput.focus();
+      }
+    } catch {
+      ticketInput.focus();
+    }
+  };
+
+  policySelect.addEventListener('change', () => {
+    relayField.style.display = policySelect.value === 'wan' ? 'flex' : 'none';
+  });
+
+  function setStatus(msg) { statusMsg.textContent = msg || ''; }
+
+  async function refreshStatus() {
+    try {
+      const res = await fetch('/api/status');
+      const data = await res.json();
+      renderSavedHosts(data.known_hosts || []);
+    } catch (e) {
+      setStatus(t('gw_err') + e.message);
+    }
+  }
+
+  function renderSavedHosts(hosts) {
+    savedList.innerHTML = '';
+    if (!hosts.length) {
+      savedSection.style.display = 'none';
+      return;
+    }
+    savedSection.style.display = 'flex';
+    for (const h of hosts) {
+      const item = document.createElement('div');
+      item.className = 'saved-item';
+      item.innerHTML = `<div class="meta"><span class="title">${escapeHtml(h.label)}</span><span class="id">${escapeHtml(h.host_id.slice(0, 18))}…</span></div>`;
+      const btn = document.createElement('button');
+      btn.textContent = t('reconnect');
+      btn.onclick = () => startSession({ host_id: h.host_id });
+      item.appendChild(btn);
+      savedList.appendChild(item);
+    }
+  }
+
+  function escapeHtml(s) {
+    return String(s).replace(/[&<>"']/g, (c) => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
+  }
+
+  async function startSession(opts) {
+    setStatus(t('connecting'));
+    try {
+      const dpr = Math.min(2, Math.max(1, window.devicePixelRatio || 1));
+      const clientW = Math.round(window.screen.width * dpr);
+      const clientH = Math.round(window.screen.height * dpr);
+      const connRes = await fetch('/api/connect', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          policy: policySelect.value,
+          relay_url: relayInput.value.trim() || null,
+          ticket: opts.ticket || null,
+          host_id: opts.host_id || null,
+          resolution_mode: resModeSelect.value,
+          client_width: clientW,
+          client_height: clientH,
+          restore_on_disconnect: restoreDispCheck.checked,
+          max_fps: Number(fpsSelect.value) || 60,
+          max_bitrate_mbps: Number(bitrateSelect.value) || 0,
+          show_remote_cursor: false,
+        }),
+      });
+      const connData = await connRes.json();
+      if (!connRes.ok) throw new Error(connData.error || 'Error');
+
+      populateWindows(connData.windows || []);
+      renderDisplayModes(connData.display_modes || null);
+      renderDisplayScale(connData.display_scale || null);
+      await setupWebRTC();
+
+      document.body.classList.add('in-session');
+      connectPanel.style.display = 'none';
+      stageWrap.classList.add('visible');
+      statsPill.style.display = 'inline';
+      pathPill.textContent = connData.path_badge || t('connected');
+      statusDot.classList.add('live');
+      setStatus('');
+      revealHudTemporarily();
+
+      if ('ontouchstart' in window) mobileBar.classList.add('visible');
+      video.focus();
+    } catch (e) {
+      setStatus(t('connect_err') + e.message);
+      await disconnectAll();
+    }
+  }
+
+  async function setupWebRTC() {
+    pc = new RTCPeerConnection({ iceServers: [] });
+    pc.addTransceiver('video', { direction: 'recvonly' });
+
+    pc.ontrack = (ev) => {
+      if (ev.streams && ev.streams[0]) {
+        video.srcObject = ev.streams[0];
+      } else {
+        const ms = new MediaStream([ev.track]);
+        video.srcObject = ms;
+      }
+      video.play().catch(() => {});
+    };
+
+    dc = pc.createDataChannel('nn-control', { ordered: true });
+    dc.onopen = () => {
+      sendDc({ type: 'subscribe', scope: 'display', target_id: 0 });
+    };
+    dc.onmessage = (ev) => {
+      try {
+        const msg = JSON.parse(ev.data);
+        handleGatewayMessage(msg);
+      } catch {}
+    };
+
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    await waitIceGathering(pc);
+
+    const ansRes = await fetch('/api/webrtc/offer', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sdp: pc.localDescription.sdp }),
+    });
+    const ansData = await ansRes.json();
+    if (!ansRes.ok) throw new Error(ansData.error || 'WebRTC error');
+    await pc.setRemoteDescription({ type: 'answer', sdp: ansData.sdp });
+
+    statsTimer = setInterval(async () => {
+      if (!pc) return;
+      const stats = await pc.getStats();
+      stats.forEach((s) => {
+        if (s.type === 'inbound-rtp' && s.kind === 'video') {
+          const fps = s.framesPerSecond ? Math.round(s.framesPerSecond) : 0;
+          const res = (s.frameWidth && s.frameHeight) ? `${s.frameWidth}×${s.frameHeight}` : '';
+          statsPill.textContent = `${res} ${fps}fps`.trim();
+        }
+      });
+    }, 1500);
+  }
+
+  function waitIceGathering(peer) {
+    return new Promise((resolve) => {
+      if (peer.iceGatheringState === 'complete') return resolve();
+      const timer = setTimeout(resolve, 1200);
+      peer.onicegatheringstatechange = () => {
+        if (peer.iceGatheringState === 'complete') {
+          clearTimeout(timer);
+          resolve();
+        }
+      };
+    });
+  }
+
+  function sendDc(obj) {
+    if (dc && dc.readyState === 'open') {
+      dc.send(JSON.stringify(obj));
+    }
+  }
+
+  function handleGatewayMessage(msg) {
+    switch (msg.type) {
+      case 'windows':
+        populateWindows(msg.windows || []);
+        break;
+      case 'subscribed':
+        currentWindowEpoch = msg.window_epoch || 0;
+        break;
+      case 'path_telemetry':
+        if (msg.badge) pathPill.textContent = msg.badge;
+        break;
+      case 'clipboard_text':
+        $('clipArea').value = msg.text || '';
+        if (navigator.clipboard && document.hasFocus()) {
+          navigator.clipboard.writeText(msg.text || '').catch(() => {});
+        }
+        break;
+      case 'cursor_shape':
+        applyCssCursor(msg.shape, msg.visible, msg.captured_in_video);
+        break;
+      case 'display_scale':
+        renderDisplayScale(msg.info || null);
+        break;
+      case 'display_modes':
+        renderDisplayModes(msg.info || null);
+        break;
+    }
+  }
+
+  function renderDisplayModes(info) {
+    currentDisplayModes = info && info.supported ? info : null;
+    if (!currentDisplayModes || !Array.isArray(currentDisplayModes.modes) || !currentDisplayModes.modes.length) {
+      resSelect.style.display = 'none';
+      resSelect.innerHTML = '';
+      return;
+    }
+    resSelect.title = t('res_title');
+    resSelect.innerHTML = '';
+    const curVal = `${currentDisplayModes.current_width}x${currentDisplayModes.current_height}`;
+    const matchOpt = document.createElement('option');
+    matchOpt.value = 'match_client';
+    matchOpt.textContent = t('res_match_client');
+    resSelect.appendChild(matchOpt);
+    if (currentDisplayModes.native_width > 0 && currentDisplayModes.native_height > 0) {
+      const restOpt = document.createElement('option');
+      restOpt.value = 'restore';
+      restOpt.textContent = `${t('res_restore')} (${currentDisplayModes.native_width}×${currentDisplayModes.native_height})`;
+      resSelect.appendChild(restOpt);
+    }
+    let matchedCurrent = false;
+    for (const m of currentDisplayModes.modes.slice(0, 16)) {
+      const opt = document.createElement('option');
+      opt.value = `${m.width}x${m.height}@${m.refresh_hz || 60}`;
+      opt.textContent = `${m.width}×${m.height}${m.refresh_hz ? ' @' + m.refresh_hz + 'Hz' : ''}`;
+      if (`${m.width}x${m.height}` === curVal && !matchedCurrent) {
+        opt.selected = true;
+        matchedCurrent = true;
+      }
+      resSelect.appendChild(opt);
+    }
+    if (!matchedCurrent) {
+      const curOpt = document.createElement('option');
+      curOpt.value = curVal;
+      curOpt.textContent = `${currentDisplayModes.current_width}×${currentDisplayModes.current_height}`;
+      curOpt.selected = true;
+      resSelect.insertBefore(curOpt, resSelect.firstChild);
+    }
+    resSelect.style.display = 'inline-block';
+  }
+
+  function renderDisplayScale(info) {
+    currentDisplayScale = info && info.supported ? info : null;
+    if (!currentDisplayScale || !Array.isArray(currentDisplayScale.supported_scales_pct) || !currentDisplayScale.supported_scales_pct.length) {
+      scaleSelect.style.display = 'none';
+      scaleSelect.innerHTML = '';
+      return;
+    }
+    scaleSelect.title = t('scale_title');
+    scaleSelect.innerHTML = '';
+    const recLabel = t('scale_rec');
+    for (const pct of currentDisplayScale.supported_scales_pct) {
+      const opt = document.createElement('option');
+      opt.value = String(pct);
+      opt.textContent = pct === currentDisplayScale.recommended_scale_pct ? `${pct}% (${recLabel})` : `${pct}%`;
+      scaleSelect.appendChild(opt);
+    }
+    scaleSelect.value = String(currentDisplayScale.current_scale_pct);
+    scaleSelect.style.display = 'inline-block';
+  }
+
+  function applyCssCursor(shape, visible, baked) {
+    if (baked || !visible) { video.style.cursor = 'default'; return; }
+    const map = {
+      arrow: 'default', ibeam: 'text', pointer: 'pointer',
+      resize_ew: 'ew-resize', resize_ns: 'ns-resize', crosshair: 'crosshair',
+    };
+    video.style.cursor = map[shape] || 'default';
+  }
+
+  function populateWindows(list) {
+    const prev = windowSelect.value;
+    windowSelect.innerHTML = '';
+    const fullOpt = document.createElement('option');
+    fullOpt.value = 'display:0';
+    fullOpt.textContent = t('fullscreen_opt');
+    windowSelect.appendChild(fullOpt);
+    for (const w of list) {
+      const opt = document.createElement('option');
+      opt.value = `window:${w.window_id}`;
+      const flag = w.protected_content ? ' [DRM]' : (w.minimized ? ' [Min]' : '');
+      opt.textContent = `${w.title} (${w.logical_rect.width}×${w.logical_rect.height})${flag}`;
+      windowSelect.appendChild(opt);
+    }
+    if (prev && [...windowSelect.options].some((o) => o.value === prev)) {
+      windowSelect.value = prev;
+    }
+  }
+
+  function clientToNormalized(clientX, clientY) {
+    const rect = video.getBoundingClientRect();
+    const dw = Math.max(1, rect.width);
+    const dh = Math.max(1, rect.height);
+    const vw = video.videoWidth || dw;
+    const vh = video.videoHeight || dh;
+    const px = clientX - rect.left;
+    const py = clientY - rect.top;
+
+    if (viewScaleMode === 'fill') {
+      const elemRatio = dw / dh;
+      const vidRatio = vw / Math.max(1, vh);
+      let cropW = vw, cropH = vh;
+      if (vidRatio > elemRatio) {
+        cropW = vh * elemRatio;
+      } else {
+        cropH = vw / elemRatio;
+      }
+      const sx = (vw - cropW) / 2 + (px / dw) * cropW;
+      const sy = (vh - cropH) / 2 + (py / dh) * cropH;
+      return { x: Math.max(0, Math.min(1, sx / vw)), y: Math.max(0, Math.min(1, sy / vh)) };
+    }
+    if (viewScaleMode === 'original') {
+      const sx = (vw - dw) / 2 + px;
+      const sy = (vh - dh) / 2 + py;
+      return { x: Math.max(0, Math.min(1, sx / vw)), y: Math.max(0, Math.min(1, sy / vh)) };
+    }
+    const elemRatio = dw / dh;
+    const vidRatio = vw / Math.max(1, vh);
+    let drawW = dw, drawH = dh, offX = 0, offY = 0;
+    if (vidRatio > elemRatio) {
+      drawH = dw / vidRatio;
+      offY = (dh - drawH) / 2;
+    } else {
+      drawW = dh * vidRatio;
+      offX = (dw - drawW) / 2;
+    }
+    const nx = (px - offX) / Math.max(1, drawW);
+    const ny = (py - offY) / Math.max(1, drawH);
+    return {
+      x: Math.max(0, Math.min(1, nx)),
+      y: Math.max(0, Math.min(1, ny)),
+    };
+  }
+
+  video.addEventListener('contextmenu', (e) => e.preventDefault());
+  video.addEventListener('pointermove', (e) => {
+    if (e.pointerType === 'touch') return;
+    if (e.clientY <= 12) revealHudTemporarily();
+    const pt = clientToNormalized(e.clientX, e.clientY);
+    sendDc({ type: 'mouse_move', norm_x: pt.x, norm_y: pt.y });
+  });
+  video.addEventListener('pointerdown', (e) => {
+    if (e.pointerType === 'touch') return;
+    video.focus();
+    const pt = clientToNormalized(e.clientX, e.clientY);
+    const btn = e.button === 2 ? 2 : (e.button === 1 ? 3 : 1);
+    sendDc({ type: 'mouse_down', button: btn, norm_x: pt.x, norm_y: pt.y });
+  });
+  video.addEventListener('pointerup', (e) => {
+    if (e.pointerType === 'touch') return;
+    const pt = clientToNormalized(e.clientX, e.clientY);
+    const btn = e.button === 2 ? 2 : (e.button === 1 ? 3 : 1);
+    sendDc({ type: 'mouse_up', button: btn, norm_x: pt.x, norm_y: pt.y });
+  });
+  video.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    const pt = clientToNormalized(e.clientX, e.clientY);
+    sendDc({ type: 'scroll', delta_x: -e.deltaX * 0.25, delta_y: -e.deltaY * 0.25, norm_x: pt.x, norm_y: pt.y });
+  }, { passive: false });
+
+  video.addEventListener('touchstart', (e) => {
+    e.preventDefault();
+    touchMoved = false;
+    if (e.touches.length === 1) {
+      const t = e.touches[0];
+      lastTouch = { x: t.clientX, y: t.clientY, count: 1 };
+      if (!trackpadMode) {
+        const pt = clientToNormalized(t.clientX, t.clientY);
+        virtualCursor = pt;
+        sendDc({ type: 'mouse_down', button: 1, norm_x: pt.x, norm_y: pt.y });
+      }
+    } else if (e.touches.length === 2) {
+      const midY = (e.touches[0].clientY + e.touches[1].clientY) / 2;
+      lastTouch = { x: 0, y: midY, count: 2 };
+    }
+  }, { passive: false });
+
+  video.addEventListener('touchmove', (e) => {
+    e.preventDefault();
+    if (!lastTouch) return;
+    touchMoved = true;
+    if (e.touches.length === 1 && lastTouch.count === 1) {
+      const t = e.touches[0];
+      if (trackpadMode) {
+        const rect = video.getBoundingClientRect();
+        virtualCursor.x = Math.max(0, Math.min(1, virtualCursor.x + (t.clientX - lastTouch.x) / Math.max(1, rect.width) * 1.4));
+        virtualCursor.y = Math.max(0, Math.min(1, virtualCursor.y + (t.clientY - lastTouch.y) / Math.max(1, rect.height) * 1.4));
+        lastTouch.x = t.clientX; lastTouch.y = t.clientY;
+        sendDc({ type: 'mouse_move', norm_x: virtualCursor.x, norm_y: virtualCursor.y });
+      } else {
+        const pt = clientToNormalized(t.clientX, t.clientY);
+        virtualCursor = pt;
+        sendDc({ type: 'mouse_move', norm_x: pt.x, norm_y: pt.y });
+      }
+    } else if (e.touches.length === 2) {
+      const midY = (e.touches[0].clientY + e.touches[1].clientY) / 2;
+      const dy = (midY - lastTouch.y) * 0.4;
+      lastTouch.y = midY;
+      sendDc({ type: 'scroll', delta_x: 0, delta_y: dy, norm_x: virtualCursor.x, norm_y: virtualCursor.y });
+    }
+  }, { passive: false });
+
+  video.addEventListener('touchend', (e) => {
+    e.preventDefault();
+    if (!lastTouch) return;
+    if (lastTouch.count === 1) {
+      if (trackpadMode && !touchMoved) {
+        sendDc({ type: 'mouse_down', button: 1, norm_x: virtualCursor.x, norm_y: virtualCursor.y });
+        sendDc({ type: 'mouse_up', button: 1, norm_x: virtualCursor.x, norm_y: virtualCursor.y });
+      } else if (!trackpadMode) {
+        sendDc({ type: 'mouse_up', button: 1, norm_x: virtualCursor.x, norm_y: virtualCursor.y });
+      }
+    } else if (lastTouch.count === 2 && !touchMoved) {
+      sendDc({ type: 'mouse_down', button: 2, norm_x: virtualCursor.x, norm_y: virtualCursor.y });
+      sendDc({ type: 'mouse_up', button: 2, norm_x: virtualCursor.x, norm_y: virtualCursor.y });
+    }
+    if (e.touches.length === 0) lastTouch = null;
+  }, { passive: false });
+
+  window.addEventListener('keydown', (e) => {
+    if (!dc || dc.readyState !== 'open') return;
+    if ($('clipModal').classList.contains('open')) return;
+    if (e.isComposing || e.key === 'Process') return;
+    if (document.activeElement === imeInput) return;
+    e.preventDefault();
+    sendDc({ type: 'key_down', code: e.code });
+  });
+  window.addEventListener('keyup', (e) => {
+    if (!dc || dc.readyState !== 'open') return;
+    if ($('clipModal').classList.contains('open')) return;
+    if (document.activeElement === imeInput) return;
+    e.preventDefault();
+    sendDc({ type: 'key_up', code: e.code });
+  });
+
+  imeInput.addEventListener('compositionend', () => {
+    if (imeInput.value) {
+      sendDc({ type: 'ime_commit', text: imeInput.value });
+      imeInput.value = '';
+    }
+  });
+  imeInput.addEventListener('input', (e) => {
+    if (!e.isComposing && imeInput.value) {
+      sendDc({ type: 'ime_commit', text: imeInput.value });
+      imeInput.value = '';
+    }
+  });
+
+  $('connectBtn').onclick = () => {
+    const code = ticketInput.value.trim();
+    if (code) startSession({ ticket: code });
+  };
+  ticketInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') $('connectBtn').click(); });
+
+  windowSelect.onchange = () => {
+    const [kind, idStr] = windowSelect.value.split(':');
+    sendDc({ type: 'subscribe', scope: kind, target_id: Number(idStr) });
+    if (kind === 'display') {
+      sendDc({ type: 'get_display_scale', display_index: Number(idStr) });
+      sendDc({ type: 'get_display_modes', display_index: Number(idStr) });
+    }
+    video.focus();
+  };
+  resSelect.onchange = () => {
+    const val = resSelect.value;
+    const idx = currentDisplayModes ? (currentDisplayModes.display_index || 0) : 0;
+    const restore = restoreDispCheck.checked;
+    const fps = Number(fpsSelect.value) || 60;
+    if (val === 'match_client') {
+      const dpr = Math.min(2, Math.max(1, window.devicePixelRatio || 1));
+      sendDc({
+        type: 'set_display_mode',
+        display_index: idx,
+        width: Math.round(window.screen.width * dpr),
+        height: Math.round(window.screen.height * dpr),
+        refresh_hz: fps,
+        restore_on_disconnect: restore,
+      });
+    } else if (val === 'restore') {
+      sendDc({ type: 'set_display_mode', display_index: idx, width: 0, height: 0, refresh_hz: 0, restore_on_disconnect: restore });
+    } else {
+      const m = val.match(/^(\d+)x(\d+)(?:@(\d+))?$/);
+      if (m) {
+        sendDc({
+          type: 'set_display_mode',
+          display_index: idx,
+          width: Number(m[1]),
+          height: Number(m[2]),
+          refresh_hz: Number(m[3] || fps),
+          restore_on_disconnect: restore,
+        });
+      }
+    }
+    video.focus();
+  };
+  $('viewModeBtn').onclick = () => {
+    viewScaleMode = viewScaleMode === 'fit' ? 'fill' : (viewScaleMode === 'fill' ? 'original' : 'fit');
+    localStorage.setItem('nnremote.view_mode', viewScaleMode);
+    updateViewModeUi();
+    moreMenu.classList.remove('open');
+  };
+  scaleSelect.onchange = () => {
+    const pct = Number(scaleSelect.value);
+    if (!Number.isFinite(pct) || pct <= 0) return;
+    const idx = currentDisplayScale ? (currentDisplayScale.display_index || 0) : 0;
+    sendDc({ type: 'set_display_scale', display_index: idx, scale_pct: pct });
+    video.focus();
+  };
+  $('refreshWinBtn').onclick = () => {
+    sendDc({ type: 'list_windows' });
+    moreMenu.classList.remove('open');
+  };
+  $('keyframeBtn').onclick = () => {
+    sendDc({ type: 'request_keyframe' });
+    moreMenu.classList.remove('open');
+  };
+  $('touchModeBtn').onclick = () => {
+    trackpadMode = !trackpadMode;
+    $('touchModeLabel').textContent = trackpadMode ? t('touch_trackpad') : t('touch_direct');
+    $('touchModeBtn').classList.toggle('active', trackpadMode);
+    moreMenu.classList.remove('open');
+  };
+  $('mobileBarToggle').onclick = () => {
+    mobileBar.classList.toggle('visible');
+    moreMenu.classList.remove('open');
+  };
+  $('fullscreenBtn').onclick = () => {
+    if (!document.fullscreenElement) document.documentElement.requestFullscreen?.();
+    else document.exitFullscreen?.();
+  };
+  $('softKbBtn').onclick = () => imeInput.focus();
+  $('rightClickBtn').onclick = () => {
+    sendDc({ type: 'mouse_down', button: 2, norm_x: virtualCursor.x, norm_y: virtualCursor.y });
+    sendDc({ type: 'mouse_up', button: 2, norm_x: virtualCursor.x, norm_y: virtualCursor.y });
+  };
+
+  mobileBar.querySelectorAll('button[data-hid]').forEach((btn) => {
+    const hid = Number(btn.dataset.hid);
+    btn.onclick = () => {
+      sendDc({ type: 'hid_down', hid });
+      sendDc({ type: 'hid_up', hid });
+    };
+  });
+  mobileBar.querySelectorAll('button[data-mod]').forEach((btn) => {
+    const hid = Number(btn.dataset.mod);
+    btn.onclick = () => {
+      if (activeMods.has(hid)) {
+        activeMods.delete(hid);
+        btn.classList.remove('active');
+        sendDc({ type: 'hid_up', hid });
+      } else {
+        activeMods.add(hid);
+        btn.classList.add('active');
+        sendDc({ type: 'hid_down', hid });
+      }
+    };
+  });
+
+  $('clipBtn').onclick = () => {
+    moreMenu.classList.remove('open');
+    $('clipModal').classList.add('open');
+  };
+  $('clipCloseBtn').onclick = () => $('clipModal').classList.remove('open');
+  $('clipSendBtn').onclick = () => {
+    sendDc({ type: 'clipboard_text', text: $('clipArea').value });
+    $('clipModal').classList.remove('open');
+  };
+  $('clipCopyLocalBtn').onclick = () => {
+    navigator.clipboard?.writeText($('clipArea').value).catch(() => {});
+  };
+
+  async function disconnectAll() {
+    clearInterval(statsTimer);
+    clearTimeout(hudHideTimer);
+    statsTimer = null;
+    if (dc) { try { dc.close(); } catch {} dc = null; }
+    if (pc) { try { pc.close(); } catch {} pc = null; }
+    video.srcObject = null;
+    await fetch('/api/disconnect', { method: 'POST' }).catch(() => {});
+    document.body.classList.remove('in-session');
+    hudZone.classList.remove('collapsed');
+    moreMenu.classList.remove('open');
+    stageWrap.classList.remove('visible');
+    mobileBar.classList.remove('visible');
+    statsPill.style.display = 'none';
+    renderDisplayScale(null);
+    renderDisplayModes(null);
+    connectPanel.style.display = 'flex';
+    pathPill.textContent = t('disconnected');
+    statusDot.classList.remove('live');
+    refreshStatus();
+  }
+  $('disconnectBtn').onclick = disconnectAll;
+
+  // ==================== QR Camera / Image Import / #ticket= Auto-Connect ====================
+  let qrStream = null;
+  let qrScanRaf = 0;
+
+  function extractNnr1Ticket(raw) {
+    if (!raw) return null;
+    const s = String(raw).trim();
+    const idx = s.indexOf('nnr1:');
+    if (idx === -1) return null;
+    const tail = s.slice(idx);
+    const m = tail.match(/^nnr1:[A-Za-z0-9_-]+/);
+    return m ? m[0] : null;
+  }
+
+  function handleScannedPayload(rawText) {
+    const ticket = extractNnr1Ticket(rawText);
+    if (!ticket) {
+      setStatus(t('no_ticket_qr'));
+      return false;
+    }
+    stopQrCamera();
+    ticketInput.value = ticket;
+    startSession({ ticket });
+    return true;
+  }
+
+  function stopQrCamera() {
+    if (qrScanRaf) { cancelAnimationFrame(qrScanRaf); qrScanRaf = 0; }
+    if (qrStream) {
+      qrStream.getTracks().forEach((tr) => tr.stop());
+      qrStream = null;
+    }
+    $('qrVideo').srcObject = null;
+    $('qrModal').classList.remove('open');
+  }
+
+  async function startQrCamera() {
+    $('qrHint').textContent = '';
+    if (!('BarcodeDetector' in window) || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      setStatus(t('no_barcode_api'));
+      return;
+    }
+    try {
+      const detector = new BarcodeDetector({ formats: ['qr_code'] });
+      qrStream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: { ideal: 'environment' } },
+        audio: false,
+      });
+      const qrVideo = $('qrVideo');
+      qrVideo.srcObject = qrStream;
+      $('qrModal').classList.add('open');
+      $('qrHint').textContent = t('qr_hint');
+      await qrVideo.play();
+
+      const tick = async () => {
+        if (!qrStream) return;
+        try {
+          if (qrVideo.readyState >= 2) {
+            const codes = await detector.detect(qrVideo);
+            for (const c of codes) {
+              if (handleScannedPayload(c.rawValue)) return;
+            }
+          }
+        } catch {}
+        qrScanRaf = requestAnimationFrame(tick);
+      };
+      qrScanRaf = requestAnimationFrame(tick);
+    } catch (e) {
+      stopQrCamera();
+      setStatus(t('connect_err') + e.message);
+    }
+  }
+
+  async function decodeQrImageBlob(blob) {
+    if (!('BarcodeDetector' in window)) {
+      setStatus(t('no_barcode_api'));
+      return;
+    }
+    try {
+      const bmp = await createImageBitmap(blob);
+      const detector = new BarcodeDetector({ formats: ['qr_code'] });
+      const codes = await detector.detect(bmp);
+      bmp.close?.();
+      for (const c of codes) {
+        if (handleScannedPayload(c.rawValue)) return;
+      }
+      setStatus(t('no_ticket_qr'));
+    } catch (e) {
+      setStatus(t('connect_err') + e.message);
+    }
+  }
+
+  $('scanQrBtn').onclick = startQrCamera;
+  $('qrCloseBtn').onclick = stopQrCamera;
+  $('uploadQrBtn').onclick = () => $('qrFileInput').click();
+  $('qrFileInput').onchange = (e) => {
+    const file = e.target.files?.[0];
+    if (file) decodeQrImageBlob(file);
+    e.target.value = '';
+  };
+
+  connectPanel.addEventListener('dragover', (e) => { e.preventDefault(); });
+  connectPanel.addEventListener('drop', (e) => {
+    e.preventDefault();
+    const file = e.dataTransfer?.files?.[0];
+    if (file && file.type.startsWith('image/')) decodeQrImageBlob(file);
+  });
+  window.addEventListener('paste', (e) => {
+    if (connectPanel.style.display === 'none') return;
+    const items = e.clipboardData?.items || [];
+    for (const item of items) {
+      if (item.type.startsWith('image/')) {
+        const blob = item.getAsFile();
+        if (blob) { e.preventDefault(); decodeQrImageBlob(blob); return; }
+      }
+    }
+  });
+
+  function checkFragmentAutoConnect() {
+    const hash = window.location.hash;
+    if (!hash || !hash.includes('nnr1:')) return;
+    const params = new URLSearchParams(hash.slice(1));
+    const ticket = extractNnr1Ticket(params.get('ticket') || hash);
+    const pol = params.get('policy');
+    const relay = params.get('relay');
+    history.replaceState(null, '', window.location.pathname + window.location.search);
+    if (pol && ['public-p2p', 'lan-and-tailnet', 'tailnet-only', 'wan'].includes(pol)) {
+      policySelect.value = pol;
+      relayField.style.display = pol === 'wan' ? 'flex' : 'none';
+      const adv = document.getElementById('advancedNetDetails');
+      if (adv && pol !== 'public-p2p') adv.open = true;
+    }
+    if (relay) relayInput.value = relay;
+    if (ticket) {
+      ticketInput.value = ticket;
+      startSession({ ticket });
+    }
+  }
+
+  applyI18n();
+  refreshStatus();
+  checkFragmentAutoConnect();
+})();
+</script>
+</body>
+</html>

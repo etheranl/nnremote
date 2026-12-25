@@ -1,0 +1,121 @@
+name: Build All Platforms (macOS / Windows / Web / iOS / Android)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  macos-and-ios:
+    name: macOS App + Web + iOS SDK
+    runs-on: macos-15
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "14.0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchains (macOS + iOS)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Rust workspace clippy & tests
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
+
+      - name: macOS Swift end-to-end hardware tests
+        run: |
+          ./apps/macos/build.sh debug
+          swift test --package-path apps/macos
+
+      - name: Package signed macOS NNRemote.app + nn-cli + nn-web
+        run: |
+          cargo build --release -p nn-cli -p nn-web
+          ./apps/macos/package-app.sh release
+          codesign --verify --deep --strict apps/macos/dist/NNRemote.app
+          cp target/release/nn-cli apps/macos/dist/nn-cli
+          cp target/release/nn-web apps/macos/dist/nn-web
+          ditto -c -k --sequesterRsrc --keepParent apps/macos/dist/NNRemote.app apps/macos/dist/NNRemote-macos-arm64.zip
+
+      - name: Build & verify iOS Rust staticlib + Swift iOS SDK targets
+        run: |
+          ./apps/ios/build-ios.sh aarch64-apple-ios-sim debug
+          ./apps/ios/build-ios.sh aarch64-apple-ios release
+
+      - name: Upload macOS & Web artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: NNRemote-macos-arm64
+          path: |
+            apps/macos/dist/NNRemote-macos-arm64.zip
+            apps/macos/dist/nn-cli
+            apps/macos/dist/nn-web
+
+  windows:
+    name: Windows (x64 MSVC)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build, clippy & test NNRemote.exe + nn-web.exe
+        shell: pwsh
+        run: |
+          ./apps/windows/build.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --release -p nn-web
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item target\release\nn-web.exe apps\windows\dist\nn-web.exe -Force
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: NNRemote-windows-x64
+          path: |
+            apps/windows/dist/NNRemote.exe
+            apps/windows/dist/nn-cli.exe
+            apps/windows/dist/nn-web.exe
+
+  android:
+    name: Android APK (arm64-v8a + x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install Rust Android targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build Rust libnn_jni.so & Android APK
+        run: |
+          cargo install cargo-ndk --locked
+          chmod +x apps/android/build-android.sh
+          sdkmanager "ndk;27.2.12479018" "platforms;android-34" "build-tools;34.0.0" || true
+          ANDROID_NDK_HOME="$(ls -d ${ANDROID_SDK_ROOT:-$ANDROID_HOME}/ndk/* | tail -n 1)" \
+            cargo ndk -t arm64-v8a -t x86_64 -o apps/android/app/src/main/jniLibs \
+            build -p nn-jni --release
+          cd apps/android
+          gradle assembleDebug
+
+      - name: Upload Android APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: NNRemote-android-apk
+          path: apps/android/app/build/outputs/apk/debug/app-debug.apk

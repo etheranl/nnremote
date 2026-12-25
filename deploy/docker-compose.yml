@@ -1,0 +1,19 @@
+# 自建 iroh-relay 部署模板（单 443 端口 HTTPS/WSS + QAD）
+# 启动前请将 domain 替换为你自己的域名，并开放 443/tcp 与 7842/udp（或按配置调整）。
+
+services:
+  iroh-relay:
+    image: n0computer/iroh-relay:latest
+    container_name: nnremote-iroh-relay
+    restart: unless-stopped
+    ports:
+      - "443:443/tcp"
+      - "80:80/tcp"
+      - "7842:7842/udp"
+    volumes:
+      - ./iroh-relay.toml:/etc/iroh-relay/config.toml:ro
+      - iroh_relay_certs:/var/lib/iroh-relay/certs
+    command: ["--config-path", "/etc/iroh-relay/config.toml"]
+
+volumes:
+  iroh_relay_certs:

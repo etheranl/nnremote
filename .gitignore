@@ -1,0 +1,14 @@
+/target
+/apps/macos/.build
+/apps/macos/dist
+/apps/windows/dist
+/apps/ios/.build
+/apps/ios/.build-ios
+/apps/android/.gradle
+/apps/android/app/build
+/apps/android/local.properties
+**/*.rs.bk
+.DS_Store
+*.pem
+*.key
+.nnremote-dev/

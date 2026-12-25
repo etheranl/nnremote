@@ -1,0 +1,4 @@
+module CNNCore {
+    header "nn_core_shim.h"
+    export *
+}

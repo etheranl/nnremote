@@ -1,0 +1,839 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>NNRemote — Native Remote Desktop</title>
+<meta name="description" content="Fast, private, zero-account native remote desktop for macOS, Windows, Android, iOS & Web." />
+<meta name="theme-color" content="#FBFBFD" media="(prefers-color-scheme: light)" />
+<meta name="theme-color" content="#09090B" media="(prefers-color-scheme: dark)" />
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 512 512'%3E%3Cdefs%3E%3ClinearGradient id='b' x1='0%25' y1='0%25' x2='100%25' y2='100%25'%3E%3Cstop offset='0%25' stop-color='%23091432'/%3E%3Cstop offset='100%25' stop-color='%23152E6E'/%3E%3C/linearGradient%3E%3ClinearGradient id='m' x1='0%25' y1='0%25' x2='100%25' y2='100%25'%3E%3Cstop offset='0%25' stop-color='%2338BDF8'/%3E%3Cstop offset='100%25' stop-color='%2310B981'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='512' height='512' rx='116' fill='url(%23b)'/%3E%3Crect x='208' y='104' width='198' height='220' rx='36' fill='none' stroke='url(%23m)' stroke-width='28'/%3E%3Crect x='106' y='188' width='198' height='220' rx='36' fill='%230E2050' stroke='%23FFFFFF' stroke-width='28'/%3E%3Cpath d='M172 346 V236 Q172 214 192 224 L320 288 Q340 298 340 276 V166' fill='none' stroke='url(%23m)' stroke-width='30' stroke-linecap='round'/%3E%3C/svg%3E" />
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #FBFBFD;
+    --surface: #FFFFFF;
+    --well: #F5F5F7;
+    --border: rgba(0, 0, 0, 0.09);
+    --border-strong: rgba(0, 0, 0, 0.18);
+    --text: #1D1D1F;
+    --muted: #6E6E73;
+    --accent: #007AFF;
+    --accent-hover: #0066D6;
+    --accent-soft: rgba(0, 122, 255, 0.10);
+    --accent-border: rgba(0, 122, 255, 0.24);
+    --warn-bg: rgba(255, 149, 0, 0.08);
+    --warn-border: rgba(255, 149, 0, 0.26);
+    --warn-text: #8A4B00;
+    --radius: 14px;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #09090B;
+      --surface: #141416;
+      --well: #1C1C1F;
+      --border: rgba(255, 255, 255, 0.10);
+      --border-strong: rgba(255, 255, 255, 0.22);
+      --text: #F4F4F5;
+      --muted: #A1A1AA;
+      --accent: #0A84FF;
+      --accent-hover: #2E95FF;
+      --accent-soft: rgba(10, 132, 255, 0.14);
+      --accent-border: rgba(10, 132, 255, 0.34);
+      --warn-bg: rgba(255, 159, 10, 0.10);
+      --warn-border: rgba(255, 159, 10, 0.28);
+      --warn-text: #FCD34D;
+    }
+  }
+
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    line-height: 1.55;
+    -webkit-font-smoothing: antialiased;
+  }
+  a { color: inherit; text-decoration: none; }
+
+  .wrap {
+    max-width: 980px;
+    margin: 0 auto;
+    padding: 0 24px 72px;
+  }
+
+  header {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 16px;
+    padding: 20px 0;
+    border-bottom: 1px solid var(--border);
+  }
+  .brand {
+    display: flex; align-items: center; gap: 10px;
+  }
+  .brand svg {
+    width: 28px; height: 28px; flex-shrink: 0;
+    border-radius: 7px;
+  }
+  .brand-name {
+    font-size: 16px; font-weight: 600; letter-spacing: -0.015em;
+  }
+  .nav-right {
+    display: flex; align-items: center; gap: 10px;
+  }
+  .nav-link {
+    font-size: 13px; color: var(--muted); padding: 6px 10px; border-radius: 8px;
+    transition: color 0.15s ease, background 0.15s ease;
+  }
+  .nav-link:hover { color: var(--text); background: var(--well); }
+
+  select.lang-select {
+    background: var(--surface);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    padding: 6px 10px;
+    font-size: 12.5px;
+    cursor: pointer;
+    outline: none;
+  }
+  select.lang-select:hover { border-color: var(--border-strong); }
+
+  /* Editorial Hero */
+  .hero {
+    text-align: center;
+    padding: 56px 0 18px;
+  }
+  .eyebrow {
+    display: inline-flex; align-items: center; gap: 8px;
+    padding: 4px 12px;
+    border-radius: 999px;
+    font-size: 12px; font-weight: 500;
+    color: var(--muted);
+    background: var(--well);
+    border: 1px solid var(--border);
+    margin-bottom: 18px;
+  }
+  .eyebrow strong { color: var(--text); font-weight: 600; }
+
+  h1 {
+    margin: 0 auto 14px;
+    max-width: 720px;
+    font-size: clamp(30px, 4.8vw, 48px);
+    line-height: 1.14;
+    letter-spacing: -0.03em;
+    font-weight: 700;
+  }
+  .hero-desc {
+    margin: 0 auto 28px;
+    max-width: 660px;
+    font-size: 15.5px;
+    color: var(--muted);
+    line-height: 1.65;
+  }
+
+  .cta-box {
+    display: flex; flex-wrap: wrap;
+    align-items: center; justify-content: center;
+    gap: 10px;
+  }
+  .btn-primary {
+    display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+    padding: 12px 24px;
+    border-radius: 11px;
+    font-size: 14.5px; font-weight: 600;
+    color: #FFFFFF;
+    background: var(--accent);
+    border: 1px solid transparent;
+    transition: background 0.15s ease, transform 0.12s ease;
+    cursor: pointer;
+  }
+  .btn-primary:hover { background: var(--accent-hover); }
+  .btn-primary:active { transform: scale(0.985); }
+
+  .btn-secondary {
+    display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+    padding: 12px 18px;
+    border-radius: 11px;
+    font-size: 14px; font-weight: 500;
+    color: var(--text);
+    background: var(--surface);
+    border: 1px solid var(--border);
+    transition: border-color 0.15s ease, background 0.15s ease;
+  }
+  .btn-secondary:hover {
+    border-color: var(--border-strong);
+    background: var(--well);
+  }
+
+  .meta-line {
+    margin-top: 14px;
+    font-size: 12.5px;
+    color: var(--muted);
+    display: flex; flex-wrap: wrap;
+    justify-content: center; align-items: center;
+    gap: 8px 16px;
+  }
+  .meta-line a { color: var(--accent); }
+  .meta-line a:hover { text-decoration: underline; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+
+  /* Real macOS Window Proof */
+  .showcase {
+    margin: 28px auto 12px;
+    max-width: 820px;
+  }
+  .showcase img {
+    display: block;
+    width: 100%;
+    height: auto;
+    border-radius: 12px;
+  }
+
+  /* Section Headings */
+  .section-head {
+    display: flex; align-items: baseline; justify-content: space-between;
+    flex-wrap: wrap; gap: 8px 16px;
+    margin: 44px 0 16px;
+    padding-top: 28px;
+    border-top: 1px solid var(--border);
+  }
+  .section-head h2 {
+    margin: 0; font-size: 20px; font-weight: 600; letter-spacing: -0.02em;
+  }
+  .section-head span { font-size: 13px; color: var(--muted); }
+
+  /* Platform Grid */
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
+    gap: 14px;
+  }
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 18px 20px;
+    display: flex; flex-direction: column; gap: 10px;
+  }
+  .card.recommended {
+    border-color: var(--accent-border);
+    box-shadow: 0 0 0 1px var(--accent-soft);
+  }
+  .card-top {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  }
+  .card-title { font-size: 15px; font-weight: 600; }
+  .card-sub { font-size: 12.5px; color: var(--muted); margin: 0; }
+  .rec-badge {
+    display: inline-flex; align-items: center;
+    font-size: 11px; font-weight: 600;
+    padding: 2px 9px; border-radius: 999px;
+    background: var(--accent-soft);
+    color: var(--accent);
+    white-space: nowrap; flex-shrink: 0;
+  }
+  .dl-list {
+    display: flex; flex-direction: column; gap: 7px; margin-top: 2px;
+  }
+  .dl-item {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 9px 12px;
+    border-radius: 10px;
+    background: var(--well);
+    border: 1px solid transparent;
+    transition: border-color 0.15s ease, background 0.15s ease;
+  }
+  .dl-item:hover {
+    border-color: var(--border-strong);
+    background: var(--surface);
+  }
+  .dl-item-name { font-size: 13px; font-weight: 500; }
+  .dl-item-meta { font-size: 11.5px; color: var(--muted); margin-top: 1px; }
+  .dl-arrow {
+    display: inline-flex; align-items: center; gap: 4px;
+    font-size: 12.5px; font-weight: 500; color: var(--accent);
+    white-space: nowrap; flex-shrink: 0;
+  }
+
+  .tip-box {
+    margin-top: 18px;
+    background: var(--warn-bg);
+    border: 1px solid var(--warn-border);
+    border-radius: 12px;
+    padding: 12px 16px;
+    font-size: 12.5px;
+    color: var(--warn-text);
+  }
+  .tip-box code {
+    background: rgba(128, 128, 128, 0.16);
+    padding: 2px 7px; border-radius: 6px;
+    color: var(--text);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 12px;
+  }
+
+  /* Quiet 3-Column Feature Strip */
+  .feat-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 24px;
+  }
+  @media (max-width: 720px) {
+    .feat-grid { grid-template-columns: 1fr; gap: 18px; }
+  }
+  .feat-item h3 {
+    margin: 0 0 6px; font-size: 14.5px; font-weight: 600;
+  }
+  .feat-item p {
+    margin: 0; font-size: 13px; color: var(--muted); line-height: 1.6;
+  }
+
+  footer {
+    margin-top: 52px;
+    padding-top: 20px;
+    border-top: 1px solid var(--border);
+    display: flex; flex-wrap: wrap;
+    align-items: center; justify-content: space-between; gap: 12px;
+    font-size: 12.5px; color: var(--muted);
+  }
+  footer a:hover { color: var(--text); }
+
+  @media (max-width: 640px) {
+    .hero { padding: 36px 0 8px; }
+    .btn-primary, .btn-secondary { width: 100%; }
+  }
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div class="brand">
+        <svg viewBox="0 0 512 512" aria-hidden="true">
+          <defs>
+            <clipPath id="c"><rect width="512" height="512" rx="116"/></clipPath>
+            <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stop-color="#091432"/><stop offset="100%" stop-color="#152E6E"/>
+            </linearGradient>
+            <linearGradient id="mint" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stop-color="#38BDF8"/><stop offset="100%" stop-color="#10B981"/>
+            </linearGradient>
+            <linearGradient id="bridge" x1="0%" y1="20%" x2="100%" y2="80%">
+              <stop offset="0%" stop-color="#FFFFFF"/><stop offset="35%" stop-color="#7DD3FC"/><stop offset="100%" stop-color="#10B981"/>
+            </linearGradient>
+            <mask id="m">
+              <rect width="512" height="512" fill="#FFF"/>
+              <line x1="258" y1="257" x2="324" y2="290" stroke="#000" stroke-width="48" stroke-linecap="round"/>
+            </mask>
+          </defs>
+          <g clip-path="url(#c)"><rect width="512" height="512" fill="url(#bg)"/></g>
+          <rect x="208" y="104" width="198" height="220" rx="36" fill="rgba(56,189,248,0.14)" stroke="url(#mint)" stroke-width="26"/>
+          <rect x="106" y="188" width="198" height="220" rx="36" fill="#0E2050"/>
+          <rect x="106" y="188" width="198" height="220" rx="36" fill="none" stroke="#FFFFFF" stroke-width="26" mask="url(#m)"/>
+          <path d="M 172 346 V 236 Q 172 214 192 224 L 320 288 Q 340 298 340 276 V 166" fill="none" stroke="url(#bridge)" stroke-width="28" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+        <span class="brand-name">NNRemote</span>
+      </div>
+      <div class="nav-right">
+        <a id="githubNavLink" class="nav-link" href="https://github.com/etheranl/nnremote/releases" target="_blank" rel="noopener">GitHub Releases</a>
+        <select id="langSelect" class="lang-select" aria-label="Language">
+          <option value="zh-CN">简体中文</option>
+          <option value="en">English</option>
+          <option value="ru">Русский</option>
+          <option value="fr">Français</option>
+        </select>
+      </div>
+    </header>
+
+    <section class="hero">
+      <div class="eyebrow">
+        <strong id="versionPill">v0.1.0</strong>
+        <span>·</span>
+        <span data-i18n="pill.cdn">免登录边缘直链下载</span>
+      </div>
+      <h1 data-i18n="hero.title">在另一台设备上，打开你的电脑</h1>
+      <p class="hero-desc" data-i18n="hero.desc">
+        无需注册账号，打开即连。优先自动公网 P2P 打洞与局域网/Tailscale 直连，严苛网络自动加密中继保通；原生支持 48 kHz 系统音频、拖拽加密传文件与独立单窗口镜像。
+      </p>
+      <div class="cta-box">
+        <a id="primaryBtn" class="btn-primary" href="#downloads">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v12m0 0l-5-5m5 5l5-5M4 20h16"/></svg>
+          <span id="primaryBtnText">下载 NNRemote</span>
+        </a>
+        <a id="secondaryBtn" class="btn-secondary" href="#downloads" style="display:none;">
+          <span id="secondaryBtnText"></span>
+        </a>
+        <a id="allPlatformsBtn" class="btn-secondary" href="#downloads">
+          <span data-i18n="btn.all">全部平台</span>
+        </a>
+      </div>
+      <div class="meta-line">
+        <span id="detectedOsText"></span>
+        <span id="releaseDateText"></span>
+        <a id="checksumsLink" href="#" style="display:none;" data-i18n="meta.checksums">SHA256SUMS.txt 校验</a>
+        <a id="githubLink" href="https://github.com/etheranl/nnremote/releases" target="_blank" rel="noopener" data-i18n="btn.github">GitHub 备用下载</a>
+      </div>
+
+      <div class="showcase">
+        <picture>
+          <source srcset="./assets/nnremote-macos-dark.png" media="(prefers-color-scheme: dark)" />
+          <img src="./assets/nnremote-macos-light.png" alt="NNRemote macOS Native Frosted Glass Interface" width="1400" height="940" loading="eager" />
+        </picture>
+      </div>
+    </section>
+
+    <div class="section-head" id="downloads">
+      <h2 data-i18n="sec.downloads">全平台直链下载</h2>
+      <span data-i18n="sec.downloads_sub">无需登录 · 附 SHA-256 校验文件</span>
+    </div>
+    <div class="grid" id="platformGrid"></div>
+
+    <div class="tip-box" id="macTip" style="display:none;">
+      <strong data-i18n="tip.mac_title">macOS 首次打开提示：</strong>
+      <span data-i18n="tip.mac_body">若系统提示“无法验证开发者”，拖入应用程序文件夹后在终端执行一次</span>
+      <code>xattr -cr /Applications/NNRemote.app</code>
+      <span data-i18n="tip.mac_tail">即可正常打开。</span>
+    </div>
+
+    <div class="section-head">
+      <h2 data-i18n="sec.why">设计原则与核心能力</h2>
+    </div>
+    <div class="feat-grid">
+      <div class="feat-item">
+        <h3 data-i18n="feat.1.t">优先直连，无需折腾网络</h3>
+        <p data-i18n="feat.1.d">默认启用公网 P2P 打洞与 UPnP/NAT-PMP 端口映射，遇严苛企业 NAT 自动通过加密中继保通；同时保留纯局域网/Tailscale 隔离与自建中继选项。</p>
+      </div>
+      <div class="feat-item">
+        <h3 data-i18n="feat.2.t">原生硬件渲染、音频与文件传输</h3>
+        <p data-i18n="feat.2.d">基于 macOS Metal/VideoToolbox 与 Windows D3D11 全链路硬编硬解，内置 48 kHz 零虚拟声卡音频、BLAKE3 加密传文件、开机托盘常驻与断线自动重连。</p>
+      </div>
+      <div class="feat-item">
+        <h3 data-i18n="feat.3.t">零账号 · 端到端加密主权</h3>
+        <p data-i18n="feat.3.d">没有云端账号与订阅绑定。基于 Ed25519 设备身份与一次性二维码/连接码配对，全程 QUIC TLS 1.3 加密，中继节点无法查看你的画面、输入与文件。</p>
+      </div>
+    </div>
+
+    <footer>
+      <span>NNRemote · MIT / Apache-2.0 Open Source</span>
+      <span>
+        <a href="https://github.com/etheranl/nnremote/releases" target="_blank" rel="noopener">GitHub Releases</a>
+      </span>
+    </footer>
+  </div>
+
+<script>
+(() => {
+  const I18N = {
+    'zh-CN': {
+      'pill.cdn': '免登录边缘直链 · 大陆高速下载',
+      'hero.title': '在另一台设备上，打开你的电脑',
+      'hero.desc': '无需注册账号，打开即连。优先自动公网 P2P 打洞与局域网/Tailscale 直连，严苛网络自动加密中继保通；原生支持 48 kHz 系统音频、拖拽加密传文件与独立单窗口镜像。',
+      'btn.all': '查看全部平台',
+      'btn.github': 'GitHub 备用下载',
+      'meta.checksums': 'SHA256SUMS.txt 校验',
+      'sec.downloads': '全平台直链下载',
+      'sec.downloads_sub': '免登录直链 · 附 SHA-256 完整性校验',
+      'sec.why': '设计原则与核心能力',
+      'feat.1.t': '优先直连，无需折腾网络',
+      'feat.1.d': '默认启用公网 P2P 打洞与 UPnP/NAT-PMP 端口映射，遇严苛企业 NAT 自动通过加密中继保通；同时保留纯局域网/Tailscale 隔离与自建中继选项。',
+      'feat.2.t': '原生硬件渲染、音频与文件传输',
+      'feat.2.d': '基于 macOS Metal/VideoToolbox 与 Windows D3D11 全链路硬编硬解，内置 48 kHz 零虚拟声卡音频、BLAKE3 加密传文件、开机托盘常驻与断线自动重连。',
+      'feat.3.t': '零账号 · 端到端加密主权',
+      'feat.3.d': '没有云端账号与订阅绑定。基于 Ed25519 设备身份与一次性二维码/连接码配对，全程 QUIC TLS 1.3 加密，中继节点无法查看你的画面、输入与文件。',
+      'tip.mac_title': 'macOS 首次打开提示：',
+      'tip.mac_body': '若系统提示“无法验证开发者”，拖入应用程序文件夹后在终端执行一次',
+      'tip.mac_tail': '即可正常打开。',
+      'os.detected': '已识别设备：',
+      'cta.download': '下载',
+      'cta.portable': '绿色便携版 (.exe)',
+      'cta.setup': '安装版 (.exe)',
+      'dl.now': '下载',
+      'card.recommended': '当前设备推荐',
+      'p.mac.title': 'macOS',
+      'p.mac.sub': 'Apple Silicon · macOS 14+ · 原生毛玻璃 · 零驱动音频',
+      'p.win.title': 'Windows',
+      'p.win.sub': 'x64 · Windows 10/11 · Mica 质感 · UAC 锁屏服务',
+      'p.android.title': 'Android',
+      'p.android.sub': 'Android 8.0+ · arm64 + x86_64 通用包 · 扫码秒连',
+      'p.webcli.title': 'Web 网关 / Linux / CLI',
+      'p.webcli.sub': '浏览器免装访问网关与命令行诊断工具',
+      'p.ios.title': 'iOS SDK 核心包',
+      'p.ios.sub': '预编译 arm64 静态库与 Xcode 工程配置',
+      'lbl.mac_dmg': '磁盘安装包 (.dmg)',
+      'lbl.mac_zip': '压缩包 (.zip)',
+      'lbl.win_setup': '正式安装向导 (Setup .exe)',
+      'lbl.win_exe': '单文件便携版 (.exe)',
+      'lbl.win_zip': '完整工具包 (.zip 含 Web/CLI)',
+      'lbl.android_apk': '通用安装包 (.apk)',
+      'lbl.web_linux': 'Linux x64 Web 网关',
+      'lbl.web_mac': 'macOS Web 网关',
+      'lbl.cli_linux': 'Linux x64 CLI',
+      'lbl.ios_core': 'iOS arm64 Core SDK',
+    },
+    'en': {
+      'pill.cdn': 'Direct Edge Mirror · No Login Required',
+      'hero.title': 'Open your computer, from any other device.',
+      'hero.desc': 'Zero accounts, zero subscriptions. Direct UDP P2P hole-punching and LAN/Tailscale links with automatic encrypted relay fallback, 48 kHz driverless audio, encrypted file transfer, and native per-window streaming.',
+      'btn.all': 'All Platforms',
+      'btn.github': 'GitHub Releases (Fallback)',
+      'meta.checksums': 'SHA256SUMS.txt',
+      'sec.downloads': 'Direct Downloads',
+      'sec.downloads_sub': 'Fast edge delivery · Verified SHA-256 checksums',
+      'sec.why': 'Built for Speed and Privacy',
+      'feat.1.t': 'Direct First, Zero Network Setup',
+      'feat.1.d': 'Automatic UDP P2P traversal and UPnP/NAT-PMP mapping prioritize direct links, falling back to an encrypted relay on strict corporate NATs, while preserving LAN/Tailscale-only and self-hosted relay modes.',
+      'feat.2.t': 'Native Hardware Media & File Transfer',
+      'feat.2.d': 'Native macOS Metal/VideoToolbox and Windows D3D11 pipelines, driverless 48 kHz stereo audio, BLAKE3-verified chunked file transfer, tray resident mode, and auto-reconnect.',
+      'feat.3.t': 'Zero Accounts · End-to-End Sovereignty',
+      'feat.3.d': 'No cloud login required. Ed25519 device keys with one-time QR/code pairing over QUIC TLS 1.3 ensure relays can never inspect your screen, input, or files.',
+      'tip.mac_title': 'macOS first-launch tip:',
+      'tip.mac_body': 'If macOS Gatekeeper warns about an unverified developer, drag NNRemote to Applications and run',
+      'tip.mac_tail': 'once in Terminal.',
+      'os.detected': 'Detected: ',
+      'cta.download': 'Download for',
+      'cta.portable': 'Portable (.exe)',
+      'cta.setup': 'Installer (.exe)',
+      'dl.now': 'Download',
+      'card.recommended': 'Recommended',
+      'p.mac.title': 'macOS',
+      'p.mac.sub': 'Apple Silicon · macOS 14+ · Frosted Glass · Driverless Audio',
+      'p.win.title': 'Windows',
+      'p.win.sub': 'x64 · Windows 10/11 · Mica UI · UAC Service',
+      'p.android.title': 'Android',
+      'p.android.sub': 'Android 8.0+ · Universal arm64 + x86_64 APK · QR Pairing',
+      'p.webcli.title': 'Web Viewer / Linux / CLI',
+      'p.webcli.sub': 'Browser WebRTC gateway & diagnostic CLI tools',
+      'p.ios.title': 'iOS SDK Core',
+      'p.ios.sub': 'Prebuilt arm64 staticlib + Xcode project.yml',
+      'lbl.mac_dmg': 'Disk Image (.dmg)',
+      'lbl.mac_zip': 'App Archive (.zip)',
+      'lbl.win_setup': 'Setup Installer (.exe)',
+      'lbl.win_exe': 'Portable Single File (.exe)',
+      'lbl.win_zip': 'Full Bundle (.zip + Web/CLI)',
+      'lbl.android_apk': 'Universal APK (.apk)',
+      'lbl.web_linux': 'Linux x64 Web Gateway',
+      'lbl.web_mac': 'macOS Web Gateway',
+      'lbl.cli_linux': 'Linux x64 CLI',
+      'lbl.ios_core': 'iOS arm64 Core SDK',
+    },
+    'ru': {
+      'pill.cdn': 'Прямое зеркало · Без регистрации',
+      'hero.title': 'Откройте свой компьютер с любого устройства',
+      'hero.desc': 'Без аккаунтов и подписок. Автоматический P2P-проброс, локальная сеть и Tailscale, резервный шифрованный ретранслятор, звук 48 кГц без драйверов и передача файлов.',
+      'btn.all': 'Все платформы',
+      'btn.github': 'GitHub Releases (резерв)',
+      'meta.checksums': 'SHA256SUMS.txt',
+      'sec.downloads': 'Прямая загрузка',
+      'sec.downloads_sub': 'Без входа в аккаунт · Проверка SHA-256',
+      'sec.why': 'Ключевые возможности',
+      'feat.1.t': 'Прямое соединение без настройки',
+      'feat.1.d': 'UPnP/NAT-PMP и UDP-проброс в приоритете, резервный шифрованный ретранслятор на строгих NAT, а также режимы LAN/Tailscale и свой ретранслятор.',
+      'feat.2.t': 'Аппаратное видео, звук и файлы',
+      'feat.2.d': 'Metal/VideoToolbox и D3D11, стереозвук 48 кГц, передача файлов с проверкой BLAKE3 и автопереподключение.',
+      'feat.3.t': 'Без облачных аккаунтов · E2E',
+      'feat.3.d': 'Ключи Ed25519, вход по QR-коду и сквозное шифрование QUIC TLS 1.3.',
+      'tip.mac_title': 'Подсказка для macOS:',
+      'tip.mac_body': 'Если Gatekeeper блокирует запуск, выполните в Терминале:',
+      'tip.mac_tail': 'один раз.',
+      'os.detected': 'Система: ',
+      'cta.download': 'Скачать для',
+      'cta.portable': 'Портативная (.exe)',
+      'cta.setup': 'Установщик (.exe)',
+      'dl.now': 'Скачать',
+      'card.recommended': 'Рекомендуется',
+      'p.mac.title': 'macOS (Apple Silicon)',
+      'p.mac.sub': 'macOS 14+ · Меню-бар · Автозапуск · Звук',
+      'p.win.title': 'Windows (x64)',
+      'p.win.sub': 'Windows 10/11 · Mica · Трей · Служба UAC',
+      'p.android.title': 'Android (8.0+)',
+      'p.android.sub': 'Универсальный APK · QR-подключение',
+      'p.webcli.title': 'Web-шлюз / Linux / CLI',
+      'p.webcli.sub': 'Браузерный шлюз WebRTC и CLI',
+      'p.ios.title': 'iOS SDK Core',
+      'p.ios.sub': 'Собранный arm64 staticlib + Xcode',
+      'lbl.mac_dmg': 'Установщик (.dmg)',
+      'lbl.mac_zip': 'Архив (.zip)',
+      'lbl.win_setup': 'Установщик (Setup .exe)',
+      'lbl.win_exe': 'Портативный (.exe)',
+      'lbl.win_zip': 'Полный пакет (.zip)',
+      'lbl.android_apk': 'Универсальный (.apk)',
+      'lbl.web_linux': 'Linux x64 Web-шлюз',
+      'lbl.web_mac': 'macOS Web-шлюз',
+      'lbl.cli_linux': 'Linux x64 CLI',
+      'lbl.ios_core': 'iOS arm64 Core SDK',
+    },
+    'fr': {
+      'pill.cdn': 'Miroir direct rapide · Sans compte',
+      'hero.title': 'Ouvrez votre ordinateur depuis un autre appareil',
+      'hero.desc': 'Sans compte ni abonnement. Connexion directe P2P, LAN et Tailscale avec relais chiffré en secours, audio 48 kHz sans pilote et transfert de fichiers chiffré.',
+      'btn.all': 'Toutes les plateformes',
+      'btn.github': 'GitHub Releases (secours)',
+      'meta.checksums': 'SHA256SUMS.txt',
+      'sec.downloads': 'Téléchargements directs',
+      'sec.downloads_sub': 'Sans connexion · Vérifiés SHA-256',
+      'sec.why': 'Principes et fonctionnalités',
+      'feat.1.t': 'Direct en priorité, sans configuration',
+      'feat.1.d': 'P2P UDP et UPnP/NAT-PMP activés par défaut avec relais chiffré en secours, tout en gardant les modes LAN/Tailscale et relais auto-hébergé.',
+      'feat.2.t': 'Décodage matériel, audio et fichiers',
+      'feat.2.d': 'Metal/VideoToolbox et D3D11, audio stéréo 48 kHz, transfert BLAKE3 et reconnexion automatique.',
+      'feat.3.t': 'Zéro compte · Chiffrement E2E',
+      'feat.3.d': 'Clés Ed25519, appairage par QR code et QUIC TLS 1.3 de bout en bout.',
+      'tip.mac_title': 'Astuce macOS :',
+      'tip.mac_body': 'Si Gatekeeper bloque la première ouverture, exécutez une fois :',
+      'tip.mac_tail': 'dans le Terminal.',
+      'os.detected': 'Système : ',
+      'cta.download': 'Télécharger pour',
+      'cta.portable': 'Portable (.exe)',
+      'cta.setup': 'Installateur (.exe)',
+      'dl.now': 'Télécharger',
+      'card.recommended': 'Recommandé',
+      'p.mac.title': 'macOS (Apple Silicon)',
+      'p.mac.sub': 'macOS 14+ · Barre des menus · Audio natif',
+      'p.win.title': 'Windows (x64)',
+      'p.win.sub': 'Windows 10/11 · Mica · Barre d’état · Service UAC',
+      'p.android.title': 'Android (8.0+)',
+      'p.android.sub': 'APK universel arm64-v8a + x86_64 · QR Code',
+      'p.webcli.title': 'Passerelle Web / Linux / CLI',
+      'p.webcli.sub': 'Accès navigateur WebRTC et outils CLI',
+      'p.ios.title': 'SDK iOS Core',
+      'p.ios.sub': 'Bibliothèque arm64 + Xcode project.yml',
+      'lbl.mac_dmg': 'Image disque (.dmg)',
+      'lbl.mac_zip': 'Archive (.zip)',
+      'lbl.win_setup': 'Installateur (Setup .exe)',
+      'lbl.win_exe': 'Portable (.exe)',
+      'lbl.win_zip': 'Pack complet (.zip)',
+      'lbl.android_apk': 'APK universel (.apk)',
+      'lbl.web_linux': 'Passerelle Web Linux x64',
+      'lbl.web_mac': 'Passerelle Web macOS',
+      'lbl.cli_linux': 'CLI Linux x64',
+      'lbl.ios_core': 'SDK iOS arm64',
+    },
+  };
+
+  function detectLang() {
+    const saved = localStorage.getItem('nnremote_dl_lang');
+    if (saved && I18N[saved]) return saved;
+    const nav = (navigator.language || 'en').toLowerCase();
+    if (nav.startsWith('zh')) return 'zh-CN';
+    if (nav.startsWith('ru')) return 'ru';
+    if (nav.startsWith('fr')) return 'fr';
+    return 'en';
+  }
+
+  function detectOS() {
+    const ua = navigator.userAgent || '';
+    if (/Android/i.test(ua)) return 'android';
+    if (/iPhone|iPad|iPod/i.test(ua)) return 'ios';
+    if (/Win/i.test(ua)) return 'windows';
+    if (/Mac/i.test(ua)) return 'macos';
+    if (/Linux/i.test(ua)) return 'linux';
+    return 'windows';
+  }
+
+  function fmtSize(bytes) {
+    if (!bytes || bytes <= 0) return '';
+    const mb = bytes / (1024 * 1024);
+    return mb >= 1 ? `${mb.toFixed(1)} MB` : `${Math.round(bytes / 1024)} KB`;
+  }
+
+  let currentLang = detectLang();
+  const os = detectOS();
+  let manifest = null;
+
+  const langSelect = document.getElementById('langSelect');
+  langSelect.value = currentLang;
+  langSelect.addEventListener('change', () => {
+    currentLang = langSelect.value;
+    localStorage.setItem('nnremote_dl_lang', currentLang);
+    render();
+  });
+
+  function t(key) {
+    return (I18N[currentLang] && I18N[currentLang][key]) || I18N.en[key] || key;
+  }
+
+  function buildFallbackManifest() {
+    const tag = 'v0.1.0';
+    const base = `https://github.com/etheranl/nnremote/releases/download/${tag}`;
+    return {
+      tag_name: tag,
+      version: '0.1.0',
+      published_at: '',
+      github_url: `https://github.com/etheranl/nnremote/releases/tag/${tag}`,
+      sha256sums_url: `${base}/SHA256SUMS.txt`,
+      downloads: {
+        macos_arm64_dmg: { url: `${base}/NNRemote-${tag}-macos-arm64.dmg` },
+        macos_arm64_zip: { url: `${base}/NNRemote-${tag}-macos-arm64.zip` },
+        windows_x64_exe: { url: `${base}/NNRemote-${tag}-windows-x64.exe` },
+        windows_x64_zip: { url: `${base}/NNRemote-${tag}-windows-x64.zip` },
+        android_apk: { url: `${base}/NNRemote-${tag}-android-universal.apk` },
+        web_linux_x64: { url: `${base}/nn-web-${tag}-linux-x64.tar.gz` },
+        web_macos_arm64: { url: `${base}/nn-web-${tag}-macos-arm64.tar.gz` },
+        cli_linux_x64: { url: `${base}/nn-cli-${tag}-linux-x64.tar.gz` },
+        ios_core_arm64: { url: `${base}/NNRemote-${tag}-ios-core-arm64.tar.gz` },
+      },
+    };
+  }
+
+  function render() {
+    document.documentElement.lang = currentLang;
+    document.querySelectorAll('[data-i18n]').forEach((el) => {
+      el.textContent = t(el.dataset.i18n);
+    });
+
+    const m = manifest || buildFallbackManifest();
+    const dl = m.downloads || {};
+    document.getElementById('versionPill').textContent = m.tag_name || 'v0.1.0';
+    if (m.github_url) {
+      document.getElementById('githubLink').href = m.github_url;
+      document.getElementById('githubNavLink').href = m.github_url;
+    }
+    const csEl = document.getElementById('checksumsLink');
+    if (m.sha256sums_url) {
+      csEl.href = m.sha256sums_url;
+      csEl.style.display = 'inline';
+    }
+    if (m.published_at) {
+      document.getElementById('releaseDateText').textContent = m.published_at.slice(0, 10);
+    }
+
+    const osNames = {
+      macos: 'macOS (Apple Silicon)',
+      windows: 'Windows (x64)',
+      android: 'Android',
+      linux: 'Linux (x64)',
+      ios: 'iOS',
+    };
+    document.getElementById('detectedOsText').textContent = `${t('os.detected')}${osNames[os] || os}`;
+    document.getElementById('macTip').style.display = os === 'macos' ? 'block' : 'none';
+
+    const primaryBtn = document.getElementById('primaryBtn');
+    const primaryText = document.getElementById('primaryBtnText');
+    const secondaryBtn = document.getElementById('secondaryBtn');
+    const secondaryText = document.getElementById('secondaryBtnText');
+    secondaryBtn.style.display = 'none';
+
+    if (os === 'macos' && dl.macos_arm64_dmg) {
+      primaryBtn.href = dl.macos_arm64_dmg.url;
+      const sz = fmtSize(dl.macos_arm64_dmg.size);
+      primaryText.textContent = `${t('cta.download')} macOS (.dmg)${sz ? ' · ' + sz : ''}`;
+    } else if (os === 'windows' && (dl.windows_x64_setup || dl.windows_x64_exe)) {
+      const main = dl.windows_x64_setup || dl.windows_x64_exe;
+      const label = dl.windows_x64_setup ? t('cta.setup') : t('cta.portable');
+      primaryBtn.href = main.url;
+      const sz = fmtSize(main.size);
+      primaryText.textContent = `${t('cta.download')} Windows ${label}${sz ? ' · ' + sz : ''}`;
+      if (dl.windows_x64_setup && dl.windows_x64_exe) {
+        secondaryBtn.href = dl.windows_x64_exe.url;
+        secondaryText.textContent = `${t('cta.portable')}${dl.windows_x64_exe.size ? ' · ' + fmtSize(dl.windows_x64_exe.size) : ''}`;
+        secondaryBtn.style.display = 'inline-flex';
+      }
+    } else if (os === 'android' && dl.android_apk) {
+      primaryBtn.href = dl.android_apk.url;
+      const sz = fmtSize(dl.android_apk.size);
+      primaryText.textContent = `${t('cta.download')} Android (.apk)${sz ? ' · ' + sz : ''}`;
+    } else if (os === 'linux' && dl.web_linux_x64) {
+      primaryBtn.href = dl.web_linux_x64.url;
+      primaryText.textContent = `${t('cta.download')} Linux x64`;
+    } else if (dl.windows_x64_exe) {
+      primaryBtn.href = dl.windows_x64_exe.url;
+      primaryText.textContent = `${t('cta.download')} NNRemote`;
+    }
+
+    const cards = [
+      {
+        id: 'macos',
+        title: t('p.mac.title'),
+        sub: t('p.mac.sub'),
+        items: [
+          dl.macos_arm64_dmg && { label: t('lbl.mac_dmg'), ...dl.macos_arm64_dmg },
+          dl.macos_arm64_zip && { label: t('lbl.mac_zip'), ...dl.macos_arm64_zip },
+        ].filter(Boolean),
+      },
+      {
+        id: 'windows',
+        title: t('p.win.title'),
+        sub: t('p.win.sub'),
+        items: [
+          dl.windows_x64_setup && { label: t('lbl.win_setup'), ...dl.windows_x64_setup },
+          dl.windows_x64_exe && { label: t('lbl.win_exe'), ...dl.windows_x64_exe },
+          dl.windows_x64_zip && { label: t('lbl.win_zip'), ...dl.windows_x64_zip },
+        ].filter(Boolean),
+      },
+      {
+        id: 'android',
+        title: t('p.android.title'),
+        sub: t('p.android.sub'),
+        items: [
+          dl.android_apk && { label: t('lbl.android_apk'), ...dl.android_apk },
+        ].filter(Boolean),
+      },
+      {
+        id: 'linux',
+        title: t('p.webcli.title'),
+        sub: t('p.webcli.sub'),
+        items: [
+          dl.web_linux_x64 && { label: t('lbl.web_linux'), ...dl.web_linux_x64 },
+          dl.web_macos_arm64 && { label: t('lbl.web_mac'), ...dl.web_macos_arm64 },
+          dl.cli_linux_x64 && { label: t('lbl.cli_linux'), ...dl.cli_linux_x64 },
+        ].filter(Boolean),
+      },
+      {
+        id: 'ios',
+        title: t('p.ios.title'),
+        sub: t('p.ios.sub'),
+        items: [
+          dl.ios_core_arm64 && { label: t('lbl.ios_core'), ...dl.ios_core_arm64 },
+        ].filter(Boolean),
+      },
+    ];
+
+    const grid = document.getElementById('platformGrid');
+    grid.innerHTML = '';
+    for (const c of cards) {
+      if (!c.items.length) continue;
+      const isRec = c.id === os;
+      const el = document.createElement('div');
+      el.className = `card${isRec ? ' recommended' : ''}`;
+      el.innerHTML = `
+        <div class="card-top">
+          <span class="card-title">${c.title}</span>
+          ${isRec ? `<span class="rec-badge">${t('card.recommended')}</span>` : ''}
+        </div>
+        <p class="card-sub">${c.sub}</p>
+        <div class="dl-list">
+          ${c.items.map((it) => `
+            <a class="dl-item" href="${it.url}">
+              <div>
+                <div class="dl-item-name">${it.label}</div>
+                <div class="dl-item-meta mono">${[fmtSize(it.size), it.sha256 ? 'SHA256 ' + it.sha256.slice(0, 10) + '…' : ''].filter(Boolean).join(' · ')}</div>
+              </div>
+              <span class="dl-arrow">
+                ${t('dl.now')}
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14m0 0l-5-5m5 5l5-5"/></svg>
+              </span>
+            </a>
+          `).join('')}
+        </div>
+      `;
+      grid.appendChild(el);
+    }
+  }
+
+  async function init() {
+    render();
+    try {
+      const resp = await fetch('./latest.json', { cache: 'no-cache' });
+      if (resp.ok) {
+        manifest = await resp.json();
+        render();
+      }
+    } catch (_) {}
+  }
+  init();
+})();
+</script>
+</body>
+</html>

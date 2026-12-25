@@ -1,0 +1,62 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <clipPath id="nnClip">
+      <rect width="512" height="512" rx="116"/>
+    </clipPath>
+    <linearGradient id="nnBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#091432"/>
+      <stop offset="100%" stop-color="#152E6E"/>
+    </linearGradient>
+    <linearGradient id="nnMint" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#10B981"/>
+    </linearGradient>
+    <linearGradient id="nnBridge" x1="0%" y1="20%" x2="100%" y2="80%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="35%" stop-color="#7DD3FC"/>
+      <stop offset="100%" stop-color="#10B981"/>
+    </linearGradient>
+    <linearGradient id="nnGlassMint" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#10B981" stop-opacity="0.06"/>
+    </linearGradient>
+    <linearGradient id="nnGlassFront" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1E3A8A" stop-opacity="0.94"/>
+      <stop offset="100%" stop-color="#0E2050" stop-opacity="0.98"/>
+    </linearGradient>
+    <mask id="nnWhiteBezelMask">
+      <rect width="512" height="512" fill="#FFFFFF"/>
+      <line x1="258" y1="257" x2="324" y2="290" stroke="#000000" stroke-width="48" stroke-linecap="round"/>
+    </mask>
+    <filter id="nnBridgeShadow" x="-15%" y="-15%" width="130%" height="130%">
+      <feDropShadow dx="0" dy="4" stdDeviation="6" flood-color="#050C20" flood-opacity="0.48"/>
+    </filter>
+  </defs>
+
+  <g clip-path="url(#nnClip)">
+    <rect width="512" height="512" fill="url(#nnBg)"/>
+  </g>
+
+  <!-- Remote Display (back-right frosted glass frame) -->
+  <rect x="208" y="104" width="198" height="220" rx="36"
+        fill="url(#nnGlassMint)" stroke="url(#nnMint)" stroke-width="26"/>
+
+  <!-- Local Display (front-left frosted glass panel + masked white bezel) -->
+  <rect x="106" y="188" width="198" height="220" rx="36"
+        fill="url(#nnGlassFront)"/>
+  <rect x="119" y="201" width="172" height="194" rx="24"
+        fill="#FFFFFF" fill-opacity="0.06"/>
+  <rect x="106" y="188" width="198" height="220" rx="36"
+        fill="none" stroke="#FFFFFF" stroke-width="26" mask="url(#nnWhiteBezelMask)"/>
+
+  <!-- Luminous Interwoven N Conduit -->
+  <path d="M 172 346
+           V 236
+           Q 172 214 192 224
+           L 320 288
+           Q 340 298 340 276
+           V 166"
+        fill="none" stroke="url(#nnBridge)" stroke-width="28"
+        stroke-linecap="round" stroke-linejoin="round"
+        filter="url(#nnBridgeShadow)"/>
+</svg>

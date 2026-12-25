@@ -1,0 +1,83 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 315" width="880" height="315" role="img" aria-label="NNRemote 工作原理流程图">
+  <defs>
+    <linearGradient id="bg3" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#070B16"/>
+      <stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+    <marker id="arrowCyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0,1 L9,5 L0,9 z" fill="#38BDF8"/>
+    </marker>
+    <marker id="arrowGreen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0,1 L9,5 L0,9 z" fill="#34D399"/>
+    </marker>
+    <marker id="arrowAmber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0,1 L9,5 L0,9 z" fill="#F59E0B"/>
+    </marker>
+  </defs>
+  <rect width="880" height="315" rx="16" fill="url(#bg3)" stroke="#1E293B" stroke-width="1.5"/>
+
+  <text x="24" y="35" fill="#F8FAFC" font-family="-apple-system,PingFang SC,Microsoft YaHei,sans-serif" font-size="17" font-weight="700">画面与操作如何毫秒级直达你的设备</text>
+  <text x="24" y="53" fill="#94A3B8" font-family="-apple-system,PingFang SC,Microsoft YaHei,sans-serif" font-size="11.5">端到端加密直连隧道 · 显卡硬件零拷贝加速 · 键鼠永远优先于视频发送</text>
+
+  <!-- 左栏：你的电脑（被控端） -->
+  <rect x="24" y="68" width="252" height="226" rx="12" fill="#0D1527" stroke="#38BDF8" stroke-opacity="0.35"/>
+  <text x="38" y="90" fill="#38BDF8" font-family="-apple-system,PingFang SC,Microsoft YaHei,sans-serif" font-size="12" font-weight="700">你的电脑（被控端 Host）</text>
+
+  <rect x="36" y="102" width="228" height="44" rx="8" fill="#141F38" stroke="#1E3A5F"/>
+  <text x="48" y="120" fill="#F8FAFC" font-family="-apple-system,PingFang SC,Microsoft YaHei,sans-serif" font-size="11.5" font-weight="700">1. 抓取整屏或单个应用窗口</text>
+  <text x="48" y="136" fill="#94A3B8" font-family="-apple-system,PingFang SC,sans-serif" font-size="10">ScreenCaptureKit · WGC · 显卡直出 NV12</text>
+
+  <rect x="36" y="156" width="228" height="44" rx="8" fill="#141F38" stroke="#1E3A5F"/>
+  <text x="48" y="174" fill="#F8FAFC" font-family="-apple-system,PingFang SC,Microsoft YaHei,sans-serif" font-size="11.5" font-weight="700">2. 显卡硬件低延迟编码</text>
+  <text x="48" y="190" fill="#94A3B8" font-family="-apple-system,PingFang SC,sans-serif" font-size="10">VideoToolbox · Media Foundation (H.264/HEVC)</text>
+
+  <rect x="36" y="210" width="228" height="32" rx="8" fill="#1D1912" stroke="#92400E"/>
+  <text x="48" y="230" fill="#FBBF24" font-family="-apple-system,PingFang SC,Microsoft YaHei,sans-serif" font-size="10.8" font-weight="600">每 250ms 自动调节画质码率 (ABR)</text>
+
+  <rect x="36" y="250" width="228" height="32" rx="8" fill="#0B241D" stroke="#065F46"/>
+  <text x="48" y="270" fill="#34D399" font-family="-apple-system,PingFang SC,Microsoft YaHei,sans-serif" font-size="10.8" font-weight="600">瞬时回放键鼠与输入法（断线自动松键）</text>
+
+  <!-- 中栏：加密直连隧道 -->
+  <rect x="308" y="68" width="264" height="226" rx="12" fill="#0D1527" stroke="#6366F1" stroke-opacity="0.45"/>
+  <text x="322" y="90" fill="#A5B4FC" font-family="-apple-system,PingFang SC,Microsoft YaHei,sans-serif" font-size="12" font-weight="700">端到端加密直连隧道 (QUIC)</text>
+  <text x="322" y="105" fill="#64748B" font-family="-apple-system,PingFang SC,sans-serif" font-size="10">局域网 · 系统 Tailscale · 自建中继（BBR3）</text>
+
+  <rect x="320" y="118" width="240" height="46" rx="8" fill="#111F3A" stroke="#0284C7"/>
+  <text x="332" y="136" fill="#38BDF8" font-family="-apple-system,PingFang SC,Microsoft YaHei,sans-serif" font-size="11.5" font-weight="700">高清视频车道（零花屏分段）</text>
+  <text x="332" y="152" fill="#94A3B8" font-family="-apple-system,PingFang SC,sans-serif" font-size="10">多窗口独立流 · 拥塞即刻切新关键帧</text>
+
+  <rect x="320" y="172" width="240" height="46" rx="8" fill="#1E1836" stroke="#7C3AED"/>
+  <text x="332" y="190" fill="#C4B5FD" font-family="-apple-system,PingFang SC,Microsoft YaHei,sans-serif" font-size="11.5" font-weight="700">弱网自动纠错车道（0-RTT）</text>
+  <text x="332" y="206" fill="#94A3B8" font-family="-apple-system,PingFang SC,sans-serif" font-size="10">GF(256) RS-FEC · 丢包原地数学还原</text>
+
+  <rect x="320" y="226" width="240" height="54" rx="8" fill="#09261E" stroke="#10B981"/>
+  <text x="332" y="245" fill="#34D399" font-family="-apple-system,PingFang SC,Microsoft YaHei,sans-serif" font-size="11.5" font-weight="700">键鼠特快专道（最高优先级）</text>
+  <text x="332" y="261" fill="#A7F3D0" font-family="-apple-system,PingFang SC,sans-serif" font-size="10">1000Hz 鼠标直发（0.41 µs 零排队）</text>
+  <text x="332" y="274" fill="#A7F3D0" font-family="-apple-system,PingFang SC,sans-serif" font-size="10">键盘、中文输入法与防泄露剪贴板同步</text>
+
+  <!-- 右栏：你的任意设备 -->
+  <rect x="604" y="68" width="252" height="226" rx="12" fill="#0D1527" stroke="#34D399" stroke-opacity="0.35"/>
+  <text x="618" y="90" fill="#34D399" font-family="-apple-system,PingFang SC,Microsoft YaHei,sans-serif" font-size="12" font-weight="700">你的任意设备（全五端）</text>
+
+  <rect x="616" y="104" width="228" height="48" rx="8" fill="#141F38" stroke="#1E3A5F"/>
+  <text x="628" y="122" fill="#F8FAFC" font-family="-apple-system,PingFang SC,Microsoft YaHei,sans-serif" font-size="11.5" font-weight="700">智能防花屏校验</text>
+  <text x="628" y="138" fill="#94A3B8" font-family="-apple-system,PingFang SC,sans-serif" font-size="10">0-RTT 纠错抢先出画 · 拦截残缺帧</text>
+
+  <rect x="616" y="162" width="228" height="48" rx="8" fill="#141F38" stroke="#1E3A5F"/>
+  <text x="628" y="180" fill="#F8FAFC" font-family="-apple-system,PingFang SC,Microsoft YaHei,sans-serif" font-size="11.5" font-weight="700">显卡零拷贝硬解上屏</text>
+  <text x="628" y="196" fill="#94A3B8" font-family="-apple-system,PingFang SC,sans-serif" font-size="10">Metal · D3D11 · Surface · WebRTC</text>
+
+  <rect x="616" y="220" width="228" height="62" rx="8" fill="#0B241D" stroke="#065F46"/>
+  <text x="628" y="240" fill="#34D399" font-family="-apple-system,PingFang SC,Microsoft YaHei,sans-serif" font-size="11.5" font-weight="700">轻量原生客户端与浏览器</text>
+  <text x="628" y="256" fill="#94A3B8" font-family="-apple-system,PingFang SC,sans-serif" font-size="10">macOS · Win · iOS · Android · Web</text>
+  <text x="628" y="270" fill="#94A3B8" font-family="-apple-system,PingFang SC,sans-serif" font-size="10">支持 英 / 中 / 俄 / 法 四国语言</text>
+
+  <!-- 箭头 -->
+  <line x1="264" y1="168" x2="316" y2="146" stroke="#38BDF8" stroke-width="2" marker-end="url(#arrowCyan)"/>
+  <line x1="264" y1="184" x2="316" y2="194" stroke="#38BDF8" stroke-width="2" marker-end="url(#arrowCyan)"/>
+  <line x1="560" y1="142" x2="612" y2="128" stroke="#38BDF8" stroke-width="2" marker-end="url(#arrowCyan)"/>
+  <line x1="560" y1="194" x2="612" y2="140" stroke="#38BDF8" stroke-width="2" marker-end="url(#arrowCyan)"/>
+  <path d="M 320,158 C 292,158 292,226 266,226" fill="none" stroke="#F59E0B" stroke-width="1.6" stroke-dasharray="4,3" marker-end="url(#arrowAmber)"/>
+  <line x1="616" y1="254" x2="564" y2="254" stroke="#34D399" stroke-width="2" marker-end="url(#arrowGreen)"/>
+  <line x1="320" y1="264" x2="268" y2="264" stroke="#34D399" stroke-width="2" marker-end="url(#arrowGreen)"/>
+</svg>

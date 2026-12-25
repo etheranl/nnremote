@@ -1,0 +1,41 @@
+services:
+  iroh-relay:
+    image: n0computer/iroh-relay:latest
+    container_name: nnremote-iroh-relay
+    restart: unless-stopped
+    command:
+      - "--dev"
+    ports:
+      # STUN UDP port for direct NAT hole-punching
+      - "3478:3478/udp"
+    expose:
+      - "3340"
+    networks:
+      - relay_net
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: nnremote-relay-caddy
+    restart: unless-stopped
+    environment:
+      RELAY_DOMAIN: ${RELAY_DOMAIN:?Set RELAY_DOMAIN in .env, e.g. relay.example.com}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - iroh-relay
+    networks:
+      - relay_net
+
+volumes:
+  caddy_data:
+  caddy_config:
+
+networks:
+  relay_net:
+    driver: bridge

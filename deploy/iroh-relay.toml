@@ -1,0 +1,21 @@
+# nnremote 自建 iroh-relay 示例配置
+# 参考：https://docs.iroh.computer/deployment/relay
+
+enable_relay = true
+http_bind_addr = "[::]:80"
+
+[tls]
+https_bind_addr = "[::]:443"
+cert_mode = "LetsEncrypt"
+hostname = "relay.example.com"
+contact = "admin@example.com"
+cert_dir = "/var/lib/iroh-relay/certs"
+prod_tls = true
+
+[enable_quic_addr_discovery]
+bind_addr = "[::]:7842"
+
+[limits]
+# 按需限制单连接与总带宽，防止中继流量失控
+accept_conn_limit = 200.0
+accept_conn_burst = 100

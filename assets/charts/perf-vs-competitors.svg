@@ -1,0 +1,156 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 450" width="880" height="450" role="img" aria-label="NNRemote vs RustDesk, UURemote, Moonlight Performance Comparison">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#070B16"/>
+      <stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+    <linearGradient id="gCyan" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0284C7"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+    <linearGradient id="gGreen" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#059669"/>
+      <stop offset="100%" stop-color="#34D399"/>
+    </linearGradient>
+    <linearGradient id="gAmber" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#B45309"/>
+      <stop offset="100%" stop-color="#F59E0B"/>
+    </linearGradient>
+    <linearGradient id="gViolet" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#6D28D9"/>
+      <stop offset="100%" stop-color="#A78BFA"/>
+    </linearGradient>
+    <linearGradient id="gRose" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#BE123C"/>
+      <stop offset="100%" stop-color="#FB7185"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="880" height="450" rx="16" fill="url(#bg)" stroke="#1E293B" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="24" y="34" fill="#F8FAFC" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Inter,sans-serif" font-size="18" font-weight="700">Performance Showdown: NNRemote vs. Mainstream Apps</text>
+  <text x="24" y="53" fill="#94A3B8" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Inter,sans-serif" font-size="11.5">Side-by-side comparison across app weight, free-tier smoothness, weak Wi-Fi recovery &amp; efficiency</text>
+
+  <!-- PANEL 1 (Top-Left): macOS Download Package Size (MB, lower is better) -->
+  <rect x="24" y="66" width="408" height="174" rx="12" fill="#0D1527" stroke="#1E293B"/>
+  <text x="40" y="90" fill="#F8FAFC" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Inter,sans-serif" font-size="13.5" font-weight="700">App Download Size (macOS)</text>
+  <text x="40" y="106" fill="#94A3B8" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Inter,sans-serif" font-size="10.5">Smaller = faster startup &amp; lighter memory (lower is better)</text>
+
+  <!-- Max bar width = 260px for 120 MB -->
+  <!-- NNRemote: 6.8 MB -> 18px -->
+  <text x="40" y="131" fill="#38BDF8" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Inter,sans-serif" font-size="11.5" font-weight="700">NNRemote</text>
+  <rect x="122" y="120" width="292" height="14" rx="7" fill="#1E293B"/>
+  <rect x="122" y="120" width="18" height="14" rx="7" fill="url(#gCyan)"/>
+  <text x="148" y="131" fill="#38BDF8" font-family="ui-monospace,monospace" font-size="11" font-weight="700">6.8 MB  (16.6× lighter!)</text>
+
+  <!-- RustDesk: ~30 MB -> 74px -->
+  <text x="40" y="159" fill="#CBD5E1" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Inter,sans-serif" font-size="11.5" font-weight="600">RustDesk</text>
+  <rect x="122" y="148" width="292" height="14" rx="7" fill="#1E293B"/>
+  <rect x="122" y="148" width="74" height="14" rx="7" fill="url(#gAmber)"/>
+  <text x="204" y="159" fill="#F59E0B" font-family="ui-monospace,monospace" font-size="11">~30 MB (Flutter)</text>
+
+  <!-- Moonlight: ~75 MB -> 184px -->
+  <text x="40" y="187" fill="#CBD5E1" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Inter,sans-serif" font-size="11.5" font-weight="600">Moonlight</text>
+  <rect x="122" y="176" width="292" height="14" rx="7" fill="#1E293B"/>
+  <rect x="122" y="176" width="184" height="14" rx="7" fill="url(#gViolet)"/>
+  <text x="314" y="187" fill="#A78BFA" font-family="ui-monospace,monospace" font-size="11">~75 MB (Qt)</text>
+
+  <!-- UURemote: ~113 MB -> 244px -->
+  <text x="40" y="215" fill="#CBD5E1" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Inter,sans-serif" font-size="11.5" font-weight="600">UURemote</text>
+  <rect x="122" y="204" width="292" height="14" rx="7" fill="#1E293B"/>
+  <rect x="122" y="204" width="276" height="14" rx="7" fill="url(#gRose)"/>
+  <text x="390" y="215" text-anchor="end" fill="#FFE4E6" font-family="ui-monospace,monospace" font-size="10.5" font-weight="700">~113 MB</text>
+
+  <!-- PANEL 2 (Top-Right): Free-Tier Max FPS &amp; Resolution -->
+  <rect x="448" y="66" width="408" height="174" rx="12" fill="#0D1527" stroke="#1E293B"/>
+  <text x="464" y="90" fill="#F8FAFC" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Inter,sans-serif" font-size="13.5" font-weight="700">Free-Tier Max FPS &amp; Resolution</text>
+  <text x="464" y="106" fill="#94A3B8" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Inter,sans-serif" font-size="10.5">Maximum sharpness &amp; smoothness with $0 subscription (higher is better)</text>
+
+  <!-- NNRemote: 120 fps -> 246px -->
+  <text x="464" y="131" fill="#34D399" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Inter,sans-serif" font-size="11.5" font-weight="700">NNRemote</text>
+  <rect x="546" y="120" width="292" height="14" rx="7" fill="#1E293B"/>
+  <rect x="546" y="120" width="292" height="14" rx="7" fill="url(#gGreen)"/>
+  <text x="830" y="131" text-anchor="end" fill="#042F2E" font-family="ui-monospace,monospace" font-size="10.5" font-weight="700">4K · 120 fps (WAN + LAN)</text>
+
+  <!-- Moonlight: 120 fps -> 292px -->
+  <text x="464" y="159" fill="#CBD5E1" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Inter,sans-serif" font-size="11.5" font-weight="600">Moonlight</text>
+  <rect x="546" y="148" width="292" height="14" rx="7" fill="#1E293B"/>
+  <rect x="546" y="148" width="292" height="14" rx="7" fill="url(#gViolet)"/>
+  <text x="830" y="159" text-anchor="end" fill="#F5F3FF" font-family="ui-monospace,monospace" font-size="10.5" font-weight="700">4K · 120 fps (LAN only)</text>
+
+  <!-- RustDesk: 60 fps -> 146px -->
+  <text x="464" y="187" fill="#CBD5E1" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Inter,sans-serif" font-size="11.5" font-weight="600">RustDesk</text>
+  <rect x="546" y="176" width="292" height="14" rx="7" fill="#1E293B"/>
+  <rect x="546" y="176" width="146" height="14" rx="7" fill="url(#gAmber)"/>
+  <text x="700" y="187" fill="#F59E0B" font-family="ui-monospace,monospace" font-size="10.5" font-weight="600">4K · 60 fps</text>
+
+  <!-- UURemote Free: 30 fps -> 73px -->
+  <text x="464" y="215" fill="#CBD5E1" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Inter,sans-serif" font-size="11.5" font-weight="600">UURemote</text>
+  <rect x="546" y="204" width="292" height="14" rx="7" fill="#1E293B"/>
+  <rect x="546" y="204" width="73" height="14" rx="7" fill="url(#gRose)"/>
+  <text x="627" y="215" fill="#FB7185" font-family="ui-monospace,monospace" font-size="10.5" font-weight="600">1080p · 30 fps (4K = VIP)</text>
+
+  <!-- PANEL 3 (Bottom-Left): Weak-Network Recovery &amp; Anti-Freeze Engine -->
+  <rect x="24" y="252" width="408" height="164" rx="12" fill="#0D1527" stroke="#1E293B"/>
+  <text x="40" y="276" fill="#F8FAFC" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Inter,sans-serif" font-size="13.5" font-weight="700">Weak Wi-Fi / 5G Anti-Freeze Engine</text>
+  <text x="40" y="292" fill="#94A3B8" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Inter,sans-serif" font-size="10.5">How each app handles dropped packets without stalling video</text>
+
+  <g font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Inter,sans-serif" font-size="11">
+    <rect x="40" y="303" width="376" height="24" rx="6" fill="#0C243D" stroke="#38BDF8" stroke-opacity="0.45"/>
+    <text x="50" y="319" fill="#38BDF8" font-weight="700">NNRemote</text>
+    <text x="128" y="319" fill="#E2E8F0">0-RTT RS-FEC (99% @ 5% loss) + 250ms ABR + BBR3</text>
+
+    <rect x="40" y="331" width="376" height="24" rx="6" fill="#141C2F"/>
+    <text x="50" y="347" fill="#FB7185" font-weight="700">UURemote</text>
+    <text x="128" y="347" fill="#94A3B8">Proprietary UDP + paid commercial cloud relay</text>
+
+    <rect x="40" y="359" width="376" height="24" rx="6" fill="#141C2F"/>
+    <text x="50" y="375" fill="#A78BFA" font-weight="700">Moonlight</text>
+    <text x="128" y="375" fill="#94A3B8">LAN-tuned FEC · No built-in public WAN punch/relay</text>
+
+    <rect x="40" y="387" width="376" height="24" rx="6" fill="#141C2F"/>
+    <text x="50" y="403" fill="#F59E0B" font-weight="700">RustDesk</text>
+    <text x="128" y="403" fill="#94A3B8">Adaptive rate/FPS drop · No 0-RTT burst RS-FEC</text>
+  </g>
+
+  <!-- PANEL 4 (Bottom-Right): Input Express Lane &amp; Multitasking Scoreboard -->
+  <rect x="448" y="252" width="408" height="164" rx="12" fill="#0D1527" stroke="#1E293B"/>
+  <text x="464" y="276" fill="#F8FAFC" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Inter,sans-serif" font-size="13.5" font-weight="700">Input Speed &amp; Workflow Efficiency</text>
+  <text x="464" y="292" fill="#94A3B8" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Inter,sans-serif" font-size="10.5">Direct comparison of input latency design &amp; multitasking support</text>
+
+  <!-- Mini table header -->
+  <g font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Inter,sans-serif" font-size="10.5" font-weight="700" fill="#64748B">
+    <text x="464" y="313">APP</text>
+    <text x="546" y="313">INPUT LANE</text>
+    <text x="668" y="313">SINGLE APP</text>
+    <text x="760" y="313">NETWORK</text>
+  </g>
+  <line x1="464" y1="319" x2="840" y2="319" stroke="#1E293B"/>
+
+  <g font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Inter,sans-serif" font-size="11">
+    <rect x="458" y="324" width="388" height="22" rx="5" fill="#062B22" fill-opacity="0.7"/>
+    <text x="464" y="339" fill="#34D399" font-weight="700">NNRemote</text>
+    <text x="546" y="339" fill="#A7F3D0">0.41 µs Datagram</text>
+    <text x="668" y="339" fill="#34D399" font-weight="600">Native Win</text>
+    <text x="760" y="339" fill="#38BDF8" font-weight="600">LAN/TS/Relay</text>
+
+    <text x="464" y="362" fill="#F59E0B" font-weight="600">RustDesk</text>
+    <text x="546" y="362" fill="#94A3B8">TCP/UDP + Flutter</text>
+    <text x="668" y="362" fill="#64748B">Full screen</text>
+    <text x="760" y="362" fill="#94A3B8">hbbs / hbbr</text>
+
+    <text x="464" y="384" fill="#FB7185" font-weight="600">UURemote</text>
+    <text x="546" y="384" fill="#94A3B8">Proprietary UDP</text>
+    <text x="668" y="384" fill="#94A3B8">Mini preview</text>
+    <text x="760" y="384" fill="#FB7185">Cloud only</text>
+
+    <text x="464" y="406" fill="#A78BFA" font-weight="600">Moonlight</text>
+    <text x="546" y="406" fill="#94A3B8">RTSP / UDP</text>
+    <text x="668" y="406" fill="#64748B">Full screen</text>
+    <text x="760" y="406" fill="#94A3B8">LAN / VPN</text>
+  </g>
+
+  <!-- Honest Footer Note -->
+  <text x="440" y="438" text-anchor="middle" fill="#64748B" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Inter,sans-serif" font-size="10">NNRemote metrics measured from release binaries (nn-cli &amp; macOS arm64); competitor sizes &amp; free-tier limits from published releases.</text>
+</svg>

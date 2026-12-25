@@ -1,0 +1,17 @@
+[package]
+name = "nn-jni"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Android Rust JNI native bridge for NNRemote (Controller + Host)"
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+bytes.workspace = true
+iroh.workspace = true
+jni = "0.21"
+nn-core = { path = "../nn-core" }
+serde_json.workspace = true
+tokio.workspace = true

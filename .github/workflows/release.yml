@@ -1,0 +1,418 @@
+name: Release NNRemote (All Platforms)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
+        default: "v0.1.0"
+
+permissions:
+  contents: write
+
+jobs:
+  prepare:
+    name: Resolve Release Tag
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          VERSION="${TAG#v}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+  build-macos:
+    name: macOS DMG/ZIP + Web/CLI + iOS Core
+    needs: prepare
+    runs-on: macos-15
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "14.0"
+      TAG: ${{ needs.prepare.outputs.tag }}
+      APP_VERSION: ${{ needs.prepare.outputs.version }}
+      NNREMOTE_R2_BASE_URL: ${{ vars.R2_PUBLIC_BASE_URL }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchains (macOS + iOS)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Import Apple Developer ID certificate (if configured)
+        env:
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+        run: |
+          if [ -n "$MACOS_CERT_P12_BASE64" ]; then
+            security create-keychain -p "ci-build" build.keychain
+            security default-keychain -s build.keychain
+            security unlock-keychain -p "ci-build" build.keychain
+            echo "$MACOS_CERT_P12_BASE64" | base64 --decode > cert.p12
+            security import cert.p12 -k build.keychain -P "$MACOS_CERT_PASSWORD" -T /usr/bin/codesign
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "ci-build" build.keychain
+            rm -f cert.p12
+          else
+            echo "No MACOS_CERT_P12_BASE64 secret configured; using ad-hoc signing."
+          fi
+
+      - name: Build macOS signed .app, DMG, ZIP & CLI/Web
+        env:
+          CODESIGN_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+        run: |
+          mkdir -p release-out
+          export CODESIGN_IDENTITY="${CODESIGN_IDENTITY:--}"
+          ./apps/macos/package-app.sh release
+          codesign --verify --deep --strict apps/macos/dist/NNRemote.app
+
+          # macOS drag-to-Applications DMG
+          mkdir -p dmg-stage
+          cp -R apps/macos/dist/NNRemote.app dmg-stage/NNRemote.app
+          ln -s /Applications dmg-stage/Applications
+          hdiutil create -volname "NNRemote ${TAG}" \
+            -srcfolder dmg-stage \
+            -ov -format UDZO \
+            "release-out/NNRemote-${TAG}-macos-arm64.dmg"
+
+          # Optional Apple Notarization + Stapling when Developer ID secrets are configured
+          if [ "$CODESIGN_IDENTITY" != "-" ] && [ -n "$APPLE_ID" ] && [ -n "$APPLE_TEAM_ID" ] && [ -n "$APPLE_APP_SPECIFIC_PASSWORD" ]; then
+            codesign --force --timestamp --sign "$CODESIGN_IDENTITY" "release-out/NNRemote-${TAG}-macos-arm64.dmg"
+            xcrun notarytool submit "release-out/NNRemote-${TAG}-macos-arm64.dmg" \
+              --apple-id "$APPLE_ID" \
+              --team-id "$APPLE_TEAM_ID" \
+              --password "$APPLE_APP_SPECIFIC_PASSWORD" \
+              --wait
+            xcrun stapler staple "release-out/NNRemote-${TAG}-macos-arm64.dmg"
+            xcrun stapler staple apps/macos/dist/NNRemote.app
+          fi
+
+          # macOS ZIP
+          ditto -c -k --sequesterRsrc --keepParent \
+            apps/macos/dist/NNRemote.app \
+            "release-out/NNRemote-${TAG}-macos-arm64.zip"
+
+          # macOS Web Viewer & CLI binaries
+          cargo build --release -p nn-web -p nn-cli
+          tar -czf "release-out/nn-web-${TAG}-macos-arm64.tar.gz" -C target/release nn-web
+          tar -czf "release-out/nn-cli-${TAG}-macos-arm64.tar.gz" -C target/release nn-cli
+
+      - name: Build iOS arm64 staticlib SDK bundle
+        run: |
+          ./apps/ios/build-ios.sh aarch64-apple-ios release
+          mkdir -p ios-stage
+          cp target/aarch64-apple-ios/release/libnn_core.a ios-stage/
+          cp crates/nn-core/include/nn_core.h ios-stage/
+          cp apps/ios/project.yml ios-stage/
+          tar -czf "release-out/NNRemote-${TAG}-ios-core-arm64.tar.gz" -C ios-stage .
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: release-out/*
+
+  build-windows:
+    name: Windows x64 Portable EXE & ZIP
+    needs: prepare
+    runs-on: windows-latest
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
+      NNREMOTE_R2_BASE_URL: ${{ vars.R2_PUBLIC_BASE_URL }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build Windows NNRemote.exe, Setup Installer, nn-web.exe & nn-cli.exe
+        shell: pwsh
+        env:
+          APP_VERSION: ${{ needs.prepare.outputs.version }}
+          WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        run: |
+          cargo build --release -p nn-win -p nn-web -p nn-cli
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          New-Item -ItemType Directory -Force -Path release-out, win-stage | Out-Null
+          Copy-Item target\release\NNRemote.exe win-stage\NNRemote.exe -Force
+          Copy-Item target\release\nn-web.exe win-stage\nn-web.exe -Force
+          Copy-Item target\release\nn-cli.exe win-stage\nn-cli.exe -Force
+          Copy-Item README.md win-stage\README.md -Force
+
+          # Build formal NSIS Setup Installer (Start Menu + Desktop + optional UAC unattended service)
+          $makensis = (Get-Command makensis -ErrorAction SilentlyContinue)?.Source
+          if (-not $makensis -and (Test-Path "C:\Program Files (x86)\NSIS\makensis.exe")) {
+            $makensis = "C:\Program Files (x86)\NSIS\makensis.exe"
+          }
+          if (-not $makensis) {
+            choco install nsis -y --no-progress | Out-Host
+            if (Test-Path "C:\Program Files (x86)\NSIS\makensis.exe") {
+              $makensis = "C:\Program Files (x86)\NSIS\makensis.exe"
+            } else {
+              $makensis = (Get-Command makensis -ErrorAction SilentlyContinue)?.Source
+            }
+          }
+          $setupOut = (Resolve-Path release-out).Path + "\NNRemote-$env:TAG-windows-x64-setup.exe"
+          $stageAbs = (Resolve-Path win-stage).Path
+          if ($makensis) {
+            & $makensis "/DAPP_VERSION=$env:APP_VERSION" "/DSTAGE_DIR=$stageAbs" "/DOUT_FILE=$setupOut" apps\windows\installer\NNRemote.nsi
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+          Copy-Item win-stage\NNRemote.exe "release-out\NNRemote-$env:TAG-windows-x64.exe" -Force
+
+          # Optional Windows Authenticode signing when certificate secrets are configured
+          if ($env:WINDOWS_CERT_PFX_BASE64 -and $env:WINDOWS_CERT_PASSWORD) {
+            [IO.File]::WriteAllBytes("win-cert.pfx", [Convert]::FromBase64String($env:WINDOWS_CERT_PFX_BASE64))
+            $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+            if ($signtool) {
+              foreach ($targetExe in @("release-out\NNRemote-$env:TAG-windows-x64.exe", $setupOut)) {
+                if (Test-Path $targetExe) {
+                  & $signtool.FullName sign /fd SHA256 /f win-cert.pfx /p $env:WINDOWS_CERT_PASSWORD /tr http://timestamp.digicert.com /td SHA256 $targetExe
+                  if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+                }
+              }
+            }
+            Remove-Item win-cert.pfx -Force -ErrorAction SilentlyContinue
+          }
+
+          Compress-Archive -Path win-stage\* -DestinationPath "release-out\NNRemote-$env:TAG-windows-x64.zip" -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: release-out/*
+
+  build-linux:
+    name: Linux x64 Web Viewer & CLI
+    needs: prepare
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
+      NNREMOTE_R2_BASE_URL: ${{ vars.R2_PUBLIC_BASE_URL }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build Linux nn-web & nn-cli
+        run: |
+          cargo build --release -p nn-web -p nn-cli
+          mkdir -p release-out
+          tar -czf "release-out/nn-web-${TAG}-linux-x64.tar.gz" -C target/release nn-web
+          tar -czf "release-out/nn-cli-${TAG}-linux-x64.tar.gz" -C target/release nn-cli
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: release-out/*
+
+  build-android:
+    name: Android Universal APK (arm64-v8a + x86_64)
+    needs: prepare
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
+      NNREMOTE_R2_BASE_URL: ${{ vars.R2_PUBLIC_BASE_URL }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install Rust Android targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build Rust libnn_jni.so & Android APK
+        run: |
+          cargo install cargo-ndk --locked
+          sdkmanager "ndk;27.2.12479018" "platforms;android-34" "build-tools;34.0.0" || true
+          ANDROID_NDK_HOME="$(ls -d ${ANDROID_SDK_ROOT:-$ANDROID_HOME}/ndk/* | tail -n 1)" \
+            cargo ndk -t arm64-v8a -t x86_64 -o apps/android/app/src/main/jniLibs \
+            build -p nn-jni --release
+          cd apps/android
+          gradle assembleDebug
+          cd ../..
+          mkdir -p release-out
+          cp apps/android/app/build/outputs/apk/debug/app-debug.apk \
+             "release-out/NNRemote-${TAG}-android-universal.apk"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-android
+          path: release-out/*
+
+  publish-release:
+    name: Publish GitHub Release & SHA256SUMS
+    needs: [prepare, build-macos, build-windows, build-linux, build-android]
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: all-artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt, latest.json & Release Notes
+        env:
+          R2_PUBLIC_BASE_URL: ${{ vars.R2_PUBLIC_BASE_URL }}
+        run: |
+          cd all-artifacts
+          sha256sum * > SHA256SUMS.txt
+          cd ..
+
+          python3 - <<'PY' > release-notes.md
+          import datetime, hashlib, json, os, re
+
+          tag = os.environ["TAG"]
+          version = tag.lstrip("vV")
+          r2_base = (os.environ.get("R2_PUBLIC_BASE_URL") or "").strip().rstrip("/")
+          gh_base = f"https://github.com/etheranl/nnremote/releases/download/{tag}"
+          dl_base = f"{r2_base}/releases/{tag}" if r2_base else gh_base
+
+          def asset_entry(filename):
+              path = os.path.join("all-artifacts", filename)
+              if not os.path.isfile(path):
+                  return None
+              h = hashlib.sha256()
+              with open(path, "rb") as f:
+                  for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                      h.update(chunk)
+              return {
+                  "filename": filename,
+                  "url": f"{dl_base}/{filename}",
+                  "github_url": f"{gh_base}/{filename}",
+                  "size": os.path.getsize(path),
+                  "sha256": h.hexdigest(),
+              }
+
+          downloads = {
+              "macos_arm64_dmg": asset_entry(f"NNRemote-{tag}-macos-arm64.dmg"),
+              "macos_arm64_zip": asset_entry(f"NNRemote-{tag}-macos-arm64.zip"),
+              "windows_x64_setup": asset_entry(f"NNRemote-{tag}-windows-x64-setup.exe"),
+              "windows_x64_exe": asset_entry(f"NNRemote-{tag}-windows-x64.exe"),
+              "windows_x64_zip": asset_entry(f"NNRemote-{tag}-windows-x64.zip"),
+              "android_apk": asset_entry(f"NNRemote-{tag}-android-universal.apk"),
+              "web_linux_x64": asset_entry(f"nn-web-{tag}-linux-x64.tar.gz"),
+              "web_macos_arm64": asset_entry(f"nn-web-{tag}-macos-arm64.tar.gz"),
+              "cli_linux_x64": asset_entry(f"nn-cli-{tag}-linux-x64.tar.gz"),
+              "cli_macos_arm64": asset_entry(f"nn-cli-{tag}-macos-arm64.tar.gz"),
+              "ios_core_arm64": asset_entry(f"NNRemote-{tag}-ios-core-arm64.tar.gz"),
+          }
+          downloads = {k: v for k, v in downloads.items() if v is not None}
+
+          latest_manifest = {
+              "tag_name": tag,
+              "version": version,
+              "name": f"NNRemote {tag}",
+              "published_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "html_url": f"{r2_base}/" if r2_base else f"https://github.com/etheranl/nnremote/releases/tag/{tag}",
+              "github_url": f"https://github.com/etheranl/nnremote/releases/tag/{tag}",
+              "sha256sums_url": f"{dl_base}/SHA256SUMS.txt",
+              "downloads": downloads,
+          }
+          with open("latest.json", "w", encoding="utf-8") as f:
+              json.dump(latest_manifest, f, ensure_ascii=False, indent=2)
+
+          changelog = open("CHANGELOG.md", encoding="utf-8").read()
+          m = re.search(rf"^## \[{re.escape(tag)}\].*?\n(.*?)(?=^## \[|\Z)", changelog, re.M | re.S)
+          body = m.group(1).strip() if m else f"Release **{tag}** of NNRemote."
+
+          if r2_base:
+              print(f"> **Direct Edge Mirror (China-friendly / No Login Required)**: [{r2_base}/]({r2_base}/)\n")
+
+          print(f"## Downloads ({tag})\n")
+          print("| Platform | File | Notes |")
+          print("| --- | --- | --- |")
+          print(f"| **macOS (Apple Silicon)** | `NNRemote-{tag}-macos-arm64.dmg` / `.zip` | Drag to Applications (macOS 14+, Menu Bar + LaunchAgent) |")
+          print(f"| **Windows (x64 Installer)** | `NNRemote-{tag}-windows-x64-setup.exe` | Full Setup + Start Menu + Optional Lock-Screen/UAC Service |")
+          print(f"| **Windows (x64 Portable)** | `NNRemote-{tag}-windows-x64.exe` / `.zip` | Zero-install portable GUI + `nn-web.exe` + `nn-cli.exe` |")
+          print(f"| **Android (8.0+)** | `NNRemote-{tag}-android-universal.apk` | Universal `arm64-v8a` + `x86_64` APK |")
+          print(f"| **Web / Linux (x64)** | `nn-web-{tag}-linux-x64.tar.gz` | Install-free WebRTC browser gateway |")
+          print(f"| **Web / macOS (arm64)** | `nn-web-{tag}-macos-arm64.tar.gz` | Local/Tailscale Web Viewer binary |")
+          print(f"| **iOS SDK Core** | `NNRemote-{tag}-ios-core-arm64.tar.gz` | Prebuilt `libnn_core.a` + Xcode `project.yml` |")
+          print(f"| **Checksums** | `SHA256SUMS.txt` | Verify with `sha256sum -c SHA256SUMS.txt` |")
+          print("\n---\n")
+          print(body)
+          PY
+
+      - name: Sync artifacts, latest.json & download portal to Cloudflare R2 (if configured)
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_PUBLIC_BASE_URL: ${{ vars.R2_PUBLIC_BASE_URL }}
+          AWS_DEFAULT_REGION: auto
+        run: |
+          if [ -n "$R2_ACCOUNT_ID" ] && [ -n "$AWS_ACCESS_KEY_ID" ] && [ -n "$AWS_SECRET_ACCESS_KEY" ] && [ -n "$R2_BUCKET" ] && [ -n "$R2_PUBLIC_BASE_URL" ]; then
+            ENDPOINT="https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
+            echo "Syncing ${TAG} artifacts to Cloudflare R2 bucket ${R2_BUCKET}..."
+            aws s3 sync all-artifacts "s3://${R2_BUCKET}/releases/${TAG}/" \
+              --endpoint-url "$ENDPOINT" \
+              --cache-control "public, max-age=31536000, immutable" \
+              --no-progress
+            aws s3 cp latest.json "s3://${R2_BUCKET}/latest.json" \
+              --endpoint-url "$ENDPOINT" \
+              --content-type "application/json; charset=utf-8" \
+              --cache-control "public, max-age=60" \
+              --no-progress
+            aws s3 cp site/index.html "s3://${R2_BUCKET}/index.html" \
+              --endpoint-url "$ENDPOINT" \
+              --content-type "text/html; charset=utf-8" \
+              --cache-control "public, max-age=300" \
+              --no-progress
+            if [ -d site/assets ]; then
+              aws s3 sync site/assets "s3://${R2_BUCKET}/assets/" \
+                --endpoint-url "$ENDPOINT" \
+                --cache-control "public, max-age=86400" \
+                --no-progress
+            fi
+            echo "Cloudflare R2 mirror updated: ${R2_PUBLIC_BASE_URL}/"
+          else
+            echo "Cloudflare R2 mirror secrets/vars not configured; skipping R2 sync (see docs/CLOUDFLARE_R2_CN_MIRROR.md)."
+          fi
+
+      - name: Create or update GitHub Release
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" all-artifacts/* --clobber
+            gh release edit "$TAG" --title "NNRemote $TAG" --notes-file release-notes.md
+          else
+            gh release create "$TAG" all-artifacts/* \
+              --title "NNRemote $TAG" \
+              --notes-file release-notes.md
+          fi

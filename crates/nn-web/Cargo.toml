@@ -1,0 +1,21 @@
+[package]
+name = "nn-web"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "NNRemote Web Viewer & thin str0m standard WebRTC Video Track gateway"
+
+[dependencies]
+anyhow.workspace = true
+axum = "0.8"
+bytes.workspace = true
+clap.workspace = true
+if-addrs.workspace = true
+iroh.workspace = true
+nn-core = { path = "../nn-core" }
+serde.workspace = true
+serde_json.workspace = true
+str0m = { version = "0.26", default-features = false, features = ["rust-crypto"] }
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
