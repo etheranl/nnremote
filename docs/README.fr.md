@@ -4,7 +4,7 @@
 
 <p align="center">
   <strong>Pilotez vos ordinateurs à distance — aussi fluide que si vous étiez devant l'écran.</strong><br/>
-  4K / 120fps gratuit · Fenêtres d'applications individuelles · Traversée NAT P2P auto · QR code · 4,8 Mo macOS &amp; 8,7 Mo Windows
+  4K / 120fps gratuit · Fenêtres d'applications individuelles · Traversée NAT P2P auto · QR code
 </p>
 
 <p align="center">
@@ -15,8 +15,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/etheranl/nnremote/releases/latest"><img src="https://img.shields.io/badge/Version-v0.1.0-38BDF8?style=flat-square" alt="Version" /></a>
-  <a href="../CHANGELOG.md"><img src="https://img.shields.io/badge/Changelog-v0.1.0-34D399?style=flat-square" alt="Changelog" /></a>
+  <a href="https://github.com/etheranl/nnremote/releases/latest"><img src="https://img.shields.io/badge/Version-v0.1.1-38BDF8?style=flat-square" alt="Version" /></a>
+  <a href="../CHANGELOG.md"><img src="https://img.shields.io/badge/Changelog-v0.1.1-34D399?style=flat-square" alt="Changelog" /></a>
   <img src="https://img.shields.io/badge/Plateformes-macOS%20%7C%20Win%20%7C%20iOS%20%7C%20Android%20%7C%20Web-6366F1?style=flat-square" alt="Plateformes" />
   <a href="../LICENSE-MIT"><img src="https://img.shields.io/badge/Licence-MIT%20%2F%20Apache--2.0-94A3B8?style=flat-square" alt="Licence" /></a>
 </p>
@@ -50,7 +50,7 @@ La plupart des logiciels de bureau à distance imposent un compromis frustrant :
 
 - **Réactivité immédiate, même en Wi-Fi instable ou en 5G** — Pipeline GPU zero-copy, voie express dédiée à la souris (`0,35 µs`) et correction SIMD GF(256) RS-FEC (ARM NEON / x86 SSSE3) qui récupère **99 % des images à 5 % de perte** (jusqu'aux images 4K de `216 Ko`) sans attente de retransmission.
 - **Ouvrez une seule application, pas tout l'écran** — Affichez n'importe quelle fenêtre de votre Mac ou PC comme une fenêtre native indépendante (avec sa propre icône dans la barre des tâches sous Windows), côte à côte avec vos apps locales.
-- **4K / 120fps gratuit et ultra-léger** — Encodage matériel H.264 / HEVC sans abonnement ni compte : seulement **5,3 Mo** pour le DMG macOS (**4,8 Mo** en ZIP / **10 Mo** l'app) et **8,7 Mo** pour l'EXE portable Windows.
+- **4K / 120fps gratuit** — Accélération matérielle H.264 et HEVC sans compte ni limite de temps.
 - **Traversée NAT P2P automatique prête à l'emploi** — Le mode **Auto P2P Hole-Punch** par défaut établit des connexions directes (LAN, IPv6, Tailscale, UDP + UPnP/NAT-PMP) avec bascule chiffrée de bout en bout uniquement si nécessaire. Basculez à tout moment vers `LAN + Tailscale`, `Tailscale uniquement` ou votre propre relais auto-hébergé.
 - **Contrôles d'affichage pro** — Mise à l'échelle **Windows DPI en direct** (`100 %`–`300 %`), changement et adaptation automatique de résolution avec restauration à la déconnexion, affichage GPU **Fit / Fill / 1:1**, limites de FPS (`30/60/120`) et de débit.
 - **Audio, fichiers et accès sans surveillance** — **Audio système stéréo 48 kHz** sans pilote virtuel, transfert de fichiers chiffré par glisser-déposer vérifié par BLAKE3, barre de menus / zone de notification, démarrage automatique, service Windows écran de verrouillage / UAC et reconnexion automatique.
@@ -76,7 +76,7 @@ La plupart des logiciels de bureau à distance imposent un compromis frustrant :
 | **Isolation LAN / Tailscale** | **✅ Fail-closed** | 🟡 Manuel | ❌ Non | 🟡 LAN seul |
 | **Résilience Wi-Fi (0-RTT)** | **✅ SIMD RS-FEC** | 🟡 Baisse FPS | ✅ Propriétaire | 🟡 Basique LAN |
 | **QR sans compte** | **✅ QR unique** | 🟡 ID + mot de passe | ❌ Compte requis | 🟡 Code PIN |
-| **Poids du téléchargement** | **✅ 4,8 Mo Mac / 8,7 Mo Win** | 🟡 ~30 Mo (Flutter) | 🟡 ~113 Mo | 🟡 ~75 Mo (Qt) |
+| **Poids du téléchargement** | [Taille des fichiers](https://github.com/etheranl/nnremote/releases/tag/v0.1.1) | 🟡 ~30 Mo (Flutter) | 🟡 ~113 Mo | 🟡 ~75 Mo (Qt) |
 | **Navigateur sans install** | **✅ WebRTC** | 🟡 Config requise | ❌ App requise | ❌ App requise |
 
 ---
@@ -116,18 +116,23 @@ Tous les chiffres proviennent directement du binaire release (`nn-cli`) et sont 
 
 ---
 
-## Télécharger (`v0.1.0`)
+## Télécharger (`v0.1.1`)
 
-Téléchargez les binaires prêts à l'emploi depuis **[GitHub Releases](https://github.com/etheranl/nnremote/releases/latest)** (notes de version : [`CHANGELOG.md`](../CHANGELOG.md)) :
+[Tous les fichiers v0.1.1](https://github.com/etheranl/nnremote/releases/tag/v0.1.1) et [notes de version](../CHANGELOG.md).
 
-| Plateforme | Fichier | Taille | Prérequis |
-| --- | --- | ---: | --- |
-| **macOS** | `NNRemote-v0.1.0-macos-arm64.dmg` / `.zip` | **5,3 Mo** / **4,8 Mo** | Apple Silicon, macOS 14+ |
-| **Windows (Installeur)** | `NNRemote-v0.1.0-windows-x64-setup.exe` | **10,3 Mo** | Windows 10 2004+ / 11 (x64) + service UAC |
-| **Windows (Portable)** | `NNRemote-v0.1.0-windows-x64.exe` / `.zip` | **8,7 Mo** | Exécutable autonome sans installation |
-| **Android** | `NNRemote-v0.1.0-android-universal.apk` | **30,2 Mo** | Android 8.0+ (`arm64-v8a` &amp; `x86_64`) |
-| **Web / Linux &amp; macOS** | `nn-web-v0.1.0-linux-x64.tar.gz` / `macos-arm64` | **7,1 Mo** / **5,8 Mo** | Passerelle navigateur WebRTC |
-| **Empreintes** | `SHA256SUMS.txt` | — | `sha256sum -c SHA256SUMS.txt` |
+| Plateforme | Fichier | Prérequis |
+| --- | --- | --- |
+| **macOS** | [`NNRemote-v0.1.1-macos-arm64.dmg`](https://github.com/etheranl/nnremote/releases/download/v0.1.1/NNRemote-v0.1.1-macos-arm64.dmg) / [`.zip`](https://github.com/etheranl/nnremote/releases/download/v0.1.1/NNRemote-v0.1.1-macos-arm64.zip) | Apple Silicon, macOS 14+ |
+| **Windows (Installeur)** | [`NNRemote-v0.1.1-windows-x64-setup.exe`](https://github.com/etheranl/nnremote/releases/download/v0.1.1/NNRemote-v0.1.1-windows-x64-setup.exe) | Windows 10 2004+ / 11 (x64) + service UAC |
+| **Windows (Portable)** | [`NNRemote-v0.1.1-windows-x64.exe`](https://github.com/etheranl/nnremote/releases/download/v0.1.1/NNRemote-v0.1.1-windows-x64.exe) / [`.zip`](https://github.com/etheranl/nnremote/releases/download/v0.1.1/NNRemote-v0.1.1-windows-x64.zip) | Exécutable autonome sans installation |
+| **Android** | [`NNRemote-v0.1.1-android-universal.apk`](https://github.com/etheranl/nnremote/releases/download/v0.1.1/NNRemote-v0.1.1-android-universal.apk) | Android 8.0+ (`arm64-v8a` &amp; `x86_64`) |
+| **Web / Linux &amp; macOS** | [`nn-web-v0.1.1-linux-x64.tar.gz`](https://github.com/etheranl/nnremote/releases/download/v0.1.1/nn-web-v0.1.1-linux-x64.tar.gz) / [`macos-arm64`](https://github.com/etheranl/nnremote/releases/download/v0.1.1/nn-web-v0.1.1-macos-arm64.tar.gz) | Passerelle navigateur WebRTC |
+| **Empreintes** | [`SHA256SUMS.txt`](https://github.com/etheranl/nnremote/releases/download/v0.1.1/SHA256SUMS.txt) | `sha256sum -c SHA256SUMS.txt` |
+
+Sous **Windows**, consultez la version et le commit dans **Paramètres → Mises à jour**.
+
+> [!IMPORTANT]
+> **Android v0.1.0** utilise une clé temporaire. La désinstallation efface les données locales. Notez vos réglages et assurez-vous de pouvoir refaire le jumelage. Désinstallez l’ancienne version, installez la v0.1.1 et jumelez à nouveau vos appareils.
 
 ---
 

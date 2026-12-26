@@ -4,6 +4,26 @@ All notable changes to **NNRemote** are documented in this file.
 
 This project follows [Semantic Versioning](https://semver.org/).
 
+## [v0.1.1] - 2026-12-27
+
+**Windows** now follows the macOS layout. Download the [x64 installer](https://github.com/etheranl/nnremote/releases/download/v0.1.1/NNRemote-v0.1.1-windows-x64-setup.exe) or [portable EXE](https://github.com/etheranl/nnremote/releases/download/v0.1.1/NNRemote-v0.1.1-windows-x64.exe). Open **Settings → Updates** to check the version and commit.
+
+> [!IMPORTANT]
+> **Android users upgrading from v0.1.0** need to reinstall once. The old APK used a temporary debug certificate. Note your settings and make sure you can pair again before uninstalling it. Uninstalling clears local app data. Install the [v0.1.1 APK](https://github.com/etheranl/nnremote/releases/download/v0.1.1/NNRemote-v0.1.1-android-universal.apk) and pair your devices again.
+
+### Desktop
+
+- Windows groups sharing and connecting into two panels with light and dark themes, per-monitor scaling and five settings pages.
+- Windows and macOS show connected clients and let the host end individual sessions. The statistics overlay shows live connection and video metrics.
+- Desktop updates check downloaded files against the published SHA-256 checksums. The Windows builds are unsigned and the macOS app is ad hoc signed.
+
+### Mobile
+
+- Android and iOS put scanning, pasting a pairing code and reconnecting to saved devices on the home screen. Session controls adapt to portrait and landscape.
+- Android hosts can issue view-only codes. Creating a new code invalidates the previous one.
+- The Android APK now uses an optimized release build and a persistent signing key. The signing certificate SHA-256 is `ebae728254aaf405b1a4c00df5b79b9dce56fbd8c644527aed6bdc9f103a55fb`.
+- The iOS download contains the arm64 core SDK. The updated iOS app is available to build from source with Xcode.
+
 ## [v0.1.0] - 2026-12-25
 
 Initial public release of **NNRemote** across **macOS, Windows, iOS, Android, and Web**.

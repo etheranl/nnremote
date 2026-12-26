@@ -2284,7 +2284,7 @@ dependencies = [
 
 [[package]]
 name = "nn-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "bytes",
@@ -2298,7 +2298,7 @@ dependencies = [
 
 [[package]]
 name = "nn-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -2316,7 +2316,7 @@ dependencies = [
 
 [[package]]
 name = "nn-jni"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "iroh",
@@ -2328,7 +2328,7 @@ dependencies = [
 
 [[package]]
 name = "nn-web"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -2347,7 +2347,7 @@ dependencies = [
 
 [[package]]
 name = "nn-win"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "iroh",
@@ -2360,7 +2360,7 @@ dependencies = [
 
 [[package]]
 name = "nn-win-platform"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "qrcode",

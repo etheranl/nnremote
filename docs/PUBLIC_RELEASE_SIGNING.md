@@ -1,9 +1,29 @@
-# Public Release Signing & Distribution Guide (macOS + Windows)
+# Public Release Signing and Distribution
 
-`.github/workflows/release.yml` ships ready for **zero-warning public distribution** out of the box.
-Without signing secrets, releases still succeed (ad-hoc signed on macOS, unsigned on Windows for personal/internal testing). Adding the repository secrets below turns on full Apple Notarization and Windows Authenticode automatically on the next `v*` tag push.
+The release workflow requires a stable Android signing key. Without additional desktop signing credentials, it emits an ad hoc signed macOS app and unsigned Windows packages.
 
-## 1. macOS Developer ID + Apple Notarization (Eliminates Gatekeeper Warning)
+## Android APK signing
+
+The first APK signed with the release key is `v0.1.1`. The `v0.1.0` debug APK must be uninstalled before installing it. Uninstallation clears local data, so make sure you can pair again first.
+
+Set these GitHub Actions repository secrets for the existing signing identity.
+
+| Secret | Description |
+| --- | --- |
+| `ANDROID_KEYSTORE_BASE64` | Base64-encoded encrypted PKCS#12 keystore containing the `nnremote` private key |
+| `ANDROID_KEYSTORE_PASSWORD` | Password shared by the keystore and the private key |
+
+Keep a protected offline backup of the keystore and store the password separately. Reuse this key for updates to `dev.nnremote.android`. Never commit the private key or password. Increment `versionCode` for every Android release and match `versionName` to the release tag without the leading `v`.
+
+The build job creates an unsigned, optimized APK. A separate job checks the package, version, build type and both native libraries before signing. Only the signing step receives the secrets. The workflow checks the signed APK against this certificate SHA-256 fingerprint before publication.
+
+```text
+ebae728254aaf405b1a4c00df5b79b9dce56fbd8c644527aed6bdc9f103a55fb
+```
+
+To verify a downloaded APK, run `apksigner verify --verbose --print-certs NNRemote-v0.1.1-android-universal.apk` and compare the signer certificate SHA-256 digest above. The APK file checksum in `SHA256SUMS.txt` changes with each build.
+
+## macOS Developer ID and Apple notarization
 
 Add these 6 secrets under **GitHub Repo → Settings → Secrets and variables → Actions**:
 
@@ -18,7 +38,7 @@ Add these 6 secrets under **GitHub Repo → Settings → Secrets and variables �
 
 When present, CI automatically signs `NNRemote.app` with Hardened Runtime + secure timestamp, submits `NNRemote-vX.Y.Z-macos-arm64.dmg` to `xcrun notarytool --wait`, and staples the notarization ticket to both `.dmg` and `.app`.
 
-## 2. Windows Authenticode Signing (Eliminates Defender SmartScreen Warning)
+## Windows Authenticode signing
 
 Add these 2 secrets in GitHub Actions Secrets:
 
@@ -29,6 +49,6 @@ Add these 2 secrets in GitHub Actions Secrets:
 
 When present, CI signs both the formal NSIS installer (`NNRemote-vX.Y.Z-windows-x64-setup.exe`) and the portable binary (`NNRemote-vX.Y.Z-windows-x64.exe`) with SHA-256 + RFC 3161 DigiCert timestamping.
 
-## 3. Self-Hosted Public Relay (Optional)
+## Self-Hosted Public Relay (Optional)
 
 See [`deploy/relay/README.md`](../deploy/relay/README.md) to spin up a private `iroh-relay` + automatic Let's Encrypt HTTPS endpoint in 60 seconds.

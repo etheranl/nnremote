@@ -4,7 +4,7 @@
 
 <p align="center">
   <strong>Use your computers from anywhere — smooth as sitting right in front of them.</strong><br/>
-  Free 4K / 120fps · Pop out individual apps as windows · Auto P2P hole-punching · Pair by QR code · 4.8 MB macOS &amp; 8.7 MB Windows
+  Free 4K / 120fps · Pop out individual apps as windows · Auto P2P hole-punching · Pair by QR code
 </p>
 
 <p align="center">
@@ -15,7 +15,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/etheranl/nnremote/releases/latest"><img src="https://img.shields.io/badge/Release-v0.1.0-38BDF8?style=flat-square" alt="Latest Release" /></a>
+  <a href="https://github.com/etheranl/nnremote/releases/latest"><img src="https://img.shields.io/badge/Release-v0.1.1-38BDF8?style=flat-square" alt="Latest Release" /></a>
   <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Changelog-Keep%20a%20Changelog-34D399?style=flat-square" alt="Changelog" /></a>
   <img src="https://img.shields.io/badge/Platforms-macOS%20%7C%20Win%20%7C%20iOS%20%7C%20Android%20%7C%20Web-6366F1?style=flat-square" alt="5 Platforms" />
   <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-94A3B8?style=flat-square" alt="License" /></a>
@@ -50,7 +50,7 @@ Most remote desktop apps force an annoying trade-off: commercial tools lock 4K /
 
 - **Feels instant, even on weak Wi-Fi or 5G** — Full GPU zero-copy streaming keeps visuals razor-sharp while mouse and keyboard travel on a dedicated top-priority lane (`0.35 µs` mouse dispatch). Built-in ARM NEON / x86 SSSE3 SIMD RS-FEC repairs dropped packets on the fly — recovering **99% of frames at 5% packet loss** (up to `216 KiB` 4K frames) with zero retransmit stall.
 - **Open just one app, not the whole messy screen** — Pull a single app window from your Mac or PC onto your desktop as its own native window (complete with its own taskbar icon on Windows), and work side-by-side with your local apps.
-- **Free 4K / 120fps forever — ultra-lightweight native app** — Hardware H.264 / HEVC with zero paywalls, zero time limits, and zero heavy web wrappers: only **5.3 MB** macOS DMG (`4.8 MB` ZIP / `10 MB` app) and **8.7 MB** Windows portable EXE.
+- **Free 4K / 120fps** — Native H.264 and HEVC hardware acceleration with no account or time limit.
 - **Works out of the box — zero server setup required** — Default **Auto P2P Hole-Punch** mode connects directly over LAN, IPv6, Tailscale, or UDP NAT traversal with automatic UPnP/NAT-PMP port mapping, falling back to end-to-end encrypted relay only when strict firewalls require it.
 - **Pro display &amp; view controls built in** — Live remote **Windows DPI scaling** (`100%`–`300%`), live **display resolution switching &amp; Match Client Resolution**, automatic restore of original resolution &amp; scaling on disconnect, **Fit / Fill / 1:1** GPU view scaling, plus live FPS (`30/60/120`) and bitrate limits.
 - **Daily-driver ready: audio, files &amp; unattended access** — Zero-driver **48 kHz stereo system audio**, drag-and-drop BLAKE3-verified **encrypted file transfer**, Menu Bar / System Tray resident mode, Launch-at-Login, Windows **Lock-Screen &amp; UAC SYSTEM service**, and drop-proof auto-reconnect.
@@ -78,7 +78,7 @@ Most remote desktop apps force an annoying trade-off: commercial tools lock 4K /
 | **Spotty Wi-Fi Repair** | **✅ SIMD 0-RTT FEC** | 🟡 Rate drop | ✅ Proprietary | 🟡 Basic LAN |
 | **Live DPI &amp; Resolution Match** | **✅ Auto-restore** | 🟡 Basic | ✅ Paid / Partial | 🟡 Manual |
 | **No-Account QR Pair** | **✅ One-time QR** | 🟡 ID + Pass | ❌ Account | 🟡 4-digit PIN |
-| **Native Download Size** | **✅ 4.8 MB Mac / 8.7 MB Win** | 🟡 ~30 MB (Flutter) | 🟡 ~113 MB | 🟡 ~75 MB (Qt) |
+| **Native Download Size** | [Download sizes](https://github.com/etheranl/nnremote/releases/tag/v0.1.1) | 🟡 ~30 MB (Flutter) | 🟡 ~113 MB | 🟡 ~75 MB (Qt) |
 | **Browser (No Install)** | **✅ WebRTC** | 🟡 Extra setup | ❌ App only | ❌ App only |
 
 > **Inspired by the best of TailRemote &amp; UURemote**: NNRemote pairs TailRemote's zero-copy hardware speed philosophy with single-app native windows, Parsec-style NAT hole-punching &amp; display controls, SIMD 0-RTT RS-FEC, and all 5 native platforms.
@@ -134,8 +134,8 @@ Every number below is measured directly from our release build — no marketing 
 
 | Platform | Highlights |
 | --- | --- |
-| **macOS** ([`apps/macos`](apps/macos)) | Native SwiftUI frosted-glass UI, Menu Bar resident + LaunchAgent, `ScreenCaptureKit` (with idle-frame skip &amp; 48 kHz audio), off-main-thread single-pass `VideoToolbox` decode, zero-copy `MetalVideoView` (`10 MB` app / `5.3 MB` DMG). |
-| **Windows** ([`apps/windows`](apps/windows)) | Native Win32 + System Tray + elevated Lock-Screen/UAC service, full GPU VRAM zero-copy capture-to-encode (`WGC/DXGI -> D3D11VideoProcessor -> 3-slot VRAM NV12 ring -> MFCreateDXGISurfaceBuffer -> GPU MFT`), live DPI &amp; resolution switching, per-app native `HWND` &amp; taskbar icons (`8.7 MB` portable EXE / `10.3 MB` Setup). |
+| **macOS** ([`apps/macos`](apps/macos)) | Native SwiftUI frosted-glass UI, Menu Bar resident + LaunchAgent, `ScreenCaptureKit` (with idle-frame skip &amp; 48 kHz audio), off-main-thread single-pass `VideoToolbox` decode, zero-copy `MetalVideoView`. |
+| **Windows** ([`apps/windows`](apps/windows)) | Native Win32 + System Tray + elevated Lock-Screen/UAC service, full GPU VRAM zero-copy capture-to-encode (`WGC/DXGI -> D3D11VideoProcessor -> 3-slot VRAM NV12 ring -> MFCreateDXGISurfaceBuffer -> GPU MFT`), live DPI &amp; resolution switching, per-app native `HWND` &amp; taskbar icons. |
 | **iOS** ([`apps/ios`](apps/ios)) | Native SwiftUI + single-pass `VideoToolbox` + zero-copy Metal + camera QR scanner + touch/trackpad modes + Bluetooth keyboard HID + `ReplayKit`. |
 | **Android** ([`apps/android`](apps/android)) | Native Kotlin + Rust JNI + R8 release shrinking + `MediaCodec` zero-copy `Surface` + offline CameraX/ZXing QR scanner + `MediaProjection` Host + `AccessibilityService` input. |
 | **Web** ([`crates/nn-web`](crates/nn-web)) | Zero-install responsive PWA powered by pure-Rust `str0m` standard WebRTC H.264 — scan QR, paste a screenshot, or open a `#ticket=` link, with Fit / Fill / 1:1 scaling and live display controls. |
@@ -144,20 +144,25 @@ Every number below is measured directly from our release build — no marketing 
 
 ## Download (Prebuilt Installers)
 
-Grab the latest prebuilt installers &amp; checksums directly from **[GitHub Releases (`v0.1.0`)](https://github.com/etheranl/nnremote/releases/latest)** (full release notes in [`CHANGELOG.md`](CHANGELOG.md)):
+Find the [release notes](CHANGELOG.md) and [all v0.1.1 downloads](https://github.com/etheranl/nnremote/releases/tag/v0.1.1).
 
-| Platform | Download Package | Size | Requirements |
-| --- | --- | ---: | --- |
-| **macOS (Apple Silicon)** | [`NNRemote-v0.1.0-macos-arm64.dmg`](https://github.com/etheranl/nnremote/releases/latest) (or [`.zip`](https://github.com/etheranl/nnremote/releases/latest)) | **5.3 MB** (`4.8 MB` zip) | Apple Silicon, macOS 14+ |
-| **Windows (Installer)** | [`NNRemote-v0.1.0-windows-x64-setup.exe`](https://github.com/etheranl/nnremote/releases/latest) | **10.3 MB** | Windows 10 2004+ / 11 (x64), optional UAC service |
-| **Windows (Portable)** | [`NNRemote-v0.1.0-windows-x64.exe`](https://github.com/etheranl/nnremote/releases/latest) (or [`.zip`](https://github.com/etheranl/nnremote/releases/latest)) | **8.7 MB** | Zero-install single binary |
-| **Android** | [`NNRemote-v0.1.0-android-universal.apk`](https://github.com/etheranl/nnremote/releases/latest) | **30.2 MB** | Android 8.0+ (`arm64-v8a` &amp; `x86_64`) |
-| **Web / Linux &amp; macOS** | [`nn-web-v0.1.0-linux-x64.tar.gz`](https://github.com/etheranl/nnremote/releases/latest) / `macos-arm64` | **7.1 MB** / **5.8 MB** | Browser Viewer WebRTC gateway |
-| **CLI Tool** | [`nn-cli-v0.1.0-linux-x64.tar.gz`](https://github.com/etheranl/nnremote/releases/latest) / `macos-arm64` | **4.7 MB** / **3.8 MB** | Benchmarks, diagnostics &amp; headless testing |
-| **iOS Core SDK** | [`NNRemote-v0.1.0-ios-core-arm64.tar.gz`](https://github.com/etheranl/nnremote/releases/latest) | **33.0 MB** | iOS 17+ (open `apps/ios/project.yml` in Xcode) |
-| **Checksums** | [`SHA256SUMS.txt`](https://github.com/etheranl/nnremote/releases/latest) | — | Verify with `sha256sum -c SHA256SUMS.txt` |
+| Platform | Download Package | Requirements |
+| --- | --- | --- |
+| **macOS (Apple Silicon)** | [`NNRemote-v0.1.1-macos-arm64.dmg`](https://github.com/etheranl/nnremote/releases/download/v0.1.1/NNRemote-v0.1.1-macos-arm64.dmg) / [`.zip`](https://github.com/etheranl/nnremote/releases/download/v0.1.1/NNRemote-v0.1.1-macos-arm64.zip) | Apple Silicon, macOS 14+ |
+| **Windows (Installer)** | [`NNRemote-v0.1.1-windows-x64-setup.exe`](https://github.com/etheranl/nnremote/releases/download/v0.1.1/NNRemote-v0.1.1-windows-x64-setup.exe) | Windows 10 2004+ / 11 (x64), optional UAC service |
+| **Windows (Portable)** | [`NNRemote-v0.1.1-windows-x64.exe`](https://github.com/etheranl/nnremote/releases/download/v0.1.1/NNRemote-v0.1.1-windows-x64.exe) / [`.zip`](https://github.com/etheranl/nnremote/releases/download/v0.1.1/NNRemote-v0.1.1-windows-x64.zip) | Zero-install single binary |
+| **Android** | [`NNRemote-v0.1.1-android-universal.apk`](https://github.com/etheranl/nnremote/releases/download/v0.1.1/NNRemote-v0.1.1-android-universal.apk) | Android 8.0+ (`arm64-v8a` &amp; `x86_64`) |
+| **Web / Linux &amp; macOS** | [`nn-web-v0.1.1-linux-x64.tar.gz`](https://github.com/etheranl/nnremote/releases/download/v0.1.1/nn-web-v0.1.1-linux-x64.tar.gz) / [`macos-arm64`](https://github.com/etheranl/nnremote/releases/download/v0.1.1/nn-web-v0.1.1-macos-arm64.tar.gz) | Browser Viewer WebRTC gateway |
+| **CLI Tool** | [`nn-cli-v0.1.1-linux-x64.tar.gz`](https://github.com/etheranl/nnremote/releases/download/v0.1.1/nn-cli-v0.1.1-linux-x64.tar.gz) / [`macos-arm64`](https://github.com/etheranl/nnremote/releases/download/v0.1.1/nn-cli-v0.1.1-macos-arm64.tar.gz) | Benchmarks, diagnostics &amp; headless testing |
+| **iOS Core SDK** | [`NNRemote-v0.1.1-ios-core-arm64.tar.gz`](https://github.com/etheranl/nnremote/releases/download/v0.1.1/NNRemote-v0.1.1-ios-core-arm64.tar.gz) | iOS 17+ · SDK only, build the app from source |
+| **Checksums** | [`SHA256SUMS.txt`](https://github.com/etheranl/nnremote/releases/download/v0.1.1/SHA256SUMS.txt) | Verify with `sha256sum -c SHA256SUMS.txt` |
 
-> **Cutting a new release**: pushing any semantic version tag (`git tag -a v0.2.0 -m "v0.2.0" && git push origin v0.2.0`) automatically builds all platforms, generates `SHA256SUMS.txt`, syncs an optional Cloudflare R2 mirror, and publishes a GitHub Release with notes from `CHANGELOG.md`.
+**Windows** shows the installed version and commit in **Settings → Updates**.
+
+> [!IMPORTANT]
+> **Android v0.1.0** used a temporary signing key. Note your settings and make sure you can pair again. Uninstall the old app, install v0.1.1 and pair again. Uninstalling clears local data.
+
+> Before pushing a release tag, update the app versions and follow the [signing guide](docs/PUBLIC_RELEASE_SIGNING.md). GitHub Actions builds the packages, generates `SHA256SUMS.txt` and publishes the release.
 
 ---
 

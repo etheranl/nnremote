@@ -7,12 +7,11 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.1.0)"
+        description: "Existing release tag (e.g. v0.1.1)"
         required: true
-        default: "v0.1.0"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   prepare:
@@ -21,17 +20,29 @@ jobs:
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
       version: ${{ steps.meta.outputs.version }}
+      commit: ${{ steps.meta.outputs.commit }}
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: refs/tags/${{ inputs.tag || github.ref_name }}
       - id: meta
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG="${{ inputs.tag }}"
-          else
-            TAG="${GITHUB_REF_NAME}"
-          fi
-          VERSION="${TAG#v}"
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, pathlib, plistlib, tomllib
+          version = tomllib.loads(pathlib.Path("Cargo.toml").read_text())["workspace"]["package"]["version"]
+          ios = plistlib.loads(pathlib.Path("apps/ios/Resources/Info.plist").read_bytes())
+          android = pathlib.Path("apps/android/app/build.gradle.kts").read_text()
+          if (os.environ["TAG"] != f"v{version}" or ios["CFBundleShortVersionString"] != version
+                  or f'versionName = "{version}"' not in android):
+              raise SystemExit("The tag and embedded app versions must agree")
+          PY
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
   build-macos:
     name: macOS DMG/ZIP + Web/CLI + iOS Core
@@ -44,6 +55,9 @@ jobs:
       NNREMOTE_R2_BASE_URL: ${{ vars.R2_PUBLIC_BASE_URL }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ needs.prepare.outputs.commit }}
 
       - name: Install Rust toolchains (macOS + iOS)
         uses: dtolnay/rust-toolchain@stable
@@ -108,7 +122,7 @@ jobs:
             "release-out/NNRemote-${TAG}-macos-arm64.zip"
 
           # macOS Web Viewer & CLI binaries
-          cargo build --release -p nn-web -p nn-cli
+          cargo build --locked --release -p nn-web -p nn-cli
           tar -czf "release-out/nn-web-${TAG}-macos-arm64.tar.gz" -C target/release nn-web
           tar -czf "release-out/nn-cli-${TAG}-macos-arm64.tar.gz" -C target/release nn-cli
 
@@ -135,6 +149,9 @@ jobs:
       NNREMOTE_R2_BASE_URL: ${{ vars.R2_PUBLIC_BASE_URL }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ needs.prepare.outputs.commit }}
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -148,7 +165,8 @@ jobs:
           WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
           WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
         run: |
-          cargo build --release -p nn-win -p nn-web -p nn-cli
+          $env:NNREMOTE_BUILD_ID = (git rev-parse --short=7 HEAD).Trim()
+          cargo build --locked --release -p nn-win -p nn-web -p nn-cli
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           New-Item -ItemType Directory -Force -Path release-out, win-stage | Out-Null
@@ -172,10 +190,9 @@ jobs:
           }
           $setupOut = (Resolve-Path release-out).Path + "\NNRemote-$env:TAG-windows-x64-setup.exe"
           $stageAbs = (Resolve-Path win-stage).Path
-          if ($makensis) {
-            & $makensis "/DAPP_VERSION=$env:APP_VERSION" "/DSTAGE_DIR=$stageAbs" "/DOUT_FILE=$setupOut" apps\windows\installer\NNRemote.nsi
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
+          if (-not $makensis) { throw "NSIS makensis.exe unavailable" }
+          & $makensis "/DAPP_VERSION=$env:APP_VERSION" "/DSTAGE_DIR=$stageAbs" "/DOUT_FILE=$setupOut" apps\windows\installer\NNRemote.nsi
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           Copy-Item win-stage\NNRemote.exe "release-out\NNRemote-$env:TAG-windows-x64.exe" -Force
 
@@ -210,6 +227,9 @@ jobs:
       NNREMOTE_R2_BASE_URL: ${{ vars.R2_PUBLIC_BASE_URL }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ needs.prepare.outputs.commit }}
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -218,7 +238,7 @@ jobs:
 
       - name: Build Linux nn-web & nn-cli
         run: |
-          cargo build --release -p nn-web -p nn-cli
+          cargo build --locked --release -p nn-web -p nn-cli
           mkdir -p release-out
           tar -czf "release-out/nn-web-${TAG}-linux-x64.tar.gz" -C target/release nn-web
           tar -czf "release-out/nn-cli-${TAG}-linux-x64.tar.gz" -C target/release nn-cli
@@ -237,6 +257,9 @@ jobs:
       NNREMOTE_R2_BASE_URL: ${{ vars.R2_PUBLIC_BASE_URL }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ needs.prepare.outputs.commit }}
 
       - name: Setup Java 17
         uses: actions/setup-java@v5
@@ -251,19 +274,81 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Build Rust libnn_jni.so & Android APK
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Build native libraries and the optimized release APK
         run: |
+          set -euo pipefail
           cargo install cargo-ndk --locked
-          sdkmanager "ndk;27.2.12479018" "platforms;android-34" "build-tools;34.0.0" || true
-          ANDROID_NDK_HOME="$(ls -d ${ANDROID_SDK_ROOT:-$ANDROID_HOME}/ndk/* | tail -n 1)" \
+          sdkmanager "ndk;27.2.12479018" "platforms;android-34" "build-tools;34.0.0"
+          ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018" \
             cargo ndk -t arm64-v8a -t x86_64 -o apps/android/app/src/main/jniLibs \
-            build -p nn-jni --release
-          cd apps/android
-          gradle assembleDebug
-          cd ../..
+            build --locked -p nn-jni --release
+          gradle --no-daemon -p apps/android :app:assembleRelease
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-unsigned
+          path: apps/android/app/build/outputs/apk/release/app-release-unsigned.apk
+          if-no-files-found: error
+          retention-days: 1
+
+  sign-android:
+    name: Verify and sign Android release
+    needs: [prepare, build-android]
+    runs-on: ubuntu-latest
+    permissions: {}
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: android-unsigned
+
+      - name: Check the unsigned release APK
+        run: |
+          set -euo pipefail
+          sdkmanager "build-tools;34.0.0"
+          tools="$ANDROID_HOME/build-tools/34.0.0"
+          apk="app-release-unsigned.apk"
+          "$tools/zipalign" -c 4 "$apk"
+          info="$("$tools/aapt" dump badging "$apk")"
+          grep -F "package: name='dev.nnremote.android'" <<< "$info" | grep -F "versionName='${TAG#v}'"
+          if grep -q '^application-debuggable' <<< "$info"; then
+            echo "::error::Refusing a debuggable release APK"
+            exit 1
+          fi
+          for abi in arm64-v8a x86_64; do
+            unzip -tq "$apk" "lib/$abi/libnn_jni.so"
+          done
+
+      - name: Sign and verify the Android APK
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          EXPECTED_CERT_SHA256: "ebae728254aaf405b1a4c00df5b79b9dce56fbd8c644527aed6bdc9f103a55fb"
+        run: |
+          set -euo pipefail
+          umask 077
+          tools="$ANDROID_HOME/build-tools/34.0.0"
+          keystore="$(mktemp "$RUNNER_TEMP/nnremote-XXXXXX")"
+          trap 'rm -f "$keystore"' EXIT
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$keystore"
+          unset ANDROID_KEYSTORE_BASE64
           mkdir -p release-out
-          cp apps/android/app/build/outputs/apk/debug/app-debug.apk \
-             "release-out/NNRemote-${TAG}-android-universal.apk"
+          apk="release-out/NNRemote-${TAG}-android-universal.apk"
+          "$tools/apksigner" sign --ks "$keystore" --ks-type PKCS12 --ks-key-alias nnremote \
+            --ks-pass env:ANDROID_KEYSTORE_PASSWORD --key-pass env:ANDROID_KEYSTORE_PASSWORD \
+            --v4-signing-enabled false --out "$apk" \
+            app-release-unsigned.apk
+          unset ANDROID_KEYSTORE_PASSWORD
+          certs="$("$tools/apksigner" verify --print-certs "$apk")"
+          digest="$(awk '/^Signer #1 certificate SHA-256 digest:/ {print $NF}' <<< "$certs")"
+          test "$digest" = "$EXPECTED_CERT_SHA256"
+          "$tools/zipalign" -c 4 "$apk"
+          echo "Verified Android release certificate $digest"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -272,17 +357,23 @@ jobs:
 
   publish-release:
     name: Publish GitHub Release & SHA256SUMS
-    needs: [prepare, build-macos, build-windows, build-linux, build-android]
+    needs: [prepare, build-macos, build-windows, build-linux, sign-android]
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       TAG: ${{ needs.prepare.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ needs.prepare.outputs.commit }}
 
       - name: Download all platform artifacts
         uses: actions/download-artifact@v4
         with:
+          pattern: release-*
           path: all-artifacts
           merge-multiple: true
 
@@ -332,7 +423,9 @@ jobs:
               "cli_macos_arm64": asset_entry(f"nn-cli-{tag}-macos-arm64.tar.gz"),
               "ios_core_arm64": asset_entry(f"NNRemote-{tag}-ios-core-arm64.tar.gz"),
           }
-          downloads = {k: v for k, v in downloads.items() if v is not None}
+          missing = [k for k, v in downloads.items() if v is None]
+          if missing:
+              raise SystemExit(f"Missing release artifacts: {missing}")
 
           latest_manifest = {
               "tag_name": tag,
@@ -354,19 +447,19 @@ jobs:
           if r2_base:
               print(f"> **Direct Edge Mirror (China-friendly / No Login Required)**: [{r2_base}/]({r2_base}/)\n")
 
-          print(f"## Downloads ({tag})\n")
+          print(body)
+          print(f"\n## Downloads ({tag})\n")
           print("| Platform | File | Notes |")
           print("| --- | --- | --- |")
           print(f"| **macOS (Apple Silicon)** | `NNRemote-{tag}-macos-arm64.dmg` / `.zip` | Drag to Applications (macOS 14+, Menu Bar + LaunchAgent) |")
           print(f"| **Windows (x64 Installer)** | `NNRemote-{tag}-windows-x64-setup.exe` | Full Setup + Start Menu + Optional Lock-Screen/UAC Service |")
-          print(f"| **Windows (x64 Portable)** | `NNRemote-{tag}-windows-x64.exe` / `.zip` | Zero-install portable GUI + `nn-web.exe` + `nn-cli.exe` |")
+          print(f"| **Windows (x64 Portable)** | `NNRemote-{tag}-windows-x64.exe` / `.zip` | Standalone GUI or ZIP with the web gateway and CLI |")
           print(f"| **Android (8.0+)** | `NNRemote-{tag}-android-universal.apk` | Universal `arm64-v8a` + `x86_64` APK |")
           print(f"| **Web / Linux (x64)** | `nn-web-{tag}-linux-x64.tar.gz` | Install-free WebRTC browser gateway |")
           print(f"| **Web / macOS (arm64)** | `nn-web-{tag}-macos-arm64.tar.gz` | Local/Tailscale Web Viewer binary |")
+          print(f"| **CLI** | `nn-cli-{tag}-linux-x64.tar.gz` / `macos-arm64` | Benchmarks and diagnostics |")
           print(f"| **iOS SDK Core** | `NNRemote-{tag}-ios-core-arm64.tar.gz` | Prebuilt `libnn_core.a` + Xcode `project.yml` |")
           print(f"| **Checksums** | `SHA256SUMS.txt` | Verify with `sha256sum -c SHA256SUMS.txt` |")
-          print("\n---\n")
-          print(body)
           PY
 
       - name: Sync artifacts, latest.json & download portal to Cloudflare R2 (if configured)
@@ -412,7 +505,7 @@ jobs:
             gh release upload "$TAG" all-artifacts/* --clobber
             gh release edit "$TAG" --title "NNRemote $TAG" --notes-file release-notes.md
           else
-            gh release create "$TAG" all-artifacts/* \
+            gh release create "$TAG" all-artifacts/* --verify-tag \
               --title "NNRemote $TAG" \
               --notes-file release-notes.md
           fi

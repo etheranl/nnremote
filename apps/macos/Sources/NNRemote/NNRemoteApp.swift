@@ -3336,7 +3336,7 @@ struct SettingsWindowView: View {
 
                 Spacer()
 
-                let curVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.0"
+                let curVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.1"
                 Text("NNRemote v\(curVer)")
                     .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(.tertiary)

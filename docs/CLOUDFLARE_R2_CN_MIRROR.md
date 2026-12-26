@@ -63,11 +63,11 @@ In your GitHub repository → **Settings → Secrets and variables → Actions**
 
 ---
 
-## Step 4 — Publish `v0.1.0` to R2 Immediately (No New Tag Needed!)
+## Step 4 — Publish `v0.1.1` to R2 Immediately (No New Tag Needed!)
 
 1. Open GitHub → **Actions** → **Release NNRemote (All Platforms)** → **Run workflow**.
-2. Enter tag `v0.1.0` → **Run workflow**.
-3. Wait for completion (~15 min). All artifacts (including the formal Windows NSIS Setup Installer `NNRemote-v0.1.0-windows-x64-setup.exe`), `latest.json`, and `index.html` will go live at `https://dl.yourdomain.com/`!
+2. Enter tag `v0.1.1` → **Run workflow**.
+3. Wait for completion (~15 min). All artifacts (including the formal Windows NSIS Setup Installer `NNRemote-v0.1.1-windows-x64-setup.exe`), `latest.json`, and `index.html` will go live at `https://dl.yourdomain.com/`!
 
 ---
 

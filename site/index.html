@@ -349,7 +349,7 @@
 
     <section class="hero">
       <div class="eyebrow">
-        <strong id="versionPill">v0.1.0</strong>
+        <strong id="versionPill">v0.1.1</strong>
         <span>·</span>
         <span data-i18n="pill.cdn">免登录边缘直链下载</span>
       </div>
@@ -655,17 +655,18 @@
   }
 
   function buildFallbackManifest() {
-    const tag = 'v0.1.0';
+    const tag = 'v0.1.1';
     const base = `https://github.com/etheranl/nnremote/releases/download/${tag}`;
     return {
       tag_name: tag,
-      version: '0.1.0',
+      version: '0.1.1',
       published_at: '',
       github_url: `https://github.com/etheranl/nnremote/releases/tag/${tag}`,
       sha256sums_url: `${base}/SHA256SUMS.txt`,
       downloads: {
         macos_arm64_dmg: { url: `${base}/NNRemote-${tag}-macos-arm64.dmg` },
         macos_arm64_zip: { url: `${base}/NNRemote-${tag}-macos-arm64.zip` },
+        windows_x64_setup: { url: `${base}/NNRemote-${tag}-windows-x64-setup.exe` },
         windows_x64_exe: { url: `${base}/NNRemote-${tag}-windows-x64.exe` },
         windows_x64_zip: { url: `${base}/NNRemote-${tag}-windows-x64.zip` },
         android_apk: { url: `${base}/NNRemote-${tag}-android-universal.apk` },
@@ -685,7 +686,7 @@
 
     const m = manifest || buildFallbackManifest();
     const dl = m.downloads || {};
-    document.getElementById('versionPill').textContent = m.tag_name || 'v0.1.0';
+    document.getElementById('versionPill').textContent = m.tag_name || 'v0.1.1';
     if (m.github_url) {
       document.getElementById('githubLink').href = m.github_url;
       document.getElementById('githubNavLink').href = m.github_url;

@@ -4,7 +4,7 @@
 
 <p align="center">
   <strong>Управляйте своими компьютерами откуда угодно — так же плавно, как сидя за ними.</strong><br/>
-  Бесплатно 4K / 120fps · Отдельные окна приложений · Авто P2P NAT traversal · QR-подключение · 4.8 МБ macOS и 8.7 МБ Windows
+  Бесплатно 4K / 120fps · Отдельные окна приложений · Авто P2P NAT traversal · QR-подключение
 </p>
 
 <p align="center">
@@ -15,8 +15,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/etheranl/nnremote/releases/latest"><img src="https://img.shields.io/badge/Release-v0.1.0-38BDF8?style=flat-square" alt="Release" /></a>
-  <a href="../CHANGELOG.md"><img src="https://img.shields.io/badge/Changelog-v0.1.0-34D399?style=flat-square" alt="Changelog" /></a>
+  <a href="https://github.com/etheranl/nnremote/releases/latest"><img src="https://img.shields.io/badge/Release-v0.1.1-38BDF8?style=flat-square" alt="Release" /></a>
+  <a href="../CHANGELOG.md"><img src="https://img.shields.io/badge/Changelog-v0.1.1-34D399?style=flat-square" alt="Changelog" /></a>
   <img src="https://img.shields.io/badge/Platforms-macOS%20%7C%20Win%20%7C%20iOS%20%7C%20Android%20%7C%20Web-6366F1?style=flat-square" alt="Platforms" />
   <a href="../LICENSE-MIT"><img src="https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-94A3B8?style=flat-square" alt="License" /></a>
 </p>
@@ -50,7 +50,7 @@
 
 - **Мгновенный отклик даже на слабом Wi-Fi и 5G** — zero-copy конвейер видеокарты, выделенный скоростной канал для мыши (`0.35 мкс`) и встроенная SIMD-коррекция потерь GF(256) RS-FEC (ARM NEON / x86 SSSE3), восстанавливающая **99% кадров при 5% потерь** (включая 4K-кадры до `216 КБ`) без задержек на переотправку.
 - **Открывайте одно нужное приложение, а не весь рабочий стол** — выводите любое окно с удалённого Mac или Windows как отдельное локальное окно (в Windows — с собственной иконкой на панели задач).
-- **Бесплатный 4K / 120fps и сверхмалый вес** — аппаратное кодирование H.264 / HEVC без подписок и аккаунтов: всего **5.3 МБ** macOS DMG (**4.8 МБ** ZIP / **10 МБ** `.app`) и **8.7 МБ** портативный Windows EXE.
+- **Бесплатное 4K / 120fps** — аппаратное ускорение H.264 и HEVC без регистрации и ограничений по времени.
 - **Автоматический P2P NAT traversal из коробки** — режим **Auto P2P Hole-Punch** по умолчанию соединяет напрямую по LAN / IPv6 / Tailscale / UDP с UPnP/NAT-PMP, а при жёстком NAT автоматически использует шифрованный ретранслятор. Всегда доступны строгие приватные режимы `LAN + Tailscale`, `Tailscale Only` и свой ретранслятор.
 - **Управление экраном уровня Parsec / UURemote** — живое масштабирование **Windows DPI** (`100%`–`300%`), смена разрешения и подгонка под экран клиента с автовозвратом при отключении, режимы **Fit / Fill / 1:1**, настройка FPS (`30/60/120`) и битрейта.
 - **Звук, передача файлов и круглосуточный доступ** — системный звук **48 кГц стерео** без виртуальных драйверов, перетаскивание файлов с проверкой BLAKE3, работа в строке меню / трее, автозапуск, служба экрана блокировки/UAC в Windows и автопереподключение.
@@ -76,7 +76,7 @@
 | **Изоляция LAN / Tailscale** | **✅ Fail-closed** | 🟡 Вручную | ❌ Нет | 🟡 Только LAN |
 | **Защита от потерь Wi-Fi** | **✅ SIMD 0-RTT FEC** | 🟡 Снижение FPS | ✅ Проприетарная | 🟡 Базовая LAN |
 | **QR без аккаунта** | **✅ Одноразовый QR** | 🟡 ID + пароль | ❌ Аккаунт | 🟡 PIN-код |
-| **Размер установщика** | **✅ 4.8 МБ Mac / 8.7 МБ Win** | 🟡 ~30 МБ (Flutter) | 🟡 ~113 МБ | 🟡 ~75 МБ (Qt) |
+| **Размер установщика** | [Размеры файлов](https://github.com/etheranl/nnremote/releases/tag/v0.1.1) | 🟡 ~30 МБ (Flutter) | 🟡 ~113 МБ | 🟡 ~75 МБ (Qt) |
 | **Браузер без установки** | **✅ WebRTC** | 🟡 Доп. настройка | ❌ Только клиент | ❌ Только клиент |
 
 ---
@@ -116,18 +116,23 @@
 
 ---
 
-## Скачать готовые сборки (`v0.1.0`)
+## Скачать готовые сборки (`v0.1.1`)
 
-Скачайте последнюю версию на странице **[GitHub Releases](https://github.com/etheranl/nnremote/releases/latest)** (история изменений: [`CHANGELOG.md`](../CHANGELOG.md)):
+[Все файлы v0.1.1](https://github.com/etheranl/nnremote/releases/tag/v0.1.1) и [список изменений](../CHANGELOG.md).
 
-| Платформа | Файл | Размер | Требования |
-| --- | --- | ---: | --- |
-| **macOS** | `NNRemote-v0.1.0-macos-arm64.dmg` / `.zip` | **5.3 МБ** / **4.8 МБ** | Apple Silicon, macOS 14+ |
-| **Windows (Установщик)** | `NNRemote-v0.1.0-windows-x64-setup.exe` | **10.3 МБ** | Windows 10 2004+ / 11 (x64) + служба UAC |
-| **Windows (Portable)** | `NNRemote-v0.1.0-windows-x64.exe` / `.zip` | **8.7 МБ** | Один файл без установки |
-| **Android** | `NNRemote-v0.1.0-android-universal.apk` | **30.2 МБ** | Android 8.0+ (`arm64-v8a` &amp; `x86_64`) |
-| **Web / Linux &amp; macOS** | `nn-web-v0.1.0-linux-x64.tar.gz` / `macos-arm64` | **7.1 МБ** / **5.8 МБ** | Шлюз WebRTC для браузера |
-| **Контрольные суммы** | `SHA256SUMS.txt` | — | `sha256sum -c SHA256SUMS.txt` |
+| Платформа | Файл | Требования |
+| --- | --- | --- |
+| **macOS** | [`NNRemote-v0.1.1-macos-arm64.dmg`](https://github.com/etheranl/nnremote/releases/download/v0.1.1/NNRemote-v0.1.1-macos-arm64.dmg) / [`.zip`](https://github.com/etheranl/nnremote/releases/download/v0.1.1/NNRemote-v0.1.1-macos-arm64.zip) | Apple Silicon, macOS 14+ |
+| **Windows (Установщик)** | [`NNRemote-v0.1.1-windows-x64-setup.exe`](https://github.com/etheranl/nnremote/releases/download/v0.1.1/NNRemote-v0.1.1-windows-x64-setup.exe) | Windows 10 2004+ / 11 (x64) + служба UAC |
+| **Windows (Portable)** | [`NNRemote-v0.1.1-windows-x64.exe`](https://github.com/etheranl/nnremote/releases/download/v0.1.1/NNRemote-v0.1.1-windows-x64.exe) / [`.zip`](https://github.com/etheranl/nnremote/releases/download/v0.1.1/NNRemote-v0.1.1-windows-x64.zip) | Один файл без установки |
+| **Android** | [`NNRemote-v0.1.1-android-universal.apk`](https://github.com/etheranl/nnremote/releases/download/v0.1.1/NNRemote-v0.1.1-android-universal.apk) | Android 8.0+ (`arm64-v8a` &amp; `x86_64`) |
+| **Web / Linux &amp; macOS** | [`nn-web-v0.1.1-linux-x64.tar.gz`](https://github.com/etheranl/nnremote/releases/download/v0.1.1/nn-web-v0.1.1-linux-x64.tar.gz) / [`macos-arm64`](https://github.com/etheranl/nnremote/releases/download/v0.1.1/nn-web-v0.1.1-macos-arm64.tar.gz) | Шлюз WebRTC для браузера |
+| **Контрольные суммы** | [`SHA256SUMS.txt`](https://github.com/etheranl/nnremote/releases/download/v0.1.1/SHA256SUMS.txt) | `sha256sum -c SHA256SUMS.txt` |
+
+В **Windows** версия и идентификатор коммита указаны в разделе **Настройки → Обновления**.
+
+> [!IMPORTANT]
+> **Android v0.1.0** подписан временным ключом. Удаление сотрёт локальные данные. Запишите настройки и убедитесь, что сможете снова выполнить сопряжение. Удалите старую версию, установите v0.1.1 и подключите устройства заново.
 
 ---
 

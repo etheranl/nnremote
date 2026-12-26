@@ -1,11 +1,11 @@
 ; NNRemote Formal Windows x64 Setup Installer (NSIS 3.x)
-; Usage: makensis /DAPP_VERSION=0.1.0 /DSTAGE_DIR=win-stage /DOUT_FILE=NNRemote-v0.1.0-windows-x64-setup.exe NNRemote.nsi
+; Usage: makensis /DAPP_VERSION=0.1.1 /DSTAGE_DIR=win-stage /DOUT_FILE=NNRemote-v0.1.1-windows-x64-setup.exe NNRemote.nsi
 
 !include "MUI2.nsh"
 !include "x64.nsh"
 
 !ifndef APP_VERSION
-  !define APP_VERSION "0.1.0"
+  !define APP_VERSION "0.1.1"
 !endif
 !ifndef STAGE_DIR
   !define STAGE_DIR "..\..\..\win-stage"
