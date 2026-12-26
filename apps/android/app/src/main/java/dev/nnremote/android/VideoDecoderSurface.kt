@@ -37,10 +37,10 @@ class VideoDecoderSurface(
         codedWidth: Int,
         codedHeight: Int,
         isIdr: Boolean
-    ) {
+    ): Boolean {
         synchronized(lock) {
-            val targetSurface = surface ?: return
-            if (!targetSurface.isValid) return
+            val targetSurface = surface ?: return false
+            if (!targetSurface.isValid) return false
 
             val mime = if (codecCode == NNCoreJni.CODEC_HEVC) {
                 MediaFormat.MIMETYPE_VIDEO_HEVC
@@ -53,19 +53,20 @@ class VideoDecoderSurface(
             if (codec == null || activeMime != mime || activeW != w || activeH != h) {
                 if (!isIdr) {
                     onNeedsKeyFrame()
-                    return
+                    return false
                 }
                 if (!reconfigureLocked(mime, w, h, targetSurface)) {
                     onNeedsKeyFrame()
-                    return
+                    return false
                 }
             }
 
-            val mc = codec ?: return
+            val mc = codec ?: return false
+            var rendered = false
             try {
                 val inIdx = mc.dequeueInputBuffer(8_000)
                 if (inIdx >= 0) {
-                    val buf = mc.getInputBuffer(inIdx) ?: return
+                    val buf = mc.getInputBuffer(inIdx) ?: return false
                     buf.clear()
                     buf.put(annexB)
                     val flags = if (isIdr) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
@@ -79,6 +80,7 @@ class VideoDecoderSurface(
                         outIdx >= 0 -> {
                             // render = true 直接零拷贝上屏到 GPU Surface
                             mc.releaseOutputBuffer(outIdx, true)
+                            rendered = true
                         }
                         outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> continue
                         else -> break
@@ -88,6 +90,7 @@ class VideoDecoderSurface(
                 releaseLocked()
                 onNeedsKeyFrame()
             }
+            return rendered
         }
     }
 

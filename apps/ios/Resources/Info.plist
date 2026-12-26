@@ -6,8 +6,10 @@
   <string>zh_CN</string>
   <key>CFBundleDisplayName</key>
   <string>NNRemote</string>
+  <key>CFBundleExecutable</key>
+  <string>$(EXECUTABLE_NAME)</string>
   <key>CFBundleIdentifier</key>
-  <string>dev.nnremote.ios</string>
+  <string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
   <key>CFBundleName</key>
   <string>NNRemote</string>
   <key>CFBundlePackageType</key>
@@ -29,6 +31,13 @@
   <array>
     <string>arm64</string>
     <string>metal</string>
+  </array>
+  <key>UISupportedInterfaceOrientations~ipad</key>
+  <array>
+    <string>UIInterfaceOrientationPortrait</string>
+    <string>UIInterfaceOrientationPortraitUpsideDown</string>
+    <string>UIInterfaceOrientationLandscapeLeft</string>
+    <string>UIInterfaceOrientationLandscapeRight</string>
   </array>
   <key>UISupportedInterfaceOrientations</key>
   <array>

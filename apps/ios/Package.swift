@@ -29,6 +29,7 @@ let package = Package(
                     "-L", "../../target/\(nnIosTarget)/\(nnIosProfile)",
                     "-lnn_core"
                 ]),
+                .linkedLibrary("resolv"),
                 .linkedFramework("VideoToolbox"),
                 .linkedFramework("CoreMedia"),
                 .linkedFramework("CoreVideo"),

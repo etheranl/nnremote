@@ -1,7 +1,7 @@
 import Foundation
 import CNNCore
 
-public enum NNIOSNetworkPolicy: UInt8, CaseIterable, Identifiable {
+public enum NNIOSNetworkPolicy: UInt8, CaseIterable, Identifiable, Sendable {
     case publicP2P = 5
     case lanAndTailnet = 2
     case tailnetOnly = 1
@@ -145,7 +145,9 @@ public struct NNIOSInputEvent {
     }
 }
 
-public final class NNIOSRuntime {
+// The handle contains an immutable Arc<Runtime>. Connection jobs retain this owner
+// until their last FFI call, so deinit cannot free it while a handshake is running.
+public final class NNIOSRuntime: @unchecked Sendable {
     fileprivate let raw: OpaquePointer
 
     public init?() {

@@ -2,378 +2,136 @@ package dev.nnremote.android
 
 import android.Manifest
 import android.app.AlertDialog
+import android.content.ClipData
+import android.content.ClipDescription
+import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.graphics.Color
+import android.content.res.Configuration
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Bundle
-import android.view.Gravity
-import android.view.View
-import android.view.ViewGroup
-import android.widget.AdapterView
-import android.widget.ArrayAdapter
-import android.widget.Button
+import android.os.Handler
+import android.os.Looper
+import android.os.PersistableBundle
+import android.os.SystemClock
+import android.view.WindowManager
 import android.widget.EditText
-import android.widget.HorizontalScrollView
-import android.widget.ImageView
-import android.widget.LinearLayout
-import android.widget.ScrollView
-import android.widget.Spinner
-import android.widget.TextView
+import android.widget.FrameLayout
 import android.widget.Toast
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
+import androidx.core.view.WindowCompat
+import androidx.core.view.isVisible
 import java.io.File
-import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.Executors
 
-/**
- * NNRemote Android 主界面：
- * - 控制端模式：票据配对 / 已配对主机免票据重连 / 独立远端窗口切换 / MediaCodec 零拷贝渲染 /
- *   直触与触控板切换 / 虚拟快捷键栏（Esc/Tab/Ctrl/Alt/Cmd/Shift/方向键/IME/右键）/ 隐私剪贴板；
- * - 被控端模式：启动 Android Host（MediaProjection 硬件编码 + AccessibilityService 手势注入）并生成一次性票据。
- */
 class MainActivity : AppCompatActivity() {
+    // The worker owns all native handles. Disconnect and release run behind outstanding
+    // calls, including a handshake that finished after the user tapped Cancel.
+    private val io = Executors.newSingleThreadExecutor()
+    private val main = Handler(Looper.getMainLooper())
+    private var rtPtr = 0L
+    private var ctrlPtr = 0L
+    private var hostPtr = 0L
+    @Volatile private var activeWindowEpoch = 0L
+    @Volatile private var targetGeneration = 0L
+    private var activeGeometryEpoch = 1L
+    private var inputSeq = 0L
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
-    private var rtPtr: Long = 0L
-    private var ctrlPtr: Long = 0L
-    private var hostPtr: Long = 0L
-    private var activeWindowEpoch: Long = 0L
-    private var activeGeometryEpoch: Long = 1L
-    private val inputSeq = AtomicLong(0L)
-    private val activeMods = mutableSetOf<Int>()
-
+    @Volatile private var connectionId = 0L
+    @Volatile private var shareId = 0L
+    @Volatile private var closed = false
+    private var connecting = false
+    private var connected = false
+    private var shareState = ShareState.OFF
+    private var shareTicket: String? = null
+    private var shareFailure: String? = null
+    private var expiresAt = 0L
     private lateinit var i18n: AndroidI18n
+    private lateinit var settings: MobileSettings
     private lateinit var decoder: VideoDecoderSurface
     private lateinit var clipboardSync: AndroidClipboardSync
-    private var telemetryJob: Job? = null
-    private var remoteWindows: List<RemoteWindowInfo> = emptyList()
-    private var remoteDisplayScale: DisplayScaleInfo? = null
-    private var remoteDisplayModes: DisplayModesInfo? = null
+    private lateinit var home: MobileHome
+    private lateinit var session: SessionControls
+    private lateinit var theme: MobileTheme
+    private var lastClipboardText = ""
     private var knownHosts: List<KnownHostRecord> = emptyList()
-    private var lastClipboardText: String = ""
-
-    private lateinit var landingContainer: ScrollView
-    private lateinit var stageContainer: LinearLayout
-    private lateinit var stageView: RemoteStageView
-    private lateinit var langSpinner: Spinner
-    private lateinit var subtitleLabel: TextView
-    private lateinit var policySpinner: Spinner
-    private lateinit var relayEdit: EditText
-    private lateinit var ticketEdit: EditText
-    private lateinit var scanQrBtn: Button
-    private lateinit var connectBtn: Button
-    private lateinit var statusLabel: TextView
-    private lateinit var savedHostsTitle: TextView
-    private lateinit var hostSectionTitle: TextView
-    private lateinit var hostStartBtn: Button
-    private lateinit var hostStopBtn: Button
-    private lateinit var pathLabel: TextView
-    private lateinit var winPickBtn: Button
-    private lateinit var resPickBtn: Button
-    private lateinit var scalePickBtn: Button
-    private lateinit var clipBtn: Button
-    private lateinit var disconnectBtn: Button
-    private lateinit var rightClickBtn: Button
-    private lateinit var imeBtn: Button
-    private lateinit var savedHostsBox: LinearLayout
-    private lateinit var hostTicketLabel: TextView
-    private lateinit var hostQrImageView: ImageView
-    private lateinit var touchModeBtn: Button
 
     private val qrScanLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
-    ) { res ->
-        if (res.resultCode == RESULT_OK) {
-            val scanned = res.data?.getStringExtra(QrScanActivity.EXTRA_SCANNED_TICKET)?.trim()
-            if (!scanned.isNullOrEmpty()) {
-                ticketEdit.setText(scanned)
-                connectWithTicket(scanned)
-            }
+    ) { result ->
+        val code = result.data?.getStringExtra(QrScanActivity.EXTRA_SCANNED_TICKET)?.trim()
+        if (result.resultCode == RESULT_OK && !code.isNullOrEmpty()) {
+            home.setTicket(code)
+            connect(code)
+        } else if (result.resultCode == QrScanActivity.CAMERA_UNAVAILABLE) {
+            home.message("status.no_camera")
         }
     }
 
     private val cameraPermLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
-        if (granted) {
-            qrScanLauncher.launch(Intent(this, QrScanActivity::class.java))
-        } else {
-            Toast.makeText(this, i18n.t("toast.cam_perm"), Toast.LENGTH_SHORT).show()
-        }
+        if (granted) qrScanLauncher.launch(Intent(this, QrScanActivity::class.java))
+        else home.message("status.no_camera")
     }
 
     private val projectionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
-    ) { res ->
-        if (res.resultCode == RESULT_OK && res.data != null && hostPtr != 0L) {
-            val svc = Intent(this, ScreenShareHostService::class.java).apply {
-                action = ScreenShareHostService.ACTION_START
-                putExtra(ScreenShareHostService.EXTRA_RESULT_CODE, res.resultCode)
-                putExtra(ScreenShareHostService.EXTRA_RESULT_DATA, res.data)
-                putExtra(ScreenShareHostService.EXTRA_HOST_PTR, hostPtr)
-            }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                startForegroundService(svc)
-            } else {
-                startService(svc)
-            }
-            statusLabel.text = i18n.t("host.running")
-        }
+    ) { result ->
+        if (shareState != ShareState.STARTING) return@registerForActivityResult
+        val data = result.data
+        if (result.resultCode == RESULT_OK && data != null) startAndroidHost(data)
+        else stopAndroidHost("host.permission")
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         i18n = AndroidI18n(this)
-        rtPtr = NNCoreJni.nativeCreateRuntime()
+        settings = MobileSettings.load(this)
         clipboardSync = AndroidClipboardSync(this)
         decoder = VideoDecoderSurface {
-            if (ctrlPtr != 0L && activeWindowEpoch != 0L) {
-                scope.launch(Dispatchers.IO) {
-                    NNCoreJni.nativeControllerRequestKeyFrame(ctrlPtr, activeWindowEpoch)
-                }
-            }
+            val id = connectionId
+            main.post { if (connectionId == id) onController { requestFrame(it) } }
         }
-        setContentView(buildRootLayout())
+        buildHome()
+        io.execute {
+            rtPtr = NNCoreJni.nativeCreateRuntime()
+            if (rtPtr == 0L) main.post { if (!closed) home.message("status.runtime") }
+        }
         refreshKnownHosts()
-    }
-
-    private fun dataDir(sub: String): String {
-        val dir = File(filesDir, "nnremote/$sub")
-        dir.mkdirs()
-        return dir.absolutePath
-    }
-
-    private fun selectedPolicyCode(): Int = when (policySpinner.selectedItemPosition) {
-        1 -> NNCoreJni.POLICY_LAN_AND_TAILNET
-        2 -> NNCoreJni.POLICY_TAILNET_ONLY
-        3 -> NNCoreJni.POLICY_ALLOW_SELF_HOSTED_WAN
-        else -> NNCoreJni.POLICY_PUBLIC_P2P
-    }
-
-    private fun buildRootLayout(): View {
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor("#070B16"))
-            layoutParams = ViewGroup.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
-            )
-        }
-
-        // ==================== 未连接首页 ====================
-        val form = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(36, 48, 36, 48)
-        }
-        form.addView(TextView(this).apply {
-            text = "NNRemote"
-            textSize = 26f
-            setTextColor(Color.parseColor("#38BDF8"))
-        })
-        subtitleLabel = TextView(this).apply {
-            text = i18n.t("subtitle")
-            textSize = 13f
-            setTextColor(Color.parseColor("#94A3B8"))
-            setPadding(0, 4, 0, 16)
-        }
-        form.addView(subtitleLabel)
-
-        langSpinner = Spinner(this).apply {
-            adapter = ArrayAdapter(
-                this@MainActivity,
-                android.R.layout.simple_spinner_dropdown_item,
-                i18n.languageOptions()
-            )
-            setSelection(AndroidLangPref.entries.indexOf(i18n.pref).coerceAtLeast(0), false)
-            onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-                override fun onItemSelected(parent: AdapterView<*>?, view: View?, pos: Int, id: Long) {
-                    val chosen = AndroidLangPref.entries.getOrElse(pos) { AndroidLangPref.AUTO }
-                    if (chosen != i18n.pref) {
-                        i18n.pref = chosen
-                        applyLanguageStrings()
-                    }
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                when {
+                    connected || connecting -> disconnectController()
+                    home.showingShare -> home.showShare(false)
+                    else -> moveTaskToBack(true)
                 }
-                override fun onNothingSelected(parent: AdapterView<*>?) {}
             }
-        }
-        form.addView(langSpinner)
+        })
+    }
 
-        policySpinner = Spinner(this).apply {
-            adapter = ArrayAdapter(
-                this@MainActivity,
-                android.R.layout.simple_spinner_dropdown_item,
-                i18n.policyOptions()
-            )
-        }
-        form.addView(policySpinner)
-
-        relayEdit = EditText(this).apply {
-            hint = i18n.t("hint.relay")
-            setTextColor(Color.WHITE)
-            setHintTextColor(Color.parseColor("#64748B"))
-        }
-        form.addView(relayEdit)
-
-        ticketEdit = EditText(this).apply {
-            hint = i18n.t("hint.ticket")
-            setTextColor(Color.WHITE)
-            setHintTextColor(Color.parseColor("#64748B"))
-        }
-        form.addView(ticketEdit)
-
-        val connectRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        scanQrBtn = Button(this).apply {
-            text = i18n.t("btn.scan_qr")
-            setOnClickListener { launchQrScanner() }
-        }
-        connectRow.addView(scanQrBtn)
-        connectBtn = Button(this).apply {
-            text = i18n.t("btn.connect")
-            setOnClickListener {
-                val t = ticketEdit.text.toString().trim()
-                if (t.isNotEmpty()) connectWithTicket(t)
-            }
-        }
-        connectRow.addView(connectBtn)
-        form.addView(connectRow)
-
-        statusLabel = TextView(this).apply {
-            text = i18n.t("status.ready")
-            setTextColor(Color.parseColor("#FBBF24"))
-            setPadding(0, 16, 0, 20)
-        }
-        form.addView(statusLabel)
-
-        savedHostsTitle = TextView(this).apply {
-            text = i18n.t("section.saved")
-            textSize = 15f
-            setTextColor(Color.WHITE)
-        }
-        form.addView(savedHostsTitle)
-        savedHostsBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        form.addView(savedHostsBox)
-
-        // Android Host Mode section
-        hostSectionTitle = TextView(this).apply {
-            text = i18n.t("section.host")
-            textSize = 15f
-            setTextColor(Color.WHITE)
-            setPadding(0, 24, 0, 8)
-        }
-        form.addView(hostSectionTitle)
-        val hostBtns = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        hostStartBtn = Button(this).apply {
-            text = i18n.t("btn.host_start")
-            setOnClickListener { startAndroidHost() }
-        }
-        hostBtns.addView(hostStartBtn)
-        hostStopBtn = Button(this).apply {
-            text = i18n.t("btn.host_stop")
-            setOnClickListener { stopAndroidHost() }
-        }
-        hostBtns.addView(hostStopBtn)
-        form.addView(hostBtns)
-        hostTicketLabel = TextView(this).apply {
-            text = ""
-            setTextColor(Color.parseColor("#34D399"))
-            setTextIsSelectable(true)
-        }
-        form.addView(hostTicketLabel)
-        hostQrImageView = ImageView(this).apply {
-            visibility = View.GONE
-            layoutParams = LinearLayout.LayoutParams(480, 480).apply {
-                topMargin = 16
-            }
-        }
-        form.addView(hostQrImageView)
-
-        landingContainer = ScrollView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
-            )
-            addView(form)
-        }
-        root.addView(landingContainer)
-
-        // ==================== 远端实时控制舞台 ====================
-        stageContainer = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            visibility = View.GONE
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
-            )
-        }
-
-        val topBar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(Color.parseColor("#0E1528"))
-            setPadding(16, 10, 16, 10)
-        }
-        pathLabel = TextView(this).apply {
-            text = i18n.t("badge.connected")
-            textSize = 12f
-            setTextColor(Color.parseColor("#34D399"))
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        topBar.addView(pathLabel)
-        winPickBtn = Button(this).apply {
-            text = i18n.t("btn.windows")
-            setOnClickListener { showWindowPickerDialog() }
-        }
-        topBar.addView(winPickBtn)
-        resPickBtn = Button(this).apply {
-            text = i18n.t("btn.res")
-            visibility = View.GONE
-            setOnClickListener { showResPickerDialog() }
-        }
-        topBar.addView(resPickBtn)
-        scalePickBtn = Button(this).apply {
-            text = i18n.t("btn.scale")
-            visibility = View.GONE
-            setOnClickListener { showScalePickerDialog() }
-        }
-        topBar.addView(scalePickBtn)
-        touchModeBtn = Button(this).apply {
-            text = i18n.t("mode.touch")
-            setOnClickListener {
-                stageView.trackpadMode = !stageView.trackpadMode
-                text = if (stageView.trackpadMode) i18n.t("mode.trackpad") else i18n.t("mode.touch")
-            }
-        }
-        topBar.addView(touchModeBtn)
-        clipBtn = Button(this).apply {
-            text = i18n.t("btn.clipboard")
-            setOnClickListener { showClipboardDialog() }
-        }
-        topBar.addView(clipBtn)
-        disconnectBtn = Button(this).apply {
-            text = i18n.t("btn.disconnect")
-            setOnClickListener { disconnectController() }
-        }
-        topBar.addView(disconnectBtn)
-        stageContainer.addView(topBar)
-
-        stageView = RemoteStageView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                0,
-                1f
-            )
+    private fun buildHome() {
+        val draft = if (::home.isInitialized) home.ticket() else ""
+        val sharing = ::home.isInitialized && home.showingShare
+        val viewOnly = ::home.isInitialized && home.readOnly
+        theme = MobileTheme(this)
+        home = MobileHome(
+            theme, i18n, ::showPreferences, ::launchQrScanner, { connect(it) },
+            { connect(it, persisted = true) }, ::requestSharing, { stopAndroidHost() },
+            ::newShareCode, ::copyShareCode
+        )
+        home.readOnly = viewOnly
+        home.bindCancel(::disconnectController)
+        home.setTicket(draft)
+        home.updateHosts(knownHosts)
+        home.showProgress(connecting)
+        home.showShare(sharing)
+        home.updateShare(shareState, shareTicket, shareFailure)
+        val stage = RemoteStageView(this).apply {
             onSurfaceAvailable = { holder -> decoder.attachSurface(holder?.surface) }
             onMouseEvent = { kind, btn, nx, ny ->
                 sendInputAsync(kind, btn, 0, nx, ny, 0f, 0f, null)
@@ -381,59 +139,62 @@ class MainActivity : AppCompatActivity() {
             onScrollEvent = { dx, dy, nx, ny ->
                 sendInputAsync(NNCoreJni.INPUT_SCROLL, 0, 0, nx, ny, dx, dy, null)
             }
-            onKeyEventHid = { down, hid ->
-                sendInputAsync(
-                    if (down) NNCoreJni.INPUT_KEY_DOWN else NNCoreJni.INPUT_KEY_UP,
-                    0, hid, 0f, 0f, 0f, 0f, null
-                )
-            }
+            onKeyEventHid = { down, hid -> sendKey(hid, down) }
         }
-        stageContainer.addView(stageView)
+        session = SessionControls(
+            MobileTheme(this, true), i18n, stage, ::showWindowPickerDialog,
+            ::showResPickerDialog, ::showScalePickerDialog, ::showClipboardDialog,
+            ::showPreferences, ::showImeInputDialog, {
+                settings = settings.copy(trackpad = !settings.trackpad)
+                settings.save(this)
+                session.setTrackpad(settings.trackpad)
+            }, ::sendKey, ::disconnectController
+        )
+        session.setTrackpad(settings.trackpad)
+        session.view.isVisible = false
+        setContentView(FrameLayout(this).apply {
+            addView(home.view)
+            addView(session.view)
+        })
+        updateBars()
+    }
 
-        // 底部虚拟快捷键与 IME 栏
-        val keyBar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setBackgroundColor(Color.parseColor("#0E1528"))
-            setPadding(8, 6, 8, 6)
+    private fun updateBars() {
+        val colors = if (connected) MobileTheme(this, true) else theme
+        val background = if (connected) colors.panel else colors.canvas
+        window.statusBarColor = background
+        window.navigationBarColor = background
+        WindowCompat.getInsetsController(window, window.decorView).apply {
+            isAppearanceLightStatusBars = !colors.dark
+            isAppearanceLightNavigationBars = !colors.dark
         }
-        listOf("Esc" to 0x29, "Tab" to 0x2B, "↑" to 0x52, "↓" to 0x51, "←" to 0x50, "→" to 0x4F).forEach { (lbl, hid) ->
-            keyBar.addView(Button(this).apply {
-                text = lbl
-                setOnClickListener {
-                    sendInputAsync(NNCoreJni.INPUT_KEY_DOWN, 0, hid, 0f, 0f, 0f, 0f, null)
-                    sendInputAsync(NNCoreJni.INPUT_KEY_UP, 0, hid, 0f, 0f, 0f, 0f, null)
-                }
-            })
-        }
-        listOf("Ctrl" to 0xE0, "Alt" to 0xE2, "Cmd" to 0xE3, "Shift" to 0xE1).forEach { (lbl, hid) ->
-            keyBar.addView(Button(this).apply {
-                text = lbl
-                setOnClickListener {
-                    if (activeMods.remove(hid)) {
-                        setTextColor(Color.WHITE)
-                        sendInputAsync(NNCoreJni.INPUT_KEY_UP, 0, hid, 0f, 0f, 0f, 0f, null)
-                    } else {
-                        activeMods.add(hid)
-                        setTextColor(Color.parseColor("#38BDF8"))
-                        sendInputAsync(NNCoreJni.INPUT_KEY_DOWN, 0, hid, 0f, 0f, 0f, 0f, null)
-                    }
-                }
-            })
-        }
-        rightClickBtn = Button(this).apply {
-            text = i18n.t("btn.right_click")
-            setOnClickListener { stageView.sendRightClickAtCursor() }
-        }
-        keyBar.addView(rightClickBtn)
-        imeBtn = Button(this).apply {
-            text = i18n.t("btn.ime")
-            setOnClickListener { showImeInputDialog() }
-        }
-        keyBar.addView(imeBtn)
-        stageContainer.addView(HorizontalScrollView(this).apply { addView(keyBar) })
+        if (connected) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+    }
 
-        root.addView(stageContainer)
-        return root
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (!connected && theme.dark != MobileTheme(this).dark) buildHome()
+    }
+
+    private fun showPreferences() {
+        val original = i18n.pref
+        settings.present(MobileTheme(this), i18n, connected, shareState != ShareState.OFF) { updated ->
+            settings = updated
+            if (original != i18n.pref && !connected) buildHome()
+            session.setTrackpad(updated.trackpad)
+            onController { applyPreferences(it, updated) }
+        }
+    }
+
+    private fun applyPreferences(ptr: Long, prefs: MobileSettings) {
+        NNCoreJni.nativeControllerSetStreamPrefs(ptr, prefs.fps, prefs.bitrate, prefs.cursor)
+    }
+
+    private fun dataDir(sub: String): String {
+        val dir = File(filesDir, "nnremote/$sub")
+        dir.mkdirs()
+        return dir.absolutePath
     }
 
     private fun launchQrScanner() {
@@ -444,227 +205,185 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun applyLanguageStrings() {
-        val prevPolicy = policySpinner.selectedItemPosition
-        val prevLangPos = AndroidLangPref.entries.indexOf(i18n.pref).coerceAtLeast(0)
-        langSpinner.adapter = ArrayAdapter(
-            this,
-            android.R.layout.simple_spinner_dropdown_item,
-            i18n.languageOptions()
-        )
-        langSpinner.setSelection(prevLangPos, false)
-
-        policySpinner.adapter = ArrayAdapter(
-            this,
-            android.R.layout.simple_spinner_dropdown_item,
-            i18n.policyOptions()
-        )
-        policySpinner.setSelection(prevPolicy.coerceIn(0, 3), false)
-
-        subtitleLabel.text = i18n.t("subtitle")
-        relayEdit.hint = i18n.t("hint.relay")
-        ticketEdit.hint = i18n.t("hint.ticket")
-        scanQrBtn.text = i18n.t("btn.scan_qr")
-        connectBtn.text = i18n.t("btn.connect")
-        statusLabel.text = i18n.t("status.ready")
-        savedHostsTitle.text = i18n.t("section.saved")
-        hostSectionTitle.text = i18n.t("section.host")
-        hostStartBtn.text = i18n.t("btn.host_start")
-        hostStopBtn.text = i18n.t("btn.host_stop")
-        winPickBtn.text = i18n.t("btn.windows")
-        resPickBtn.text = remoteDisplayModes?.takeIf { it.supported }?.let { "${it.currentWidth}×${it.currentHeight}" }
-            ?: i18n.t("btn.res")
-        scalePickBtn.text = remoteDisplayScale?.takeIf { it.supported }?.let { "${it.currentScalePct}%" }
-            ?: i18n.t("btn.scale")
-        touchModeBtn.text = if (stageView.trackpadMode) i18n.t("mode.trackpad") else i18n.t("mode.touch")
-        clipBtn.text = i18n.t("btn.clipboard")
-        disconnectBtn.text = i18n.t("btn.disconnect")
-        rightClickBtn.text = i18n.t("btn.right_click")
-        imeBtn.text = i18n.t("btn.ime")
-        refreshKnownHosts()
-    }
-
     private fun refreshKnownHosts() {
-        val json = NNCoreJni.nativeLoadKnownHostsJson(dataDir("controller"))
-        knownHosts = NNCoreJni.parseKnownHosts(json)
-        savedHostsBox.removeAllViews()
-        for (h in knownHosts) {
-            savedHostsBox.addView(Button(this).apply {
-                text = "${i18n.t("btn.reconnect")} ${h.label} (${h.hostId.take(12)}...)"
-                setOnClickListener { connectPersisted(h.hostId) }
-            })
+        io.execute {
+            val hosts = NNCoreJni.parseKnownHosts(NNCoreJni.nativeLoadKnownHostsJson(dataDir("controller")))
+            main.post {
+                if (!closed) {
+                    knownHosts = hosts
+                    home.updateHosts(hosts)
+                }
+            }
         }
     }
 
-    private fun makeControllerCallback(): ControllerCallback = object : ControllerCallback {
+    private fun onController(block: (Long) -> Unit) {
+        if (closed || !connected) return
+        val id = connectionId
+        io.execute {
+            if (id == connectionId && ctrlPtr != 0L) block(ctrlPtr)
+        }
+    }
+
+    private fun showForSession(id: Long, block: () -> Unit) {
+        main.post { if (!closed && id == connectionId && connected) block() }
+    }
+
+    private fun makeControllerCallback(id: Long) = object : ControllerCallback {
+        private var lastWidth = 0
+        private var lastHeight = 0
+        private var lastTarget = 0L
+
         override fun onVideoFrame(
-            windowEpoch: Long,
-            ptsUs: Long,
-            codec: Int,
-            isIdr: Boolean,
-            codedWidth: Int,
-            codedHeight: Int,
-            visibleWidth: Int,
-            visibleHeight: Int,
-            annexB: ByteArray
+            windowEpoch: Long, ptsUs: Long, codec: Int, isIdr: Boolean,
+            codedWidth: Int, codedHeight: Int, visibleWidth: Int, visibleHeight: Int, annexB: ByteArray
         ) {
-            decoder.decode(annexB, codec, ptsUs, codedWidth, codedHeight, isIdr)
+            if (id != connectionId) return
+            val target = targetGeneration
+            val epoch = activeWindowEpoch
+            if (epoch != 0L && epoch != windowEpoch) return
+            if (!decoder.decode(annexB, codec, ptsUs, codedWidth, codedHeight, isIdr)) return
+            if (windowEpoch != activeWindowEpoch || target != targetGeneration) return
+            val width = visibleWidth.takeIf { it > 0 } ?: codedWidth
+            val height = visibleHeight.takeIf { it > 0 } ?: codedHeight
+            if (target != lastTarget || width != lastWidth || height != lastHeight) {
+                lastTarget = target
+                lastWidth = width
+                lastHeight = height
+                showForSession(id) {
+                    if (target == targetGeneration) session.setVideoSize(width, height)
+                }
+            }
         }
 
-        override fun onClipboardText(text: String) {
-            runOnUiThread {
-                lastClipboardText = text
-                clipboardSync.applyRemoteText(text)
-            }
+        override fun onClipboardText(text: String) = showForSession(id) {
+            lastClipboardText = text
+            if (settings.clipboard) clipboardSync.applyRemoteText(text)
         }
 
         override fun onCursorShape(shapeCode: Int, visible: Boolean, capturedInVideo: Boolean) {}
     }
 
-    private fun connectWithTicket(ticket: String) {
-        disconnectController()
-        statusLabel.text = "正在建立加密 QUIC 连接..."
-        val policy = selectedPolicyCode()
-        val relay = relayEdit.text.toString().trim().ifEmpty { null }
-        val dir = dataDir("controller")
-        scope.launch(Dispatchers.IO) {
-            val ptr = NNCoreJni.nativeControllerConnectTicket(
-                rtPtr, dir, policy, relay, ticket, Build.MODEL, makeControllerCallback()
-            )
-            withContext(Dispatchers.Main) {
-                if (ptr == 0L) {
-                    statusLabel.text = "连接失败：请确认票据有效且当前网络符合策略"
-                } else {
-                    attachConnectedController(ptr)
-                    refreshKnownHosts()
-                }
+    private fun connect(value: String, persisted: Boolean = false) {
+        if (connecting || connected) return
+        val id = ++connectionId
+        val prefs = settings
+        connecting = true
+        home.message(null)
+        home.showProgress(true)
+        io.execute {
+            if (connectionId != id) return@execute
+            val dir = dataDir("controller")
+            val callback = makeControllerCallback(id)
+            ctrlPtr = if (persisted) {
+                NNCoreJni.nativeControllerConnectPersisted(
+                    rtPtr, dir, prefs.policy, prefs.relayUrl, value, Build.MODEL, callback
+                )
+            } else {
+                NNCoreJni.nativeControllerConnectTicket(
+                    rtPtr, dir, prefs.policy, prefs.relayUrl, value, Build.MODEL, callback
+                )
+            }
+            val success = ctrlPtr != 0L
+            main.post {
+                if (connectionId != id) return@post
+                connecting = false
+                home.showProgress(false)
+                if (success) attachConnectedController()
+                else home.message(if (persisted) "status.reconnect_failed" else "status.connect_failed")
             }
         }
     }
 
-    private fun connectPersisted(hostId: String) {
-        disconnectController()
-        statusLabel.text = "正在免票据重连..."
-        val policy = selectedPolicyCode()
-        val relay = relayEdit.text.toString().trim().ifEmpty { null }
-        val dir = dataDir("controller")
-        scope.launch(Dispatchers.IO) {
-            val ptr = NNCoreJni.nativeControllerConnectPersisted(
-                rtPtr, dir, policy, relay, hostId, Build.MODEL, makeControllerCallback()
-            )
-            withContext(Dispatchers.Main) {
-                if (ptr == 0L) {
-                    statusLabel.text = "免票据重连失败（Host 离线或授权已撤销）"
-                } else {
-                    attachConnectedController(ptr)
-                }
-            }
-        }
-    }
-
-    private fun attachConnectedController(ptr: Long) {
-        ctrlPtr = ptr
-        landingContainer.visibility = View.GONE
-        stageContainer.visibility = View.VISIBLE
-
-        scope.launch(Dispatchers.IO) {
+    private fun attachConnectedController() {
+        connected = true
+        home.setTicket("")
+        home.view.isVisible = false
+        session.view.isVisible = true
+        session.surface.requestFocus()
+        updateBars()
+        val id = connectionId
+        val prefs = settings
+        onController { ptr ->
             NNCoreJni.nativeControllerAcquireLease(ptr, 30_000L)
-            val winsJson = NNCoreJni.nativeControllerListWindowsJson(ptr)
-            remoteWindows = NNCoreJni.parseRemoteWindows(winsJson)
-            val scaleInfo = NNCoreJni.parseDisplayScale(
-                NNCoreJni.nativeControllerGetDisplayScaleJson(ptr, 0)
-            )
-            val modesInfo = NNCoreJni.parseDisplayModes(
-                NNCoreJni.nativeControllerGetDisplayModesJson(ptr, 0)
-            )
-            withContext(Dispatchers.Main) {
-                updateRemoteDisplayScaleUi(scaleInfo)
-                updateRemoteDisplayModesUi(modesInfo)
-            }
-            subscribeTarget(isDisplay = true, targetId = 0L)
-        }
-
-        clipboardSync.start { localText ->
-            if (ctrlPtr != 0L) {
-                scope.launch(Dispatchers.IO) {
-                    NNCoreJni.nativeControllerSendClipboard(ctrlPtr, localText)
-                }
+            applyPreferences(ptr, prefs)
+            subscribeTarget(ptr, null)
+            val scale = NNCoreJni.parseDisplayScale(NNCoreJni.nativeControllerGetDisplayScaleJson(ptr, 0))
+            val modes = NNCoreJni.parseDisplayModes(NNCoreJni.nativeControllerGetDisplayModesJson(ptr, 0))
+            showForSession(id) {
+                updateRemoteDisplayScaleUi(scale)
+                updateRemoteDisplayModesUi(modes)
             }
         }
+        if (settings.clipboard) clipboardSync.start { text ->
+            onController { NNCoreJni.nativeControllerSendClipboard(it, text) }
+        }
+        refreshKnownHosts()
+        updatePath()
+    }
 
-        telemetryJob?.cancel()
-        telemetryJob = scope.launch(Dispatchers.IO) {
-            while (isActive && ctrlPtr != 0L) {
-                val paths = NNCoreJni.parsePaths(NNCoreJni.nativeControllerPathsJson(ctrlPtr))
-                NNCoreJni.nativeControllerAcquireLease(ctrlPtr, 30_000L)
-                val sel = paths.firstOrNull { it.isSelected } ?: paths.firstOrNull()
+    private fun updatePath() {
+        val id = connectionId
+        onController { ptr ->
+            val paths = NNCoreJni.parsePaths(NNCoreJni.nativeControllerPathsJson(ptr))
+            NNCoreJni.nativeControllerAcquireLease(ptr, 30_000L)
+            val sel = paths.firstOrNull { it.isSelected } ?: paths.firstOrNull()
+            showForSession(id) {
                 if (sel != null) {
-                    val badge = "${if (sel.isRelay) "Relay" else "P2P"} · ${"%.1f".format(sel.rttMs)} ms"
-                    withContext(Dispatchers.Main) { pathLabel.text = badge }
+                    val route = if (sel.isRelay) "Relay" else "P2P"
+                    session.badge.text = getString(R.string.route_latency, route, sel.rttMs)
                 }
-                delay(2_000L)
+                main.postDelayed({ if (id == connectionId) updatePath() }, 2_000L)
             }
         }
     }
 
-    private fun subscribeTarget(isDisplay: Boolean, targetId: Long) {
-        val ptr = ctrlPtr
-        if (ptr == 0L) return
-        if (activeWindowEpoch != 0L) {
-            NNCoreJni.nativeControllerUnsubscribe(ptr, activeWindowEpoch)
-        }
-        val res = NNCoreJni.nativeControllerSubscribe(ptr, isDisplay, targetId, true)
+    private fun requestFrame(ptr: Long) {
+        if (activeWindowEpoch != 0L) NNCoreJni.nativeControllerRequestKeyFrame(ptr, activeWindowEpoch)
+    }
+
+    private fun subscribeTarget(ptr: Long, target: RemoteWindowInfo?) {
+        val id = connectionId
+        if (activeWindowEpoch != 0L) NNCoreJni.nativeControllerUnsubscribe(ptr, activeWindowEpoch)
+        activeWindowEpoch = 0L
+        ++targetGeneration
+        decoder.release()
+        val res = NNCoreJni.nativeControllerSubscribe(ptr, target == null, target?.windowId ?: 0L, true)
         if (res != null && res.size >= 2) {
             activeWindowEpoch = res[0]
             activeGeometryEpoch = res[1]
+            requestFrame(ptr)
+            showForSession(id) { session.setTarget(target?.title) }
+        } else showForSession(id) {
+            session.waitForVideo(failed = true)
         }
     }
 
+    private fun sendKey(hid: Int, down: Boolean) {
+        val kind = if (down) NNCoreJni.INPUT_KEY_DOWN else NNCoreJni.INPUT_KEY_UP
+        sendInputAsync(kind, 0, hid, 0f, 0f, 0f, 0f, null)
+    }
+
     private fun sendInputAsync(
-        kind: Int,
-        button: Int,
-        scancode: Int,
-        nx: Float,
-        ny: Float,
-        dx: Float,
-        dy: Float,
-        utf8: String?
+        kind: Int, button: Int, scancode: Int, nx: Float, ny: Float, dx: Float, dy: Float, utf8: String?
     ) {
-        val ptr = ctrlPtr
-        val wEpoch = activeWindowEpoch
-        if (ptr == 0L || wEpoch == 0L) return
-        val seq = inputSeq.incrementAndGet()
-        scope.launch(Dispatchers.IO) {
-            NNCoreJni.nativeControllerSendInput(
-                ptr, wEpoch, activeGeometryEpoch, seq, kind, button, scancode, nx, ny, dx, dy, utf8
+        onController { ptr ->
+            if (activeWindowEpoch != 0L) NNCoreJni.nativeControllerSendInput(
+                ptr, activeWindowEpoch, activeGeometryEpoch, ++inputSeq, kind, button, scancode, nx, ny, dx, dy, utf8
             )
         }
     }
 
     private fun updateRemoteDisplayScaleUi(info: DisplayScaleInfo?) {
-        if (info != null && info.supported && info.supportedScalesPct.isNotEmpty()) {
-            remoteDisplayScale = info
-            scalePickBtn.text = "${info.currentScalePct}%"
-            scalePickBtn.visibility = View.VISIBLE
-        } else {
-            remoteDisplayScale = null
-            scalePickBtn.visibility = View.GONE
-        }
+        session.displayScale = info?.takeIf { it.supported && it.supportedScalesPct.isNotEmpty() }
     }
 
     private fun updateRemoteDisplayModesUi(info: DisplayModesInfo?) {
-        if (info != null && info.supported && info.modes.isNotEmpty()) {
-            remoteDisplayModes = info
-            resPickBtn.text = "${info.currentWidth}×${info.currentHeight}"
-            resPickBtn.visibility = View.VISIBLE
-        } else {
-            remoteDisplayModes = null
-            resPickBtn.visibility = View.GONE
-        }
+        session.displayModes = info?.takeIf { it.supported && it.modes.isNotEmpty() }
     }
 
     private fun showResPickerDialog() {
-        val info = remoteDisplayModes ?: return
+        val info = session.displayModes ?: return
         if (!info.supported || info.modes.isEmpty()) return
         val listed = info.modes.take(12)
         val items = mutableListOf(
@@ -678,8 +397,7 @@ class MainActivity : AppCompatActivity() {
         AlertDialog.Builder(this)
             .setTitle(i18n.t("dialog.res"))
             .setItems(items.toTypedArray()) { _, which ->
-                val ptr = ctrlPtr
-                if (ptr == 0L) return@setItems
+                val id = connectionId
                 val dm = resources.displayMetrics
                 val (tw, th, thz) = when (which) {
                     0 -> Triple(maxOf(dm.widthPixels, dm.heightPixels), minOf(dm.widthPixels, dm.heightPixels), 60)
@@ -689,7 +407,7 @@ class MainActivity : AppCompatActivity() {
                         Triple(m.width, m.height, m.refreshHz)
                     }
                 }
-                scope.launch(Dispatchers.IO) {
+                onController { ptr ->
                     val updated = NNCoreJni.parseDisplayModes(
                         NNCoreJni.nativeControllerSetDisplayModeJson(ptr, info.displayIndex, tw, th, thz, true)
                     )
@@ -697,13 +415,8 @@ class MainActivity : AppCompatActivity() {
                         NNCoreJni.nativeControllerGetDisplayScaleJson(ptr, info.displayIndex)
                     )
                     if (updated != null && updated.supported) {
-                        if (activeWindowEpoch != 0L) {
-                            NNCoreJni.nativeControllerRequestKeyFrame(ptr, activeWindowEpoch)
-                        }
-                        remoteWindows = NNCoreJni.parseRemoteWindows(
-                            NNCoreJni.nativeControllerListWindowsJson(ptr)
-                        )
-                        withContext(Dispatchers.Main) {
+                        requestFrame(ptr)
+                        showForSession(id) {
                             updateRemoteDisplayModesUi(updated)
                             updateRemoteDisplayScaleUi(scale)
                         }
@@ -714,7 +427,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showScalePickerDialog() {
-        val info = remoteDisplayScale ?: return
+        val info = session.displayScale ?: return
         if (!info.supported || info.supportedScalesPct.isEmpty()) return
         val recTag = i18n.t("scale.rec")
         val items = info.supportedScalesPct.map { pct ->
@@ -726,20 +439,14 @@ class MainActivity : AppCompatActivity() {
             .setTitle(i18n.t("dialog.scale"))
             .setItems(items) { _, which ->
                 val targetPct = info.supportedScalesPct.getOrNull(which) ?: return@setItems
-                val ptr = ctrlPtr
-                if (ptr == 0L) return@setItems
-                scope.launch(Dispatchers.IO) {
+                val id = connectionId
+                onController { ptr ->
                     val updated = NNCoreJni.parseDisplayScale(
                         NNCoreJni.nativeControllerSetDisplayScaleJson(ptr, info.displayIndex, targetPct)
                     )
                     if (updated != null && updated.supported) {
-                        if (activeWindowEpoch != 0L) {
-                            NNCoreJni.nativeControllerRequestKeyFrame(ptr, activeWindowEpoch)
-                        }
-                        remoteWindows = NNCoreJni.parseRemoteWindows(
-                            NNCoreJni.nativeControllerListWindowsJson(ptr)
-                        )
-                        withContext(Dispatchers.Main) {
+                        requestFrame(ptr)
+                        showForSession(id) {
                             updateRemoteDisplayScaleUi(updated)
                         }
                     }
@@ -749,17 +456,23 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showWindowPickerDialog() {
-        val items = mutableListOf(i18n.t("target.fullscreen"))
-        items.addAll(remoteWindows.map { "${it.title} (${it.width}×${it.height})" })
-        AlertDialog.Builder(this)
-            .setTitle(i18n.t("dialog.windows"))
-            .setItems(items.toTypedArray()) { _, which ->
-                scope.launch(Dispatchers.IO) {
-                    if (which == 0) subscribeTarget(true, 0L)
-                    else subscribeTarget(false, remoteWindows[which - 1].windowId)
-                }
+        val id = connectionId
+        onController { ptr ->
+            val windows = NNCoreJni.parseRemoteWindows(NNCoreJni.nativeControllerListWindowsJson(ptr))
+            showForSession(id) {
+                val items = listOf(i18n.t("target.fullscreen")) +
+                    windows.map { it.title + " (" + it.width + "×" + it.height + ")" }
+                AlertDialog.Builder(this)
+                    .setTitle(i18n.t("dialog.windows"))
+                    .setItems(items.toTypedArray()) { _, index ->
+                        session.releaseModifiers()
+                        session.waitForVideo()
+                        onController { subscribeTarget(it, windows.getOrNull(index - 1)) }
+                    }
+                    .setNegativeButton(i18n.t("btn.cancel"), null)
+                    .show()
             }
-            .show()
+        }
     }
 
     private fun showClipboardDialog() {
@@ -769,9 +482,7 @@ class MainActivity : AppCompatActivity() {
             .setView(input)
             .setPositiveButton(i18n.t("dialog.send")) { _, _ ->
                 val text = input.text.toString()
-                scope.launch(Dispatchers.IO) {
-                    if (ctrlPtr != 0L) NNCoreJni.nativeControllerSendClipboard(ctrlPtr, text)
-                }
+                onController { NNCoreJni.nativeControllerSendClipboard(it, text) }
             }
             .setNegativeButton(i18n.t("dialog.cancel"), null)
             .show()
@@ -793,98 +504,179 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun disconnectController() {
-        telemetryJob?.cancel()
-        telemetryJob = null
+        session.reset()
+        ++connectionId
+        connected = false
+        connecting = false
         clipboardSync.stop()
-        val ptr = ctrlPtr
-        ctrlPtr = 0L
-        activeWindowEpoch = 0L
-        activeMods.clear()
-        updateRemoteDisplayScaleUi(null)
-        updateRemoteDisplayModesUi(null)
+        lastClipboardText = ""
         decoder.release()
-        if (ptr != 0L) {
-            scope.launch(Dispatchers.IO) {
-                NNCoreJni.nativeControllerDisconnect(ptr)
-            }
+        io.execute {
+            if (ctrlPtr != 0L) NNCoreJni.nativeControllerDisconnect(ctrlPtr)
+            ctrlPtr = 0L
+            activeWindowEpoch = 0L
         }
-        stageContainer.visibility = View.GONE
-        landingContainer.visibility = View.VISIBLE
+        if (closed) return
+        session.view.isVisible = false
+        home.view.isVisible = true
+        home.showProgress(false)
+        if (theme.dark != MobileTheme(this).dark) buildHome()
+        updateBars()
     }
 
-    private fun startAndroidHost() {
-        stopAndroidHost()
-        val policy = selectedPolicyCode()
-        val relay = relayEdit.text.toString().trim().ifEmpty { null }
-        val dir = dataDir("host")
+    private fun requestSharing() {
+        if (shareState != ShareState.OFF) return
+        shareState = ShareState.STARTING
+        shareFailure = null
+        home.updateShare(shareState, null, null)
+        val manager = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+        runCatching { projectionLauncher.launch(manager.createScreenCaptureIntent()) }
+            .onFailure { stopAndroidHost("host.permission") }
+    }
+
+    private fun startAndroidHost(data: Intent) {
+        val id = ++shareId
+        val prefs = settings
         val cb = object : HostCallback {
             override fun onSubscribe(windowEpoch: Long, codec: Int) {
-                ScreenShareHostService.activeService?.setSubscribedWindowEpoch(windowEpoch)
+                if (id == shareId) ScreenShareHostService.activeService?.setSubscribedWindowEpoch(windowEpoch)
             }
             override fun onUnsubscribe(windowEpoch: Long) {
-                ScreenShareHostService.activeService?.setSubscribedWindowEpoch(0L)
+                if (id == shareId) ScreenShareHostService.activeService?.setSubscribedWindowEpoch(0L)
             }
             override fun onKeyFrameRequested(windowEpoch: Long) {
-                ScreenShareHostService.activeService?.requestKeyFrame()
+                if (id == shareId) ScreenShareHostService.activeService?.requestKeyFrame()
             }
             override fun onRemoteInput(
                 actionKind: Int, button: Int, scancode: Int,
                 normX: Float, normY: Float, deltaX: Float, deltaY: Float, utf8Text: String?
             ) {
-                NNRemoteAccessibilityService.instance?.injectRemoteInput(
+                if (id == shareId) NNRemoteAccessibilityService.instance?.injectRemoteInput(
                     actionKind, button, scancode, normX, normY
                 )
             }
             override fun onClipboardText(text: String) {
-                runOnUiThread { clipboardSync.applyRemoteText(text) }
+                main.post {
+                    if (id == shareId && settings.clipboard) clipboardSync.applyRemoteText(text)
+                }
             }
             override fun onBitrateTarget(bitrateBps: Int, fecRedundancyPct: Int) {
-                ScreenShareHostService.activeService?.updateBitrate(bitrateBps)
+                if (id == shareId) ScreenShareHostService.activeService?.updateBitrate(bitrateBps)
             }
         }
 
-        scope.launch(Dispatchers.IO) {
-            val ptr = NNCoreJni.nativeHostStart(rtPtr, dir, policy, relay, false, cb)
-            if (ptr != 0L) {
-                val ticket = NNCoreJni.nativeHostIssueTicket(ptr, 300L, false)
-                withContext(Dispatchers.Main) {
-                    hostPtr = ptr
-                    hostTicketLabel.text = "一次性票据（可扫码或长按复制）：\n$ticket"
-                    QrScanActivity.renderQrBitmap(ticket, 480)?.let { bmp ->
-                        hostQrImageView.setImageBitmap(bmp)
-                        hostQrImageView.visibility = View.VISIBLE
-                    }
-                    clipboardSync.applyRemoteText(ticket)
-                    Toast.makeText(this@MainActivity, "已生成二维码并复制票据，请授权录屏", Toast.LENGTH_SHORT).show()
-                    val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-                    projectionLauncher.launch(mpm.createScreenCaptureIntent())
+        io.execute {
+            if (id != shareId) return@execute
+            hostPtr = NNCoreJni.nativeHostStart(rtPtr, dataDir("host"), prefs.policy, prefs.relayUrl, false, cb)
+            val ptr = hostPtr
+            main.post {
+                if (id != shareId) return@post
+                if (ptr == 0L) {
+                    stopAndroidHost("host.failed")
+                    return@post
                 }
+                ScreenShareHostService.prepare(ptr) { active ->
+                    if (id == shareId) {
+                        if (active) newShareCode()
+                        else stopAndroidHost(if (shareState == ShareState.STARTING) "host.failed" else null)
+                    }
+                }
+                val service = Intent(this, ScreenShareHostService::class.java).apply {
+                    action = ScreenShareHostService.ACTION_START
+                    putExtra(ScreenShareHostService.EXTRA_RESULT_CODE, RESULT_OK)
+                    putExtra(ScreenShareHostService.EXTRA_RESULT_DATA, data)
+                    putExtra(ScreenShareHostService.EXTRA_HOST_PTR, ptr)
+                }
+                runCatching { startForegroundService(service) }.onFailure { stopAndroidHost("host.failed") }
             }
         }
     }
 
-    private fun stopAndroidHost() {
-        startService(Intent(this, ScreenShareHostService::class.java).apply {
-            action = ScreenShareHostService.ACTION_STOP
-        })
-        val ptr = hostPtr
-        hostPtr = 0L
-        hostTicketLabel.text = ""
-        hostQrImageView.setImageDrawable(null)
-        hostQrImageView.visibility = View.GONE
-        if (ptr != 0L) {
-            scope.launch(Dispatchers.IO) { NNCoreJni.nativeHostStop(ptr) }
+    private val countdown = object : Runnable {
+        override fun run() {
+            if (closed || shareTicket == null) return
+            val remaining = expiresAt - SystemClock.elapsedRealtime()
+            if (remaining <= 0) {
+                shareTicket = null
+                home.updateShare(shareState, null, null)
+                return
+            }
+            home.updateCountdown((remaining + 999L) / 1000L)
+            main.postDelayed(this, minOf(remaining, 1_000L))
         }
+    }
+
+    private fun newShareCode() {
+        val id = shareId
+        val viewOnly = home.readOnly
+        io.execute {
+            if (id != shareId || hostPtr == 0L) return@execute
+            val expiry = SystemClock.elapsedRealtime() + 300_000L
+            val code = NNCoreJni.nativeHostIssueTicket(hostPtr, 300L, viewOnly)
+            main.post {
+                if (id != shareId) return@post
+                if (code.isBlank()) {
+                    stopAndroidHost("host.failed")
+                    return@post
+                }
+                shareState = ShareState.ACTIVE
+                shareTicket = code
+                home.updateShare(shareState, code, null)
+                expiresAt = expiry
+                main.removeCallbacks(countdown)
+                countdown.run()
+            }
+        }
+    }
+
+    private fun copyShareCode() {
+        val code = shareTicket ?: return
+        if (expiresAt <= SystemClock.elapsedRealtime()) return
+        val clip = ClipData.newPlainText("NNRemote", code)
+        clip.description.extras = PersistableBundle().apply {
+            val sensitive = if (Build.VERSION.SDK_INT >= 33) ClipDescription.EXTRA_IS_SENSITIVE
+                else "android.content.extra.IS_SENSITIVE"
+            putBoolean(sensitive, true)
+        }
+        getSystemService(ClipboardManager::class.java)?.setPrimaryClip(clip)
+        if (Build.VERSION.SDK_INT < 33) Toast.makeText(this, i18n.t("host.copy_done"), Toast.LENGTH_SHORT).show()
+    }
+
+    private fun stopAndroidHost(failure: String? = null) {
+        ++shareId
+        main.removeCallbacks(countdown)
+        ScreenShareHostService.finishSharing()
+        shareState = ShareState.OFF
+        shareTicket = null
+        shareFailure = failure
+        if (!closed) home.updateShare(shareState, null, failure)
+        io.execute {
+            if (hostPtr != 0L) NNCoreJni.nativeHostStop(hostPtr)
+            hostPtr = 0L
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (shareState == ShareState.ACTIVE) {
+            home.updateShare(shareState, shareTicket, null)
+            main.removeCallbacks(countdown)
+            countdown.run()
+        }
+    }
+
+    override fun onPause() {
+        if (connected) session.releaseModifiers()
+        super.onPause()
     }
 
     override fun onDestroy() {
+        closed = true
         disconnectController()
-        stopAndroidHost()
-        scope.cancel()
-        if (rtPtr != 0L) {
-            NNCoreJni.nativeDestroyRuntime(rtPtr)
-            rtPtr = 0L
-        }
+        if (shareState != ShareState.OFF) stopAndroidHost()
+        main.removeCallbacksAndMessages(null)
+        io.execute { if (rtPtr != 0L) NNCoreJni.nativeDestroyRuntime(rtPtr) }
+        io.shutdown()
         super.onDestroy()
     }
 }

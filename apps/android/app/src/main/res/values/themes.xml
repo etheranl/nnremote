@@ -1,12 +1,15 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <style name="Theme.NNRemote" parent="Theme.MaterialComponents.DayNight.NoActionBar">
-        <item name="colorPrimary">#38BDF8</item>
-        <item name="colorPrimaryVariant">#0284C7</item>
+        <item name="colorPrimary">#1475ED</item>
+        <item name="colorPrimaryVariant">#0967D8</item>
         <item name="colorOnPrimary">#FFFFFF</item>
-        <item name="colorSecondary">#6366F1</item>
-        <item name="android:windowBackground">#070B16</item>
-        <item name="android:statusBarColor">#070B16</item>
-        <item name="android:navigationBarColor">#070B16</item>
+        <item name="colorSecondary">#1475ED</item>
+        <item name="android:windowBackground">@color/nn_canvas</item>
+        <item name="android:statusBarColor">@color/nn_canvas</item>
+        <item name="android:navigationBarColor">@color/nn_canvas</item>
+        <item name="android:windowLightStatusBar">@bool/nn_light_bars</item>
     </style>
+    <color name="nn_canvas">#F2F2F7</color>
+    <bool name="nn_light_bars">true</bool>
 </resources>

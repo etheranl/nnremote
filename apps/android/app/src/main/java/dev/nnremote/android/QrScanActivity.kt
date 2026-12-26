@@ -6,7 +6,6 @@ import android.graphics.Color
 import android.os.Bundle
 import android.view.Gravity
 import android.view.ViewGroup
-import android.widget.Button
 import android.widget.FrameLayout
 import androidx.appcompat.app.AppCompatActivity
 import androidx.camera.core.CameraSelector
@@ -34,6 +33,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 class QrScanActivity : AppCompatActivity() {
 
     companion object {
+        const val CAMERA_UNAVAILABLE = RESULT_FIRST_USER
         const val EXTRA_SCANNED_TICKET = "scanned_ticket"
 
         fun renderQrBitmap(content: String, sizePx: Int = 512): Bitmap? {
@@ -79,16 +79,22 @@ class QrScanActivity : AppCompatActivity() {
         }
         root.addView(previewView)
 
-        val cancelBtn = Button(this).apply {
-            text = "取消扫码"
-            setOnClickListener { finish() }
+        val ui = MobileTheme(this, true)
+        val strings = AndroidI18n(this)
+        root.addView(ui.action(strings.t("btn.cancel"), 0xaa171719.toInt()) { finish() },
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.START
+            ).apply { setMargins(dp(16), dp(16), dp(16), 0) })
+        val prompt = ui.label(strings.t("scan.hint"), 17, Color.WHITE, true).apply {
+            background = ui.shape(0xc0171719.toInt(), 18)
+            gravity = Gravity.CENTER
+            pad(18, 14)
         }
-        val lp = FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT,
-            Gravity.TOP or Gravity.START
-        ).apply { setMargins(32, 96, 0, 0) }
-        root.addView(cancelBtn, lp)
+        root.addView(prompt, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            Gravity.CENTER_HORIZONTAL or Gravity.BOTTOM
+        ).apply { setMargins(dp(24), 0, dp(24), dp(42)) })
 
         setContentView(root)
         startCamera()
@@ -97,19 +103,24 @@ class QrScanActivity : AppCompatActivity() {
     private fun startCamera() {
         val future = ProcessCameraProvider.getInstance(this)
         future.addListener({
-            val provider = future.get()
-            val preview = Preview.Builder().build().also {
-                it.surfaceProvider = previewView.surfaceProvider
-            }
-            val analysis = ImageAnalysis.Builder()
-                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                .build()
-                .also {
-                    it.setAnalyzer(analyzerExecutor) { image -> analyzeFrame(image) }
-                }
+            if (isDestroyed || isFinishing) return@addListener
             runCatching {
+                val provider = future.get()
+                val preview = Preview.Builder().build().also {
+                    it.surfaceProvider = previewView.surfaceProvider
+                }
+                val analysis = ImageAnalysis.Builder()
+                    .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                    .build().also {
+                        it.setAnalyzer(analyzerExecutor) { image -> analyzeFrame(image) }
+                    }
+                val camera = if (provider.hasCamera(CameraSelector.DEFAULT_BACK_CAMERA))
+                    CameraSelector.DEFAULT_BACK_CAMERA else CameraSelector.DEFAULT_FRONT_CAMERA
                 provider.unbindAll()
-                provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, preview, analysis)
+                provider.bindToLifecycle(this, camera, preview, analysis)
+            }.onFailure {
+                setResult(CAMERA_UNAVAILABLE)
+                finish()
             }
         }, ContextCompat.getMainExecutor(this))
     }

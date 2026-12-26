@@ -4,6 +4,7 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
+import android.app.PendingIntent
 import android.content.Intent
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
@@ -15,6 +16,8 @@ import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
+import android.os.Handler
+import android.os.Looper
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
@@ -38,6 +41,22 @@ class ScreenShareHostService : Service() {
         @Volatile
         var activeService: ScreenShareHostService? = null
             private set
+
+        // Accessed on the main looper. An Intent arriving after a cancelled start must
+        // never publish frames to a released native host.
+        private var pendingHost = 0L
+        private var listener: ((Boolean) -> Unit)? = null
+
+        fun prepare(ptr: Long, onChange: (Boolean) -> Unit) {
+            pendingHost = ptr
+            listener = onChange
+        }
+
+        fun finishSharing() {
+            listener = null
+            pendingHost = 0L
+            activeService?.finishCapture()
+        }
     }
 
     private var projection: MediaProjection? = null
@@ -45,7 +64,9 @@ class ScreenShareHostService : Service() {
     private var encoder: MediaCodec? = null
     private val running = AtomicBoolean(false)
     private val activeWindowEpoch = AtomicLong(0L)
-    private var hostPtr: Long = 0L
+    private val publishLock = Any()
+    private var hostPtr = 0L
+    private val main = Handler(Looper.getMainLooper())
     private var drainThread: Thread? = null
     private var spsPpsHeader: ByteArray? = null
 
@@ -53,20 +74,27 @@ class ScreenShareHostService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
-            stopCapture()
-            stopSelf()
+            finishCapture()
             return START_NOT_STICKY
         }
-        startForegroundNotification()
+        val requested = intent?.getLongExtra(EXTRA_HOST_PTR, 0L) ?: 0L
+        if (requested == 0L || pendingHost != requested || activeService != null) {
+            if (activeService == null) stopSelf(startId)
+            return START_NOT_STICKY
+        }
+        pendingHost = 0L
         activeService = this
-
+        hostPtr = requested
         val resultCode = intent?.getIntExtra(EXTRA_RESULT_CODE, 0) ?: 0
         @Suppress("DEPRECATION")
         val data: Intent? = intent?.getParcelableExtra(EXTRA_RESULT_DATA)
-        hostPtr = intent?.getLongExtra(EXTRA_HOST_PTR, 0L) ?: 0L
-
-        if (resultCode != 0 && data != null && hostPtr != 0L) {
-            startProjectionPipeline(resultCode, data)
+        runCatching {
+            startForegroundNotification()
+            startProjectionPipeline(resultCode, requireNotNull(data))
+        }.onSuccess {
+            listener?.invoke(true)
+        }.onFailure {
+            finishCapture()
         }
         return START_NOT_STICKY
     }
@@ -92,30 +120,36 @@ class ScreenShareHostService : Service() {
     }
 
     private fun startForegroundNotification() {
-        val nm = getSystemService(NotificationManager::class.java)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val ch = NotificationChannel(CHANNEL_ID, "NNRemote 被控端共享", NotificationManager.IMPORTANCE_LOW)
-            nm.createNotificationChannel(ch)
-        }
-        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            Notification.Builder(this, CHANNEL_ID)
-        } else {
-            @Suppress("DEPRECATION")
-            Notification.Builder(this)
-        }
-        val notif = builder
-            .setContentTitle("NNRemote 被控端正在共享屏幕")
-            .setContentText("端到端加密直连中，随时可点击停止共享")
+        val strings = AndroidI18n(this)
+        val channel = NotificationChannel(CHANNEL_ID, strings.t("section.host"), NotificationManager.IMPORTANCE_LOW)
+        getSystemService(NotificationManager::class.java)?.createNotificationChannel(channel)
+        val stop = PendingIntent.getService(
+            this, 0, Intent(this, ScreenShareHostService::class.java).setAction(ACTION_STOP),
+            PendingIntent.FLAG_IMMUTABLE
+        )
+        val notif = Notification.Builder(this, CHANNEL_ID)
+            .setContentTitle("NNRemote · " + strings.t("host.running"))
+            .setContentText(strings.t("host.notice"))
+            .setContentIntent(PendingIntent.getActivity(this, 0,
+                Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+                PendingIntent.FLAG_IMMUTABLE))
             .setSmallIcon(android.R.drawable.presence_video_online)
+            .setOngoing(true)
+            .addAction(Notification.Action.Builder(null, strings.t("btn.host_stop"), stop).build())
             .build()
         startForeground(NOTIF_ID, notif)
     }
 
     private fun startProjectionPipeline(resultCode: Int, data: Intent) {
-        stopCapture()
         val mgr = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-        val mp = mgr.getMediaProjection(resultCode, data) ?: return
+        val mp = requireNotNull(mgr.getMediaProjection(resultCode, data))
         projection = mp
+        // Required before createVirtualDisplay on Android 14 and later.
+        mp.registerCallback(object : MediaProjection.Callback() {
+            override fun onStop() {
+                if (projection === mp) finishCapture()
+            }
+        }, main)
 
         val dm = resources.displayMetrics
         // 16px 对齐编码尺寸，避免部分 Android 硬件编码器对非 16 倍数宽高报错
@@ -134,21 +168,18 @@ class ScreenShareHostService : Service() {
             }
         }
         val mc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+        encoder = mc
         mc.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
         val inputSurface = mc.createInputSurface()
-        mc.start()
-        encoder = mc
-
-        virtualDisplay = mp.createVirtualDisplay(
-            "NNRemoteDisplay",
-            codedW,
-            codedH,
-            dm.densityDpi,
-            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-            inputSurface,
-            null,
-            null
-        )
+        try {
+            mc.start()
+            virtualDisplay = requireNotNull(mp.createVirtualDisplay(
+                "NNRemoteDisplay", codedW, codedH, dm.densityDpi,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, inputSurface, null, null
+            ))
+        } finally {
+            inputSurface.release()
+        }
 
         running.set(true)
         drainThread = Thread({
@@ -173,34 +204,39 @@ class ScreenShareHostService : Service() {
                         spsPpsHeader = raw
                     } else {
                         val epoch = activeWindowEpoch.get()
-                        if (epoch != 0L && hostPtr != 0L) {
+                        if (epoch != 0L) {
                             val payload = if (isIdr && spsPpsHeader != null) {
                                 spsPpsHeader!! + raw
                             } else {
                                 raw
                             }
-                            NNCoreJni.nativeHostPublishVideoFrame(
-                                hostPtr,
-                                epoch,
-                                info.presentationTimeUs,
-                                NNCoreJni.CODEC_H264,
-                                isIdr,
-                                codedW,
-                                codedH,
-                                visW,
-                                visH,
-                                payload
-                            )
+                            synchronized(publishLock) {
+                                if (hostPtr != 0L) NNCoreJni.nativeHostPublishVideoFrame(
+                                    hostPtr, epoch, info.presentationTimeUs, NNCoreJni.CODEC_H264,
+                                    isIdr, codedW, codedH, visW, visH, payload
+                                )
+                            }
                         }
                     }
                 }
                 mc.releaseOutputBuffer(idx, false)
             }
+            main.post { if (encoder === mc && running.get()) finishCapture() }
         }, "nn-android-enc-drain").also { it.start() }
     }
 
-    private fun stopCapture() {
+    private fun finishCapture() {
+        if (activeService !== this) {
+            stopSelf()
+            return
+        }
+        activeService = null
+        val callback = listener
+        listener = null
         running.set(false)
+        synchronized(publishLock) { hostPtr = 0L }
+        activeWindowEpoch.set(0L)
+        spsPpsHeader = null
         runCatching { drainThread?.join(500) }
         drainThread = null
         runCatching { virtualDisplay?.release() }
@@ -210,11 +246,13 @@ class ScreenShareHostService : Service() {
         encoder = null
         runCatching { projection?.stop() }
         projection = null
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+        callback?.invoke(false)
     }
 
     override fun onDestroy() {
-        stopCapture()
-        if (activeService === this) activeService = null
+        if (activeService === this) finishCapture()
         super.onDestroy()
     }
 }

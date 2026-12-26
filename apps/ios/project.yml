@@ -16,12 +16,14 @@ targets:
         INFOPLIST_FILE: Resources/Info.plist
         PRODUCT_BUNDLE_IDENTIFIER: dev.nnremote.ios
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) NNREMOTE_IOS_APPLICATION"
+        SWIFT_VERSION: "5.0"
         SWIFT_INCLUDE_PATHS: "$(SRCROOT)/Sources/CNNCore/include"
-        LIBRARY_SEARCH_PATHS:
-          - "$(SRCROOT)/../../target/aarch64-apple-ios/release"
-          - "$(SRCROOT)/../../target/aarch64-apple-ios-sim/debug"
+        "LIBRARY_SEARCH_PATHS[sdk=iphoneos*]": "$(SRCROOT)/../../target/aarch64-apple-ios/release"
+        "LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*]": "$(SRCROOT)/../../target/aarch64-apple-ios-sim/debug"
         OTHER_LDFLAGS:
           - "-lnn_core"
+          - "-lresolv"
           - "-framework VideoToolbox"
           - "-framework Metal"
           - "-framework MetalKit"
@@ -29,3 +31,24 @@ targets:
           - "-framework ReplayKit"
           - "-framework Security"
           - "-framework SystemConfiguration"
+  NNRemoteIOSUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - path: Tests/NNRemoteIOSUITests
+    dependencies:
+      - target: NNRemoteIOS
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: dev.nnremote.ios.uitests
+        TEST_TARGET_NAME: NNRemoteIOS
+        SWIFT_VERSION: "5.0"
+schemes:
+  NNRemoteIOS:
+    build:
+      targets:
+        NNRemoteIOS: all
+    test:
+      targets:
+        - NNRemoteIOSUITests

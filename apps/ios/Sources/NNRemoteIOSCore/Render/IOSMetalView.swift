@@ -16,8 +16,8 @@ public final class IOSMetalCanvasView: MTKView, MTKViewDelegate, UITextFieldDele
 
     private let frameLock = NSLock()
     private var latestPixelBuffer: CVPixelBuffer?
-    private var videoWidth: CGFloat = 1920
-    private var videoHeight: CGFloat = 1080
+    private var videoSize = CGSize.zero
+    public var onVideoSizeChange: ((CGSize) -> Void)?
     private var inputSeq: UInt64 = 0
 
     public var windowEpoch: UInt64 = 1
@@ -90,7 +90,7 @@ public final class IOSMetalCanvasView: MTKView, MTKViewDelegate, UITextFieldDele
 
     private func setupMetal() {
         self.colorPixelFormat = .bgra8Unorm
-        self.clearColor = MTLClearColor(red: 0.03, green: 0.05, blue: 0.10, alpha: 1.0)
+        self.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
         self.isPaused = true
         self.enableSetNeedsDisplay = true
         self.delegate = self
@@ -160,14 +160,31 @@ public final class IOSMetalCanvasView: MTKView, MTKViewDelegate, UITextFieldDele
         let h = CGFloat(CVPixelBufferGetHeight(pb))
         frameLock.lock()
         latestPixelBuffer = pb
-        if w > 0 && h > 0 {
-            videoWidth = w
-            videoHeight = h
-        }
+        let size = CGSize(width: w, height: h)
+        let resized = videoSize != size
+        videoSize = size
         frameLock.unlock()
         DispatchQueue.main.async { [weak self] in
+            if resized && w > 0 && h > 0 { self?.onVideoSizeChange?(size) }
             self?.setNeedsDisplay()
         }
+    }
+
+    public func resetFrame() {
+        frameLock.lock()
+        latestPixelBuffer = nil
+        videoSize = .zero
+        frameLock.unlock()
+        virtualCursor = CGPoint(x: 0.5, y: 0.5)
+        lastPanPoint = nil
+    }
+
+    // Hardware keys, on-screen shortcuts and touch events share one sequence.
+    public func sendKey(hid: UInt32, down: Bool) {
+        onInputEvent?(NNIOSInputEvent(
+            windowEpoch: windowEpoch, geometryEpoch: geometryEpoch, inputSeq: nextSeq(),
+            actionKind: UInt8(down ? NN_INPUT_KEY_DOWN : NN_INPUT_KEY_UP), scancode: hid
+        ))
     }
 
     public func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
@@ -314,10 +331,7 @@ public final class IOSMetalCanvasView: MTKView, MTKViewDelegate, UITextFieldDele
             if let key = press.key {
                 let hid = UInt32(key.keyCode.rawValue)
                 if hid != 0 {
-                    onInputEvent?(NNIOSInputEvent(
-                        windowEpoch: windowEpoch, geometryEpoch: geometryEpoch, inputSeq: nextSeq(),
-                        actionKind: UInt8(NN_INPUT_KEY_DOWN), scancode: hid
-                    ))
+                    sendKey(hid: hid, down: true)
                 }
             }
         }
@@ -328,10 +342,7 @@ public final class IOSMetalCanvasView: MTKView, MTKViewDelegate, UITextFieldDele
             if let key = press.key {
                 let hid = UInt32(key.keyCode.rawValue)
                 if hid != 0 {
-                    onInputEvent?(NNIOSInputEvent(
-                        windowEpoch: windowEpoch, geometryEpoch: geometryEpoch, inputSeq: nextSeq(),
-                        actionKind: UInt8(NN_INPUT_KEY_UP), scancode: hid
-                    ))
+                    sendKey(hid: hid, down: false)
                 }
             }
         }
@@ -349,14 +360,8 @@ public final class IOSMetalCanvasView: MTKView, MTKViewDelegate, UITextFieldDele
     }
 
     public func textFieldShouldReturn(_ textField: UITextField) -> Bool {
-        onInputEvent?(NNIOSInputEvent(
-            windowEpoch: windowEpoch, geometryEpoch: geometryEpoch, inputSeq: nextSeq(),
-            actionKind: UInt8(NN_INPUT_KEY_DOWN), scancode: 0x28
-        ))
-        onInputEvent?(NNIOSInputEvent(
-            windowEpoch: windowEpoch, geometryEpoch: geometryEpoch, inputSeq: nextSeq(),
-            actionKind: UInt8(NN_INPUT_KEY_UP), scancode: 0x28
-        ))
+        sendKey(hid: 0x28, down: true)
+        sendKey(hid: 0x28, down: false)
         return false
     }
 }

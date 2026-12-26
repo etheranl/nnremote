@@ -64,7 +64,7 @@ xcrun --sdk "$SDK_NAME" swiftc \
   -I "$BUILD_OUT" \
   -Xcc "-I$ROOT_DIR/apps/ios/Sources/CNNCore/include" \
   -Xcc "-fmodule-map-file=$ROOT_DIR/apps/ios/Sources/CNNCore/include/module.modulemap" \
-  "$ROOT_DIR/apps/ios/Sources/NNRemoteIOSApp/NNRemoteIOSApp.swift" \
+  "$ROOT_DIR/apps/ios/Sources/NNRemoteIOSApp/"*.swift \
   -emit-object -o "$BUILD_OUT/NNRemoteIOSApp.o"
 
 echo "iOS build verified cleanly: $BUILD_OUT (linked against target/$TARGET/$PROFILE/libnn_core.a)"

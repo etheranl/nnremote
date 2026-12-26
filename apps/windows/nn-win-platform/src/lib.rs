@@ -4,6 +4,8 @@
 //! `SendInput`（支持 UAC/Winlogon 桌面切换）、隐私感知剪贴板、系统托盘与原生 Win32 控制中心。
 
 pub mod config;
+#[cfg(any(test, windows))]
+mod control_layout;
 pub mod display_scale;
 pub mod i18n;
 pub mod qr;

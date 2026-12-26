@@ -931,9 +931,12 @@ pub extern "system" fn Java_dev_nnremote_android_NNCoreJni_nativeHostIssueTicket
         let Ok(ticket) = ep.issue_ticket(ttl_secs.max(30) as u64, perms) else {
             return new_jstring(&mut env, "");
         };
-        let encoded = ticket.encode().unwrap_or_default();
+        let Ok(encoded) = ticket.encode() else {
+            return new_jstring(&mut env, "");
+        };
         h.rt.block_on(async {
-            h.state.lock().await.tickets.register(ticket);
+            // Match the desktop "New code" action. Previous unused codes must retire.
+            h.state.lock().await.tickets.replace_active(ticket);
         });
         new_jstring(&mut env, &encoded)
     })

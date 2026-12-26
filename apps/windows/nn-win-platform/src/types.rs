@@ -445,15 +445,21 @@ pub struct WinUpdateStatusView {
 /// 引擎推送给控制中心界面的状态快照。
 #[derive(Debug, Clone, Default)]
 pub struct UiSnapshot {
+    pub policy: Option<WinPolicyKind>,
+    pub relay_url: String,
+    pub clipboard_sync: bool,
     pub host_running: bool,
+    pub host_starting: bool,
     pub host_endpoint_id: String,
     pub host_udp_port: u16,
     pub host_nat_diag_code: String,
     pub host_portmapper_enabled: bool,
     pub current_ticket: String,
+    pub ticket_expires_at: u64,
     pub authorized_controllers: Vec<AuthorizedControllerView>,
     pub active_host_sessions: Vec<WinActiveSessionView>,
     pub controller_connected: bool,
+    pub controller_connecting: bool,
     pub reconnecting: bool,
     pub audio_enabled: bool,
     pub auto_reconnect: bool,

@@ -250,7 +250,6 @@ pub enum EngineEvent {
     FileReceived(String),
     ControllerDropped,
     ReconnectTick { attempt: u32 },
-    PathBadgeUpdated(String),
     ControllerTelemetryUpdated {
         badge: String,
         stats: WinControllerStatsView,
@@ -640,6 +639,9 @@ impl<D: PlatformDriver> AppEngine<D> {
             host: None,
             controller: None,
             snapshot: UiSnapshot {
+                policy: Some(cfg.policy),
+                relay_url: cfg.relay_url.clone(),
+                clipboard_sync: cfg.clipboard_sync,
                 host_udp_port: cfg.host_udp_port,
                 audio_enabled: cfg.audio_enabled,
                 auto_reconnect: cfg.auto_reconnect,
@@ -998,15 +1000,6 @@ impl<D: PlatformDriver> AppEngine<D> {
                     }
                 }
             }
-            EngineEvent::PathBadgeUpdated(badge) => {
-                self.snapshot.path_badge = badge;
-                if let Some(ref c) = self.controller {
-                    let paths = c.session.lock().await.paths();
-                    let diag = c.endpoint.nat_diagnostics(Some(&paths));
-                    self.snapshot.ctrl_nat_diag_code = diag.diag_code;
-                }
-                self.emit_snapshot();
-            }
             EngineEvent::ControllerTelemetryUpdated { badge, stats } => {
                 self.snapshot.path_badge = badge;
                 self.snapshot.controller_stats = stats;
@@ -1019,6 +1012,12 @@ impl<D: PlatformDriver> AppEngine<D> {
                 self.emit_snapshot();
             }
             EngineEvent::HostActiveSessionsUpdated(sessions) => {
+                if !self.snapshot.host_running {
+                    return true;
+                }
+                if self.snapshot.ticket_expires_at <= unix_now_secs() {
+                    self.snapshot.current_ticket.clear();
+                }
                 self.snapshot.active_host_sessions = sessions;
                 self.emit_snapshot();
             }
@@ -1058,6 +1057,11 @@ impl<D: PlatformDriver> AppEngine<D> {
         read_only: bool,
     ) {
         self.stop_host().await;
+        // Progress is transient. Every exit publishes the engine's regular snapshot.
+        (self.on_snapshot)(UiSnapshot {
+            host_starting: true,
+            ..self.snapshot.clone()
+        });
         let dir = self.host_dir();
         let identity = match DeviceIdentity::load_or_create(&dir) {
             Ok(id) => id,
@@ -1117,13 +1121,14 @@ impl<D: PlatformDriver> AppEngine<D> {
         } else {
             PermissionMask::FULL_CONTROL
         };
-        let ticket_str = match endpoint.issue_ticket(300, perms) {
+        let (ticket_str, ticket_expires_at) = match endpoint.issue_ticket(300, perms) {
             Ok(ticket) => {
                 let encoded = ticket.encode().unwrap_or_default();
+                let expiry = ticket.expires_at_unix_s;
                 state.lock().await.tickets.register(ticket);
-                encoded
+                (encoded, expiry)
             }
-            Err(_) => String::new(),
+            Err(_) => (String::new(), 0),
         };
 
         let ep_accept = endpoint.endpoint().clone();
@@ -1184,11 +1189,8 @@ impl<D: PlatformDriver> AppEngine<D> {
         self.snapshot.host_running = true;
         self.snapshot.host_endpoint_id = endpoint.id().to_string();
         self.snapshot.current_ticket = ticket_str;
-        self.snapshot.status_text = format!(
-            "Host 已启动（HEVC={}，发现 {} 个窗口）",
-            if hevc_ok { "硬件支持" } else { "H.264 兜底" },
-            host_windows.len()
-        );
+        self.snapshot.ticket_expires_at = ticket_expires_at;
+        self.snapshot.status_text.clear();
 
         self.host = Some(ActiveHost {
             endpoint,
@@ -1215,9 +1217,10 @@ impl<D: PlatformDriver> AppEngine<D> {
         }
         self.snapshot.host_running = false;
         self.snapshot.current_ticket.clear();
+        self.snapshot.ticket_expires_at = 0;
         self.snapshot.authorized_controllers.clear();
         self.snapshot.active_host_sessions.clear();
-        self.snapshot.status_text = "Host 已停止".into();
+        self.snapshot.status_text.clear();
         self.emit_snapshot();
     }
 
@@ -1473,6 +1476,7 @@ impl<D: PlatformDriver> AppEngine<D> {
         };
         if let Ok(ticket) = h.endpoint.issue_ticket(300, perms) {
             if let Ok(encoded) = ticket.encode() {
+                self.snapshot.ticket_expires_at = ticket.expires_at_unix_s;
                 h.state.lock().await.tickets.replace_active(ticket);
                 self.snapshot.current_ticket = encoded;
                 self.snapshot.status_text = "已换发新连接码（旧码已作废，300 秒有效）".into();
@@ -1528,6 +1532,10 @@ impl<D: PlatformDriver> AppEngine<D> {
                 return;
             }
         };
+        (self.on_snapshot)(UiSnapshot {
+            controller_connecting: true,
+            ..self.snapshot.clone()
+        });
         let dir = self.ctrl_dir();
         let identity = match DeviceIdentity::load_or_create(&dir) {
             Ok(id) => id,
@@ -1595,6 +1603,10 @@ impl<D: PlatformDriver> AppEngine<D> {
             self.emit_snapshot();
             return;
         };
+        (self.on_snapshot)(UiSnapshot {
+            controller_connecting: true,
+            ..self.snapshot.clone()
+        });
         let mut target = EndpointAddr::new(host_id);
         for sock in &rec.direct_addrs {
             target = target.with_ip_addr(*sock);
@@ -1875,7 +1887,7 @@ impl<D: PlatformDriver> AppEngine<D> {
         self.snapshot.remote_windows = to_remote_views(&remote_nodes);
         self.snapshot.remote_display_scale = remote_scale;
         self.snapshot.remote_display_modes = remote_modes;
-        self.snapshot.status_text = format!("已连接远端主机（发现 {} 个窗口）", remote_nodes.len());
+        self.snapshot.status_text.clear();
 
         self.controller = Some(ActiveController {
             endpoint,
@@ -2018,7 +2030,7 @@ impl<D: PlatformDriver> AppEngine<D> {
         self.snapshot.remote_windows.clear();
         self.snapshot.remote_display_scale = WinDisplayScaleView::default();
         self.snapshot.remote_display_modes = WinDisplayModesView::default();
-        self.snapshot.status_text = "已断开远端连接".into();
+        self.snapshot.status_text.clear();
         self.emit_snapshot();
     }
 
