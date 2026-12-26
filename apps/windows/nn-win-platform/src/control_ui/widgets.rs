@@ -6,8 +6,9 @@ use windows::Win32::System::SystemServices::{
 use windows::Win32::UI::Controls::{EM_SETCUEBANNER, EM_SETMARGINS};
 use windows::Win32::UI::WindowsAndMessaging::{
     BS_OWNERDRAW, CB_SETDROPPEDWIDTH, EC_LEFTMARGIN, LBS_HASSTRINGS, LBS_NOINTEGRALHEIGHT,
-    LBS_OWNERDRAWFIXED, LB_ADDSTRING, LB_GETCOUNT, LB_GETTEXT, LB_GETTEXTLEN, LB_GETTOPINDEX,
-    LB_RESETCONTENT, LB_SETCURSEL, LB_SETITEMHEIGHT, LB_SETTOPINDEX, WINDOW_STYLE, WM_SETREDRAW,
+    LBS_OWNERDRAWFIXED, LB_ADDSTRING, LB_GETCOUNT, LB_GETITEMHEIGHT, LB_GETTEXT, LB_GETTEXTLEN,
+    LB_GETTOPINDEX, LB_RESETCONTENT, LB_SETCURSEL, LB_SETITEMHEIGHT, LB_SETTOPINDEX, WINDOW_STYLE,
+    WM_SETREDRAW, WS_CLIPSIBLINGS,
 };
 
 struct Factory(HWND);
@@ -19,7 +20,7 @@ impl Factory {
             Default::default(),
             PCWSTR(class.as_ptr()),
             PCWSTR::null(),
-            WINDOW_STYLE(WS_CHILD.0 | style),
+            WINDOW_STYLE(WS_CHILD.0 | WS_CLIPSIBLINGS.0 | style),
             0,
             0,
             0,
@@ -41,10 +42,14 @@ impl Factory {
         self.child("STATIC", SS_NOPREFIX.0 | SS_ENDELLIPSIS.0, 0)
     }
     unsafe fn button(&self, id: usize) -> HWND {
-        self.child("BUTTON", WS_TABSTOP.0 | BS_OWNERDRAW as u32, id)
+        let ctrl = self.child("BUTTON", WS_TABSTOP.0 | BS_OWNERDRAW as u32, id);
+        style::install_owner_draw_subclass(ctrl);
+        ctrl
     }
     unsafe fn check(&self, id: usize) -> HWND {
-        self.child("BUTTON", WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32, id)
+        let ctrl = self.child("BUTTON", WS_TABSTOP.0 | BS_OWNERDRAW as u32, id);
+        style::install_toggle_subclass(ctrl, false);
+        ctrl
     }
     unsafe fn edit(&self, id: usize, read_only: bool) -> HWND {
         let mut style = WS_TABSTOP.0 | ES_AUTOHSCROLL as u32;
@@ -64,20 +69,24 @@ impl Factory {
         ctrl
     }
     unsafe fn list(&self, id: usize) -> HWND {
-        self.child(
+        let ctrl = self.child(
             "LISTBOX",
             WS_TABSTOP.0
                 | WS_VSCROLL.0
                 | (LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | LBS_HASSTRINGS | LBS_OWNERDRAWFIXED) as u32,
             id,
-        )
+        );
+        style::install_listbox_subclass(ctrl, false);
+        ctrl
     }
     unsafe fn combo(&self, id: usize) -> HWND {
-        self.child(
+        let ctrl = self.child(
             "COMBOBOX",
             WS_TABSTOP.0 | WS_VSCROLL.0 | CBS_DROPDOWNLIST as u32,
             id,
-        )
+        );
+        style::install_combo_subclass(ctrl, false);
+        ctrl
     }
 }
 
@@ -98,7 +107,7 @@ pub(super) unsafe fn placeholder(w: &ControlWidgets, lang: WinLang) {
 
 pub(super) unsafe fn update_ticket_actions(w: &ControlWidgets, lang: WinLang) {
     let empty = get_edit_text(w.ctrl_ticket_edit).trim().is_empty();
-    let _ = EnableWindow(w.ctrl_connect_btn, !empty);
+    set_enabled(w.ctrl_connect_btn, !empty);
     set_text(
         w.ctrl_paste_btn,
         i18n::t(lang, if empty { "ctrl.paste" } else { "ctrl.clear" }),
@@ -121,12 +130,11 @@ pub(super) unsafe fn row_at(list: HWND, index: usize) -> String {
 }
 
 unsafe fn row_height(list: HWND, m: Metrics, height: i32) {
-    let _ = SendMessageW(
-        list,
-        LB_SETITEMHEIGHT,
-        None,
-        Some(LPARAM(m.px(height) as isize)),
-    );
+    let target = m.px(height);
+    let cur = SendMessageW(list, LB_GETITEMHEIGHT, Some(WPARAM(0)), None).0 as i32;
+    if cur != target {
+        let _ = SendMessageW(list, LB_SETITEMHEIGHT, None, Some(LPARAM(target as isize)));
+    }
 }
 
 // Live path/bitrate updates arrive frequently. A list must retain keyboard selection and
@@ -181,7 +189,11 @@ pub(super) unsafe fn build_main_layout(hwnd: HWND) -> ControlWidgets {
         open_settings_btn: f.button(ID_OPEN_SETTINGS_BTN),
 
         host_header: f.line(),
-        host_state_lbl: f.child("STATIC", SS_OWNERDRAW.0, ID_HOST_STATE),
+        host_state_lbl: {
+            let ctrl = f.child("STATIC", SS_OWNERDRAW.0, ID_HOST_STATE);
+            style::install_owner_draw_subclass(ctrl);
+            ctrl
+        },
         host_title: f.center(),
         host_intro: f.center(),
         host_toggle_btn: f.button(ID_HOST_TOGGLE_BTN),
@@ -237,7 +249,8 @@ pub(super) unsafe fn layout_home(hwnd: HWND, s: &mut ControlWndState) {
     let f = &s.fonts;
     let mode = s.mode;
     let c = Cards::new(m, mode);
-    let put = |ctrl, visible, slot, font| m.place(ctrl, visible, slot, font);
+    let mut batch = style::LayoutBatch::new(hwnd, 40);
+    let mut put = |ctrl, visible, slot, font| m.place(&mut batch, ctrl, visible, slot, font);
     let end = c.right + c.width;
     let gear = if s.lang == WinLang::ZhCn { 78 } else { 112 };
     let mut x = end - gear;
@@ -549,7 +562,8 @@ pub(super) unsafe fn layout_home(hwnd: HWND, s: &mut ControlWndState) {
         (r, c.bottom - 54, width, 35),
         f.label,
     );
-    repaint(hwnd);
+    batch.finish();
+    let _ = InvalidateRect(Some(hwnd), None, false);
 }
 
 pub(super) const PAGES: [&str; 5] = [
@@ -636,19 +650,20 @@ pub(super) unsafe fn layout_settings(hwnd: HWND, s: &mut SettingsWndState) {
     let f = &s.fonts;
     let page = s.page;
     set_text(w.title, i18n::t(prefs.lang, PAGES[page]));
+    let mut batch = style::LayoutBatch::new(hwnd, 42);
     for (i, button) in w.tabs.iter().enumerate() {
         m.place(
+            &mut batch,
             *button,
             true,
             (16, 34 + 46 * i as i32, 154, 38),
             if page == i { f.label } else { f.body },
         );
-        let _ = InvalidateRect(Some(*button), None, false);
     }
     let x = 208;
     let width = m.width - x - 40;
-    m.place(w.title, true, (x, 40, width, 28), f.title);
-    let put = |ctrl, p, slot, font| m.place(ctrl, page == p, slot, font);
+    m.place(&mut batch, w.title, true, (x, 40, width, 28), f.title);
+    let mut put = |ctrl, p, slot, font| m.place(&mut batch, ctrl, page == p, slot, font);
     put(w.lang_lbl, 0, (x, 90, 190, 24), f.body);
     put(w.lang_combo, 0, (x + 194, 86, width - 194, 200), f.body);
     for (index, ctrl) in [
@@ -667,17 +682,20 @@ pub(super) unsafe fn layout_settings(hwnd: HWND, s: &mut SettingsWndState) {
     put(w.policy_lbl, 1, (x, 90, width, 22), f.body);
     put(w.policy_combo, 1, (x, 116, width, 162), f.body);
     m.place(
+        &mut batch,
         w.relay_lbl,
         page == 1 && custom,
         (x, 168, width, 22),
         f.body,
     );
     m.place(
+        &mut batch,
         w.relay_edit,
         page == 1 && custom,
         (x, 194, width, 26),
         f.body,
     );
+    let mut put = |ctrl, p, slot, font| m.place(&mut batch, ctrl, page == p, slot, font);
     let y = if custom { 250 } else { 176 };
     put(w.port_lbl, 1, (x, y, width, 22), f.body);
     put(w.port_edit, 1, (x, y + 26, 154, 26), f.body);
@@ -718,5 +736,6 @@ pub(super) unsafe fn layout_settings(hwnd: HWND, s: &mut SettingsWndState) {
     put(w.auto_update_check, 4, (x, 92, width, 32), f.body);
     put(w.check_update_btn, 4, (x, 152, 248, 36), f.label);
     put(w.update_status_lbl, 4, (x, 212, width, 164), f.body);
-    repaint(hwnd);
+    batch.finish();
+    let _ = InvalidateRect(Some(hwnd), None, false);
 }

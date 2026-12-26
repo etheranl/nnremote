@@ -25,7 +25,9 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
-use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus, VK_ESCAPE, VK_RETURN};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    EnableWindow, IsWindowEnabled, SetFocus, VK_ESCAPE, VK_RETURN,
+};
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
     NOTIFYICONDATAW,
@@ -35,14 +37,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetClientRect, GetCursorPos, GetMessageW, GetWindowLongPtrW,
     GetWindowTextLengthW, GetWindowTextW, LoadCursorW, LoadIconW, PostMessageW, PostQuitMessage,
     RegisterClassW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowTextW,
-    ShowWindow, TrackPopupMenu, TranslateMessage, BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX,
-    CBN_SELCHANGE, CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL, CB_RESETCONTENT, CB_SETCURSEL,
-    CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, EN_CHANGE, ES_AUTOHSCROLL, ES_READONLY,
-    GWLP_USERDATA, HMENU, IDC_ARROW, LBS_NOTIFY, LB_GETCURSEL, MF_SEPARATOR, MF_STRING, MSG,
-    SW_HIDE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP,
-    WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORSTATIC, WM_DESTROY, WM_LBUTTONDBLCLK, WM_PAINT,
-    WM_RBUTTONUP, WM_SETFONT, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_OVERLAPPEDWINDOW,
-    WS_SYSMENU, WS_TABSTOP, WS_VSCROLL,
+    ShowWindow, TrackPopupMenu, TranslateMessage, BM_GETCHECK, BM_SETCHECK, CBN_SELCHANGE,
+    CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL, CB_RESETCONTENT, CB_SETCURSEL, CREATESTRUCTW,
+    CW_USEDEFAULT, EN_CHANGE, ES_AUTOHSCROLL, ES_READONLY, GWLP_USERDATA, HICON, HMENU, IDC_ARROW,
+    LBS_NOTIFY, LB_GETCURSEL, MF_SEPARATOR, MF_STRING, MSG, SW_HIDE, SW_RESTORE, SW_SHOW,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE,
+    WM_CTLCOLORBTN, WM_CTLCOLORSTATIC, WM_DESTROY, WM_LBUTTONDBLCLK, WM_PAINT, WM_RBUTTONUP,
+    WM_SETFONT, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_OVERLAPPEDWINDOW, WS_SYSMENU,
+    WS_TABSTOP, WS_VSCROLL,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetAncestor, GetDlgCtrlID, GetDlgItem, IsDialogMessageW, SetWindowPos, EN_KILLFOCUS,
@@ -479,6 +481,9 @@ struct ControlWndState {
     lang: WinLang,
     custom_policy: bool,
     palette: FluentPalette,
+    back_buffer: style::BackBuffer,
+    wordmark: style::BrandWordmarkCache,
+    app_icon: HICON,
     settings_hwnd: Option<HWND>,
     tray_added: bool,
     force_quit: bool,
@@ -556,6 +561,7 @@ struct SettingsWndState {
     metrics: Metrics,
     page: usize,
     palette: FluentPalette,
+    back_buffer: style::BackBuffer,
 }
 
 unsafe fn add_tray_icon(hwnd: HWND) -> bool {
@@ -677,13 +683,13 @@ where
         let dark = is_windows_dark_mode();
         let palette = FluentPalette::new(dark);
 
+        let app_icon = style::app_icon();
         let class_name = to_wide_z("NNRemoteControlCenterClass");
         let wc = WNDCLASSW {
-            style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(control_wnd_proc),
             hInstance: hinst.into(),
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            hIcon: style::app_icon(),
+            hIcon: app_icon,
             lpszClassName: PCWSTR(class_name.as_ptr()),
             ..Default::default()
         };
@@ -691,11 +697,10 @@ where
 
         let settings_cls = to_wide_z("NNRemoteSettingsClass");
         let swc = WNDCLASSW {
-            style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(settings_wnd_proc),
             hInstance: hinst.into(),
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            hIcon: style::app_icon(),
+            hIcon: app_icon,
             lpszClassName: PCWSTR(settings_cls.as_ptr()),
             ..Default::default()
         };
@@ -753,6 +758,9 @@ where
             lang,
             custom_policy: initial_policy != WinPolicyKind::PublicP2P,
             palette,
+            back_buffer: style::BackBuffer::default(),
+            wordmark: style::BrandWordmarkCache::default(),
+            app_icon,
             settings_hwnd: None,
             tray_added: false,
             force_quit: false,
@@ -842,6 +850,12 @@ unsafe fn set_text(hwnd: HWND, s: &str) {
     }
     let w = to_wide_z(s);
     let _ = SetWindowTextW(hwnd, PCWSTR(w.as_ptr()));
+}
+
+unsafe fn set_enabled(hwnd: HWND, enable: bool) {
+    if IsWindowEnabled(hwnd).as_bool() != enable {
+        let _ = EnableWindow(hwnd, enable);
+    }
 }
 
 unsafe fn is_checked(hwnd: HWND) -> bool {
@@ -1037,7 +1051,7 @@ unsafe fn apply_snapshot_to_main(
         i18n::t(lang, "update.check").to_string()
     };
     set_text(w.update_action_btn, &upd_btn_label);
-    let _ = EnableWindow(
+    set_enabled(
         w.update_action_btn,
         !snap.update_status.checking
             && !snap.update_status.downloading
@@ -1051,7 +1065,7 @@ unsafe fn apply_snapshot_to_main(
             i18n::t(lang, "host.state_off")
         },
     );
-    let _ = EnableWindow(w.host_toggle_btn, !snap.host_starting);
+    set_enabled(w.host_toggle_btn, !snap.host_starting);
     set_text(
         w.host_toggle_btn,
         if snap.host_starting {
@@ -1064,8 +1078,8 @@ unsafe fn apply_snapshot_to_main(
     );
     let preview = ticket_preview(snap);
     let expired = snap.host_running && preview.is_none();
-    let _ = EnableWindow(w.host_copy_btn, preview.is_some());
-    let _ = EnableWindow(w.host_reissue_btn, snap.host_running);
+    set_enabled(w.host_copy_btn, preview.is_some());
+    set_enabled(w.host_reissue_btn, snap.host_running);
     set_text(w.host_ticket_preview, preview.as_deref().unwrap_or(""));
     set_text(
         w.host_title,
@@ -1149,18 +1163,18 @@ unsafe fn apply_snapshot_to_main(
         }
     }
 
-    let _ = EnableWindow(
+    set_enabled(
         w.ctrl_disconnect_btn,
         snap.controller_connected || snap.reconnecting,
     );
-    let _ = EnableWindow(w.ctrl_send_file_btn, snap.controller_connected);
-    let _ = EnableWindow(w.ctrl_open_display_btn, snap.controller_connected);
-    let _ = EnableWindow(w.ctrl_refresh_win_btn, snap.controller_connected);
+    set_enabled(w.ctrl_send_file_btn, snap.controller_connected);
+    set_enabled(w.ctrl_open_display_btn, snap.controller_connected);
+    set_enabled(w.ctrl_refresh_win_btn, snap.controller_connected);
 
     let scale_visible = snap.controller_connected
         && snap.remote_display_scale.supported
         && !snap.remote_display_scale.supported_scales_pct.is_empty();
-    let _ = EnableWindow(w.ctrl_scale_combo, scale_visible);
+    set_enabled(w.ctrl_scale_combo, scale_visible);
     let next_scale_sig = ScaleUiSignature {
         visible: scale_visible,
         current_pct: snap.remote_display_scale.current_scale_pct,
@@ -1205,7 +1219,7 @@ unsafe fn apply_snapshot_to_main(
     let res_visible = snap.controller_connected
         && snap.remote_display_modes.supported
         && !snap.remote_display_modes.modes.is_empty();
-    let _ = EnableWindow(w.ctrl_res_combo, res_visible);
+    set_enabled(w.ctrl_res_combo, res_visible);
     let next_res_sig = ResUiSignature {
         visible: res_visible,
         current_w: snap.remote_display_modes.current_width,
@@ -1319,13 +1333,13 @@ unsafe fn apply_snapshot_to_main(
 
 unsafe fn refresh_selection(w: &ControlWidgets, connected: bool) {
     let selected = |h| SendMessageW(h, LB_GETCURSEL, None, None).0 >= 0;
-    let _ = EnableWindow(w.ctrl_reconnect_btn, selected(w.ctrl_saved_list));
-    let _ = EnableWindow(w.ctrl_open_win_btn, connected && selected(w.ctrl_win_list));
+    set_enabled(w.ctrl_reconnect_btn, selected(w.ctrl_saved_list));
+    set_enabled(w.ctrl_open_win_btn, connected && selected(w.ctrl_win_list));
 }
 
 unsafe fn apply_snapshot_to_settings(w: &SettingsWidgets, snap: &UiSnapshot, lang: WinLang) {
     set_text(w.host_id_edit, &snap.host_endpoint_id);
-    let _ = EnableWindow(w.port_edit, !snap.host_running);
+    set_enabled(w.port_edit, !snap.host_running);
     let upd_label = if snap.update_status.update_available {
         format!(
             "{} v{}",
@@ -1336,7 +1350,7 @@ unsafe fn apply_snapshot_to_settings(w: &SettingsWidgets, snap: &UiSnapshot, lan
         i18n::t(lang, "update.check").to_string()
     };
     set_text(w.check_update_btn, &upd_label);
-    let _ = EnableWindow(
+    set_enabled(
         w.check_update_btn,
         !snap.update_status.checking
             && !snap.update_status.downloading
@@ -1374,7 +1388,7 @@ unsafe fn apply_snapshot_to_settings(w: &SettingsWidgets, snap: &UiSnapshot, lan
             })
             .collect(),
     );
-    let _ = EnableWindow(
+    set_enabled(
         w.host_revoke_btn,
         SendMessageW(w.host_auth_list, LB_GETCURSEL, None, None).0 >= 0,
     );
@@ -1412,6 +1426,7 @@ unsafe fn open_or_focus_settings(main_hwnd: HWND, state: &mut ControlWndState) {
         metrics: Metrics::default(),
         page: 0,
         palette: FluentPalette::new(state.palette.dark),
+        back_buffer: style::BackBuffer::default(),
     });
     let s_ptr = Box::into_raw(s_state);
     let style = WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
@@ -1556,7 +1571,14 @@ unsafe fn refresh_main(hwnd: HWND, state: &mut ControlWndState, force: bool) {
     if snap.current_ticket != state.cached_qr_ticket {
         state.cached_qr_ticket = snap.current_ticket.clone();
         state.cached_qr = QrMatrix::encode_text(&state.cached_qr_ticket);
-        let _ = InvalidateRect(Some(hwnd), None, false);
+        if !layout && state.metrics.width > 0 {
+            let mut qr_rc = style::qr_box_rect(state.metrics, state.mode);
+            qr_rc.left -= 2;
+            qr_rc.top -= 2;
+            qr_rc.right += 2;
+            qr_rc.bottom += 2;
+            let _ = InvalidateRect(Some(hwnd), Some(&qr_rc), false);
+        }
     }
     apply_snapshot_to_main(
         hwnd,
@@ -1635,6 +1657,11 @@ unsafe extern "system" fn settings_wnd_proc(
             SetBkColor(HDC(wparam.0 as *mut c_void), state.palette.card_color);
             LRESULT(state.palette.card_brush.0 as isize)
         }
+        WM_CTLCOLORBTN => {
+            let ctrl = HWND(lparam.0 as *mut c_void);
+            let id = GetDlgCtrlID(ctrl) as usize;
+            LRESULT(style::button_bg_brush(id, &state.palette).0 as isize)
+        }
         WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => state.palette.field_color(wparam),
         WM_NN_REFRESH_UI => {
             if let Some(ref w) = state.widgets {
@@ -1651,16 +1678,13 @@ unsafe extern "system" fn settings_wnd_proc(
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(hwnd, &mut ps);
-            let mut rc = RECT::default();
-            let _ = GetClientRect(hwnd, &mut rc);
-            FillRect(hdc, &rc, state.palette.canvas_brush);
             let m = state.metrics;
-            style::card(
-                hdc,
-                m,
-                (184, 18, m.width - 202, m.height - 36),
-                &state.palette,
-            );
+            let palette = &state.palette;
+            state
+                .back_buffer
+                .paint(hwnd, hdc, ps.rcPaint, palette.canvas_brush, |buf, _| {
+                    style::card(buf, m, (184, 18, m.width - 202, m.height - 36), palette);
+                });
             let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
         }
@@ -1690,12 +1714,19 @@ unsafe extern "system" fn settings_wnd_proc(
             if let Some(ref w) = state.widgets {
                 match id {
                     ID_PAGE_FIRST..=ID_PAGE_LAST => {
-                        state.page = id - ID_PAGE_FIRST;
-                        layout_settings(hwnd, state);
+                        let next_page = id - ID_PAGE_FIRST;
+                        if state.page != next_page {
+                            let prev_tab = w.tabs[state.page];
+                            let next_tab = w.tabs[next_page];
+                            state.page = next_page;
+                            layout_settings(hwnd, state);
+                            let _ = InvalidateRect(Some(prev_tab), None, false);
+                            let _ = InvalidateRect(Some(next_tab), None, false);
+                        }
                     }
                     ID_SET_DOWNLOADS => open_downloads(),
                     ID_SET_HOST_AUTH_LIST if notify == LBN_SELCHANGE as usize => {
-                        let _ = EnableWindow(
+                        set_enabled(
                             w.host_revoke_btn,
                             SendMessageW(w.host_auth_list, LB_GETCURSEL, None, None).0 >= 0,
                         );
@@ -2075,12 +2106,30 @@ unsafe extern "system" fn control_wnd_proc(
             SetBkColor(HDC(wparam.0 as *mut c_void), state.palette.card_color);
             LRESULT(state.palette.card_brush.0 as isize)
         }
+        WM_CTLCOLORBTN => {
+            let ctrl = HWND(lparam.0 as *mut c_void);
+            let id = GetDlgCtrlID(ctrl) as usize;
+            LRESULT(style::button_bg_brush(id, &state.palette).0 as isize)
+        }
         WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => state.palette.field_color(wparam),
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let dc = BeginPaint(hwnd, &mut ps);
-            FillRect(dc, &ps.rcPaint, state.palette.canvas_brush);
-            style::paint_home(dc, state);
+            let m = state.metrics;
+            let mode = state.mode;
+            let lang = state.lang;
+            let icon = state.app_icon;
+            let palette = &state.palette;
+            let cached_qr = state.cached_qr.as_ref();
+            let widgets = state.widgets.as_ref();
+            let wordmark = &mut state.wordmark;
+            state
+                .back_buffer
+                .paint(hwnd, dc, ps.rcPaint, palette.canvas_brush, |buf, dirty| {
+                    style::paint_home(
+                        buf, dirty, m, palette, mode, lang, icon, cached_qr, widgets, wordmark,
+                    );
+                });
             let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
         }
@@ -2157,7 +2206,15 @@ unsafe extern "system" fn control_wnd_proc(
                     ID_CTRL_TICKET_EDIT
                         if notify == EN_SETFOCUS as usize || notify == EN_KILLFOCUS as usize =>
                     {
-                        let _ = InvalidateRect(Some(hwnd), None, false);
+                        if state.mode.pairing() && state.metrics.width > 0 {
+                            let mut rc =
+                                style::ticket_box_rect(state.metrics, state.mode, state.lang);
+                            rc.left -= 2;
+                            rc.top -= 2;
+                            rc.right += 2;
+                            rc.bottom += 2;
+                            let _ = InvalidateRect(Some(hwnd), Some(&rc), false);
+                        }
                     }
                     ID_CTRL_SAVED_LIST | ID_CTRL_WIN_LIST if notify == LBN_SELCHANGE as usize => {
                         refresh_selection(w, snap.controller_connected)
