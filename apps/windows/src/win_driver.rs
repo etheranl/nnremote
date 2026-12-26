@@ -4,14 +4,17 @@
 #![cfg(windows)]
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
 use nn_core::{keymap, EncodedAccessUnit, InputAction, ShareScope, StreamPreferences, VideoCodec};
 use nn_win_platform::audio::{WinAudioLoopbackCapture, WinAudioPlayer};
+use nn_win_platform::autostart;
 use nn_win_platform::capture::{CaptureTarget, WinCapturePipeline};
 use nn_win_platform::clipboard::WinClipboardSync;
 use nn_win_platform::d3d_window::RemoteWin32Window;
+use nn_win_platform::win_http;
 use nn_win_platform::{
     display_scale, input, mf_codec, window_catalog, CursorKind, EncodedPacket, RemoteWindowEvent,
     WinCodecKind, WinDisplayModesView, WinDisplayScaleView, WinHwKey, WinRect, WinViewScaleMode,
@@ -196,6 +199,36 @@ impl PlatformDriver for WinPlatformDriver {
         for slot in guard.values() {
             slot.window.set_view_scale_mode(mode);
         }
+    }
+
+    fn set_remote_stats_hud(&self, suffix: &str) {
+        let guard = self.remote_windows.lock().unwrap_or_else(|e| e.into_inner());
+        for slot in guard.values() {
+            slot.window.set_stats_hud(suffix);
+        }
+    }
+
+    fn http_get_text(&self, url: &str) -> Result<String, String> {
+        let ua = format!("NNRemote/{}", env!("CARGO_PKG_VERSION"));
+        win_http::http_get_text(url, &ua, 10_000)
+    }
+
+    fn http_download_file(
+        &self,
+        url: &str,
+        dest: &Path,
+        on_progress: Arc<dyn Fn(u64, u64) + Send + Sync>,
+    ) -> Result<u64, String> {
+        let ua = format!("NNRemote/{}", env!("CARGO_PKG_VERSION"));
+        win_http::http_download_file(url, &ua, dest, move |done, total| on_progress(done, total))
+    }
+
+    fn launch_installer(&self, path: &Path) {
+        autostart::open_url_or_path(&path.to_string_lossy());
+    }
+
+    fn open_url(&self, url: &str) {
+        autostart::open_url_or_path(url);
     }
 
     fn inject_host_input(&self, target_rect: WinRect, target_hwnd: Option<u64>, action: &InputAction) {

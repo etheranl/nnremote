@@ -26,7 +26,8 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+    NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
@@ -50,7 +51,8 @@ use crate::clipboard;
 use crate::i18n::{self, WinLang, WinLangPref};
 use crate::qr::QrMatrix;
 use crate::types::{
-    UiCommand, UiSnapshot, WinDisplayMode, WinPolicyKind, WinResolutionMode, WinViewScaleMode,
+    UiCommand, UiSnapshot, WinDisplayMode, WinPolicyKind, WinResolutionMode, WinStatsOverlayMode,
+    WinViewScaleMode,
 };
 
 const WM_NN_REFRESH_UI: u32 = WM_APP + 50;
@@ -60,6 +62,7 @@ const TRAY_ICON_ID: u32 = 1;
 
 // 主窗口控件 ID
 const ID_OPEN_SETTINGS_BTN: usize = 109;
+const ID_UPDATE_ACTION_BTN: usize = 110;
 const ID_OPEN_DOWNLOADS_BTN: usize = 312;
 
 const ID_HOST_TOGGLE_BTN: usize = 201;
@@ -67,6 +70,7 @@ const ID_HOST_READONLY_CHECK: usize = 202;
 const ID_HOST_REISSUE_BTN: usize = 203;
 const ID_HOST_COPY_TICKET_BTN: usize = 204;
 const ID_HOST_TICKET_EDIT: usize = 207;
+const ID_HOST_KICK_PEER_BTN: usize = 208;
 
 const ID_CTRL_TICKET_EDIT: usize = 301;
 const ID_CTRL_CONNECT_BTN: usize = 302;
@@ -103,6 +107,9 @@ const ID_SET_VIEW_MODE_COMBO: usize = 515;
 const ID_SET_FPS_COMBO: usize = 516;
 const ID_SET_BITRATE_COMBO: usize = 517;
 const ID_SET_RESTORE_DISP_CHECK: usize = 518;
+const ID_SET_HUD_MODE_COMBO: usize = 519;
+const ID_SET_AUTO_UPDATE_CHECK: usize = 520;
+const ID_SET_CHECK_UPDATE_BTN: usize = 521;
 
 // 系统托盘菜单 ID
 const ID_TRAY_OPEN: usize = 9001;
@@ -119,10 +126,10 @@ const QR_BOX_Y: i32 = 166;
 const QR_BOX_SIZE: i32 = 200;
 
 const SETTINGS_WIN_W: i32 = 556;
-const SETTINGS_WIN_H: i32 = 656;
+const SETTINGS_WIN_H: i32 = 716;
 const SET_CARD_NET: (i32, i32, i32, i32) = (18, 16, 522, 150);
-const SET_CARD_EXP: (i32, i32, i32, i32) = (18, 164, 522, 398);
-const SET_CARD_SEC: (i32, i32, i32, i32) = (18, 412, 522, 600);
+const SET_CARD_EXP: (i32, i32, i32, i32) = (18, 164, 522, 456);
+const SET_CARD_SEC: (i32, i32, i32, i32) = (18, 470, 522, 658);
 
 const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
     COLORREF((r as u32) | ((g as u32) << 8) | ((b as u32) << 16))
@@ -292,11 +299,20 @@ struct SharedPrefs {
     target_fps: u32,
     max_bitrate_mbps: u32,
     show_remote_cursor: bool,
+    stats_overlay_mode: WinStatsOverlayMode,
+    auto_check_updates: bool,
     lang_pref: WinLangPref,
     lang: WinLang,
 }
 
 impl SharedPrefs {
+    fn hud_mode_index(&self) -> usize {
+        match self.stats_overlay_mode {
+            WinStatsOverlayMode::Off => 0,
+            WinStatsOverlayMode::Compact => 1,
+            WinStatsOverlayMode::Detailed => 2,
+        }
+    }
     fn res_mode_index(&self) -> usize {
         match self.resolution_mode {
             WinResolutionMode::KeepHost => 0,
@@ -378,6 +394,7 @@ impl ControlUiHandle {
 struct ControlWidgets {
     brand_title: HWND,
     policy_badge: HWND,
+    update_action_btn: HWND,
     open_downloads_btn: HWND,
     open_settings_btn: HWND,
 
@@ -391,6 +408,8 @@ struct ControlWidgets {
     host_ticket_lbl: HWND,
     host_ticket_edit: HWND,
     host_nat_label: HWND,
+    host_active_peer_lbl: HWND,
+    host_kick_peer_btn: HWND,
 
     ctrl_header: HWND,
     ctrl_disconnect_btn: HWND,
@@ -499,6 +518,11 @@ struct SettingsWidgets {
     bitrate_lbl: HWND,
     bitrate_combo: HWND,
     restore_disp_check: HWND,
+    hud_mode_lbl: HWND,
+    hud_mode_combo: HWND,
+    auto_update_check: HWND,
+    check_update_btn: HWND,
+    update_status_lbl: HWND,
 
     sec_sec_lbl: HWND,
     host_id_lbl: HWND,
@@ -519,6 +543,8 @@ impl SettingsWidgets {
             || h == self.view_mode_lbl
             || h == self.fps_lbl
             || h == self.bitrate_lbl
+            || h == self.hud_mode_lbl
+            || h == self.update_status_lbl
             || h == self.host_id_lbl
             || h == self.host_auth_lbl
     }
@@ -553,6 +579,20 @@ unsafe fn add_tray_icon(hwnd: HWND) -> bool {
         nid.szTip[i] = ch;
     }
     Shell_NotifyIconW(NIM_ADD, &nid).as_bool()
+}
+
+unsafe fn update_tray_tooltip(hwnd: HWND, tip: &str) {
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_ICON_ID,
+        uFlags: NIF_TIP,
+        ..Default::default()
+    };
+    for (i, ch) in tip.encode_utf16().take(127).enumerate() {
+        nid.szTip[i] = ch;
+    }
+    let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
 }
 
 unsafe fn remove_tray_icon(hwnd: HWND) {
@@ -618,6 +658,8 @@ where
     };
     let initial_bitrate = initial_snapshot.max_bitrate_mbps;
     let initial_show_cursor = initial_snapshot.show_remote_cursor;
+    let initial_hud_mode = initial_snapshot.stats_overlay_mode;
+    let initial_auto_check_updates = initial_snapshot.auto_check_updates;
     let hwnd_raw = Arc::new(Mutex::new(0usize));
     let snapshot = Arc::new(Mutex::new(initial_snapshot));
     let handle = ControlUiHandle {
@@ -674,6 +716,8 @@ where
             target_fps: initial_fps,
             max_bitrate_mbps: initial_bitrate,
             show_remote_cursor: initial_show_cursor,
+            stats_overlay_mode: initial_hud_mode,
+            auto_check_updates: initial_auto_check_updates,
             lang_pref,
             lang,
         }));
@@ -865,10 +909,22 @@ unsafe fn build_main_layout(
         base,
         142,
         19,
-        380,
+        420,
         20,
         0,
         font_small,
+    );
+    let update_action_btn = make_ctrl(
+        hwnd,
+        "BUTTON",
+        i18n::t(lang, "update.check"),
+        btn,
+        574,
+        13,
+        108,
+        30,
+        ID_UPDATE_ACTION_BTN,
+        font_body,
     );
     let open_downloads_btn = make_ctrl(
         hwnd,
@@ -1007,7 +1063,20 @@ unsafe fn build_main_layout(
         ID_HOST_TICKET_EDIT,
         font_body,
     );
-    let host_nat_label = make_ctrl(hwnd, "STATIC", "", base, 38, 472, 388, 44, 0, font_small);
+    let host_nat_label = make_ctrl(hwnd, "STATIC", "", base, 38, 462, 388, 34, 0, font_small);
+    let host_active_peer_lbl = make_ctrl(hwnd, "STATIC", "", WS_CHILD.0, 38, 506, 304, 22, 0, font_small);
+    let host_kick_peer_btn = make_ctrl(
+        hwnd,
+        "BUTTON",
+        i18n::t(lang, "host.disconnect_peer"),
+        WS_CHILD.0 | WS_TABSTOP.0 | BS_PUSHBUTTON as u32,
+        348,
+        502,
+        78,
+        28,
+        ID_HOST_KICK_PEER_BTN,
+        font_small,
+    );
 
     // 右卡：连接到其他电脑 (x: 460..884, y: 58..548)
     let ctrl_header = make_ctrl(
@@ -1268,6 +1337,7 @@ unsafe fn build_main_layout(
     ControlWidgets {
         brand_title,
         policy_badge,
+        update_action_btn,
         open_downloads_btn,
         open_settings_btn,
         host_header,
@@ -1280,6 +1350,8 @@ unsafe fn build_main_layout(
         host_ticket_lbl,
         host_ticket_edit,
         host_nat_label,
+        host_active_peer_lbl,
+        host_kick_peer_btn,
         ctrl_header,
         ctrl_disconnect_btn,
         ctrl_ticket_lbl,
@@ -1686,7 +1758,7 @@ unsafe fn build_settings_layout(
         i18n::t(lang, "set.restore_disp"),
         chk,
         34,
-        362,
+        360,
         460,
         22,
         ID_SET_RESTORE_DISP_CHECK,
@@ -1699,14 +1771,90 @@ unsafe fn build_settings_layout(
         Some(LPARAM(0)),
     );
 
-    // 分组 3：安全与可访问设备 (y: 412..600)
+    let hud_mode_lbl = make_ctrl(
+        hwnd,
+        "STATIC",
+        i18n::t(lang, "hud.label"),
+        base,
+        34,
+        392,
+        88,
+        22,
+        0,
+        font_body,
+    );
+    let hud_mode_combo = make_ctrl(
+        hwnd,
+        "COMBOBOX",
+        "",
+        base | WS_TABSTOP.0 | CBS_DROPDOWNLIST as u32,
+        124,
+        388,
+        142,
+        140,
+        ID_SET_HUD_MODE_COMBO,
+        font_body,
+    );
+    refill_combo(
+        hud_mode_combo,
+        &[
+            i18n::t(lang, "hud.off"),
+            i18n::t(lang, "hud.compact"),
+            i18n::t(lang, "hud.detailed"),
+        ],
+        prefs.hud_mode_index(),
+    );
+    let auto_update_check = make_ctrl(
+        hwnd,
+        "BUTTON",
+        i18n::t(lang, "update.auto"),
+        chk,
+        278,
+        392,
+        226,
+        22,
+        ID_SET_AUTO_UPDATE_CHECK,
+        font_body,
+    );
+    let _ = SendMessageW(
+        auto_update_check,
+        BM_SETCHECK,
+        Some(WPARAM(usize::from(prefs.auto_check_updates))),
+        Some(LPARAM(0)),
+    );
+    let check_update_btn = make_ctrl(
+        hwnd,
+        "BUTTON",
+        i18n::t(lang, "update.check"),
+        btn,
+        34,
+        422,
+        136,
+        26,
+        ID_SET_CHECK_UPDATE_BTN,
+        font_body,
+    );
+    let update_status_lbl = make_ctrl(
+        hwnd,
+        "STATIC",
+        "",
+        base,
+        180,
+        426,
+        324,
+        20,
+        0,
+        font_body,
+    );
+
+    // 分组 3：安全与可访问设备 (y: 470..658)
     let sec_sec_lbl = make_ctrl(
         hwnd,
         "STATIC",
         i18n::t(lang, "settings.sec.security"),
         base,
         34,
-        424,
+        482,
         320,
         22,
         0,
@@ -1718,7 +1866,7 @@ unsafe fn build_settings_layout(
         i18n::t(lang, "host.id_lbl"),
         base,
         34,
-        452,
+        510,
         200,
         20,
         0,
@@ -1730,7 +1878,7 @@ unsafe fn build_settings_layout(
         "",
         ro_edit,
         236,
-        450,
+        508,
         268,
         24,
         ID_SET_HOST_ID_EDIT,
@@ -1742,7 +1890,7 @@ unsafe fn build_settings_layout(
         i18n::t(lang, "host.auth_lbl"),
         base,
         34,
-        482,
+        540,
         240,
         20,
         0,
@@ -1754,7 +1902,7 @@ unsafe fn build_settings_layout(
         "",
         lb,
         34,
-        504,
+        562,
         332,
         82,
         ID_SET_HOST_AUTH_LIST,
@@ -1766,7 +1914,7 @@ unsafe fn build_settings_layout(
         i18n::t(lang, "host.revoke"),
         btn,
         376,
-        504,
+        562,
         128,
         28,
         ID_SET_HOST_REVOKE_BTN,
@@ -1778,7 +1926,7 @@ unsafe fn build_settings_layout(
         i18n::t(lang, "host.refresh_win"),
         btn,
         376,
-        540,
+        598,
         128,
         28,
         ID_SET_HOST_REFRESH_WIN_BTN,
@@ -1810,6 +1958,11 @@ unsafe fn build_settings_layout(
         bitrate_lbl,
         bitrate_combo,
         restore_disp_check,
+        hud_mode_lbl,
+        hud_mode_combo,
+        auto_update_check,
+        check_update_btn,
+        update_status_lbl,
         sec_sec_lbl,
         host_id_lbl,
         host_id_edit,
@@ -1832,6 +1985,7 @@ unsafe fn apply_language_to_main(hwnd: HWND, w: &ControlWidgets, prefs: &SharedP
     set_text(w.host_copy_btn, i18n::t(lang, "host.copy"));
     set_text(w.host_qr_lbl, i18n::t(lang, "host.qr_lbl"));
     set_text(w.host_ticket_lbl, i18n::t(lang, "host.ticket_lbl"));
+    set_text(w.host_kick_peer_btn, i18n::t(lang, "host.disconnect_peer"));
     set_text(w.ctrl_header, i18n::t(lang, "ctrl.header"));
     set_text(w.ctrl_disconnect_btn, i18n::t(lang, "ctrl.disconnect"));
     set_text(w.ctrl_ticket_lbl, i18n::t(lang, "ctrl.ticket_lbl"));
@@ -1918,6 +2072,18 @@ unsafe fn apply_language_to_settings(hwnd: HWND, w: &SettingsWidgets, prefs: &Sh
         prefs.bitrate_index(),
     );
     set_text(w.restore_disp_check, i18n::t(lang, "set.restore_disp"));
+    set_text(w.hud_mode_lbl, i18n::t(lang, "hud.label"));
+    refill_combo(
+        w.hud_mode_combo,
+        &[
+            i18n::t(lang, "hud.off"),
+            i18n::t(lang, "hud.compact"),
+            i18n::t(lang, "hud.detailed"),
+        ],
+        prefs.hud_mode_index(),
+    );
+    set_text(w.auto_update_check, i18n::t(lang, "update.auto"));
+    set_text(w.check_update_btn, i18n::t(lang, "update.check"));
     set_text(w.sec_sec_lbl, i18n::t(lang, "settings.sec.security"));
     set_text(w.host_id_lbl, i18n::t(lang, "host.id_lbl"));
     set_text(w.host_auth_lbl, i18n::t(lang, "host.auth_lbl"));
@@ -1925,7 +2091,19 @@ unsafe fn apply_language_to_settings(hwnd: HWND, w: &SettingsWidgets, prefs: &Sh
     set_text(w.host_refresh_win_btn, i18n::t(lang, "host.refresh_win"));
 }
 
+fn format_bps_compact(bps: u64) -> String {
+    if bps >= 1_000_000 {
+        format!("{:.1} Mbps", (bps as f64) / 1_000_000.0)
+    } else if bps >= 1_000 {
+        format!("{:.0} Kbps", (bps as f64) / 1_000.0)
+    } else {
+        format!("{bps} bps")
+    }
+}
+
 unsafe fn apply_snapshot_to_main(
+    hwnd: HWND,
+    tray_added: bool,
     w: &ControlWidgets,
     snap: &UiSnapshot,
     prefs: &SharedPrefs,
@@ -1934,6 +2112,22 @@ unsafe fn apply_snapshot_to_main(
 ) {
     let lang = prefs.lang;
     set_text(w.policy_badge, i18n::t(lang, prefs.policy_label_key()));
+
+    // 顶部更新按钮：发现新版本时变为「安装 vX.Y.Z」，下载中显示百分比，否则显示「检查更新」
+    let upd_btn_label = if snap.update_status.downloading {
+        format!("{}%", snap.update_status.download_progress_pct)
+    } else if snap.update_status.verifying {
+        "SHA-256…".to_string()
+    } else if snap.update_status.update_available {
+        format!("{} v{}", i18n::t(lang, "update.install"), snap.update_status.latest_version)
+    } else {
+        i18n::t(lang, "update.check").to_string()
+    };
+    set_text(w.update_action_btn, &upd_btn_label);
+    let _ = EnableWindow(
+        w.update_action_btn,
+        !snap.update_status.checking && !snap.update_status.downloading && !snap.update_status.verifying,
+    );
     set_text(
         w.host_state_lbl,
         if snap.host_running {
@@ -1968,6 +2162,49 @@ unsafe fn apply_snapshot_to_main(
         );
     } else {
         set_text(w.host_nat_label, "");
+    }
+
+    // 被控端实时连入状态 + 一键踢出断开 + 系统托盘悬停提示同步
+    if snap.host_running && !snap.active_host_sessions.is_empty() {
+        let first = &snap.active_host_sessions[0];
+        let peer_name = if first.client_label.is_empty() {
+            &first.peer_id[..first.peer_id.len().min(10)]
+        } else {
+            &first.client_label
+        };
+        let role_tag = if first.read_only {
+            i18n::t(lang, "host.viewed_by")
+        } else {
+            i18n::t(lang, "host.controlled_by")
+        };
+        let mode_tag = if first.is_relay { "Relay" } else { "P2P" };
+        let extra = if snap.active_host_sessions.len() > 1 {
+            format!(" (+{})", snap.active_host_sessions.len() - 1)
+        } else {
+            String::new()
+        };
+        let active_text = format!(
+            "{role_tag}: {peer_name}{extra} · {mode_tag} {:.1}ms · ↑{}",
+            first.rtt_ms,
+            format_bps_compact(first.tx_bps)
+        );
+        set_text(w.host_active_peer_lbl, &active_text);
+        let _ = ShowWindow(w.host_active_peer_lbl, SW_SHOW);
+        let _ = ShowWindow(w.host_kick_peer_btn, SW_SHOW);
+        if tray_added {
+            update_tray_tooltip(hwnd, &format!("NNRemote — {active_text}"));
+        }
+    } else {
+        let _ = ShowWindow(w.host_active_peer_lbl, SW_HIDE);
+        let _ = ShowWindow(w.host_kick_peer_btn, SW_HIDE);
+        if tray_added {
+            let tip = if snap.host_running {
+                format!("NNRemote — {}", i18n::t(lang, "host.state_on"))
+            } else {
+                "NNRemote".to_string()
+            };
+            update_tray_tooltip(hwnd, &tip);
+        }
     }
 
     let _ = EnableWindow(w.ctrl_disconnect_btn, snap.controller_connected || snap.reconnecting);
@@ -2113,7 +2350,7 @@ unsafe fn apply_snapshot_to_main(
     }
 
     let path_str = if snap.controller_connected {
-        let base = if snap.path_badge.is_empty() {
+        let mut base = if snap.path_badge.is_empty() {
             format!(
                 "{} {}",
                 i18n::t(lang, "ctrl.path_prefix"),
@@ -2122,6 +2359,13 @@ unsafe fn apply_snapshot_to_main(
         } else {
             format!("{} {}", i18n::t(lang, "ctrl.path_prefix"), snap.path_badge)
         };
+        if snap.controller_stats.rx_bps > 0 || snap.controller_stats.fps > 0.0 {
+            base.push_str(&format!(
+                " · ↓{} · {:.0}fps",
+                format_bps_compact(snap.controller_stats.rx_bps),
+                snap.controller_stats.fps
+            ));
+        }
         if !snap.ctrl_nat_diag_code.is_empty() && snap.ctrl_nat_diag_code != "DIRECT_P2P" {
             let key = format!("nat.{}", snap.ctrl_nat_diag_code);
             let hint = i18n::t(lang, &key);
@@ -2150,6 +2394,17 @@ unsafe fn apply_snapshot_to_main(
 unsafe fn apply_snapshot_to_settings(w: &SettingsWidgets, snap: &UiSnapshot, lang: WinLang) {
     set_text(w.host_id_edit, &snap.host_endpoint_id);
     let _ = EnableWindow(w.port_edit, !snap.host_running);
+    let upd_label = if snap.update_status.update_available {
+        format!("{} v{}", i18n::t(lang, "update.install"), snap.update_status.latest_version)
+    } else {
+        i18n::t(lang, "update.check").to_string()
+    };
+    set_text(w.check_update_btn, &upd_label);
+    let _ = EnableWindow(
+        w.check_update_btn,
+        !snap.update_status.checking && !snap.update_status.downloading && !snap.update_status.verifying,
+    );
+    set_text(w.update_status_lbl, &snap.update_status.status_message);
     let _ = SendMessageW(
         w.host_auth_list,
         LB_RESETCONTENT,
@@ -2458,6 +2713,56 @@ unsafe extern "system" fn settings_wnd_proc(
                             show_remote_cursor: p.show_remote_cursor,
                         });
                     }
+                    ID_SET_HUD_MODE_COMBO if notify == CBN_SELCHANGE as usize => {
+                        let sel = SendMessageW(
+                            w.hud_mode_combo,
+                            CB_GETCURSEL,
+                            Some(WPARAM(0)),
+                            Some(LPARAM(0)),
+                        )
+                        .0;
+                        let mode = WinStatsOverlayMode::from_u8(sel.max(0) as u8);
+                        state
+                            .prefs
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .stats_overlay_mode = mode;
+                        (state.on_command)(UiCommand::SetStatsOverlayPrefs {
+                            mode,
+                            position: crate::types::WinStatsOverlayPosition::TopCenter,
+                            opacity_pct: 80,
+                        });
+                    }
+                    ID_SET_AUTO_UPDATE_CHECK => {
+                        let v = is_checked(w.auto_update_check);
+                        state
+                            .prefs
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .auto_check_updates = v;
+                        let snap =
+                            state.snapshot.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                        (state.on_command)(UiCommand::SetAutoUpdatePrefs {
+                            auto_check: v,
+                            frequency: snap.update_frequency,
+                            auto_download: snap.auto_download_updates,
+                            custom_mirror: snap.custom_update_mirror,
+                        });
+                    }
+                    ID_SET_CHECK_UPDATE_BTN => {
+                        let avail = state
+                            .snapshot
+                            .lock()
+                            .map(|s| s.update_status.update_available)
+                            .unwrap_or(false);
+                        if avail {
+                            (state.on_command)(UiCommand::DownloadAndInstallUpdate);
+                        } else {
+                            (state.on_command)(UiCommand::CheckUpdates {
+                                user_initiated: true,
+                            });
+                        }
+                    }
                     ID_SET_HOST_REVOKE_BTN => {
                         let idx = SendMessageW(
                             w.host_auth_list,
@@ -2550,6 +2855,8 @@ unsafe extern "system" fn control_wnd_proc(
                     let _ = InvalidateRect(Some(hwnd), Some(&qr_rect), true);
                 }
                 apply_snapshot_to_main(
+                    hwnd,
+                    state.tray_added,
                     w,
                     &snap,
                     &prefs,
@@ -2568,6 +2875,8 @@ unsafe extern "system" fn control_wnd_proc(
                 let prefs = state.prefs.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 apply_language_to_main(hwnd, w, &prefs);
                 apply_snapshot_to_main(
+                    hwnd,
+                    state.tray_added,
                     w,
                     &snap,
                     &prefs,
@@ -2676,6 +2985,22 @@ unsafe extern "system" fn control_wnd_proc(
                 let snap = state.snapshot.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 let prefs = state.prefs.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 match id {
+                    ID_UPDATE_ACTION_BTN => {
+                        if snap.update_status.update_available {
+                            (state.on_command)(UiCommand::DownloadAndInstallUpdate);
+                        } else {
+                            (state.on_command)(UiCommand::CheckUpdates {
+                                user_initiated: true,
+                            });
+                        }
+                    }
+                    ID_HOST_KICK_PEER_BTN => {
+                        if let Some(first) = snap.active_host_sessions.first() {
+                            (state.on_command)(UiCommand::DisconnectHostSession {
+                                session_id: first.session_id,
+                            });
+                        }
+                    }
                     ID_CTRL_SEND_FILE_BTN => {
                         if let Some(path) = autostart::pick_file_dialog(hwnd) {
                             (state.on_command)(UiCommand::SendFile { path });

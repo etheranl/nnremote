@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import CoreImage
 import CoreImage.CIFilterBuiltins
 import SwiftUI
@@ -89,12 +90,15 @@ enum NNResolutionMode: String, CaseIterable, Identifiable {
     }
 }
 
-/// 单个远端应用窗口/显示器对应的独立原生 `NSWindow` 控制器（支持断线重连后热换绑新 `windowEpoch`、拖放传文件与标题栏分辨率/缩放/画面适配快捷切换）。
+/// 单个远端应用窗口/显示器对应的独立原生 `NSWindow` 控制器（支持断线重连后热换绑新 `windowEpoch`、拖放传文件、Parsec 风格实时性能看板与标题栏分辨率/缩放/画面适配快捷切换）。
+@MainActor
 final class RemoteWindowController: NSWindowController, NSWindowDelegate {
     let videoView: MetalVideoView
     let scopeKind: NNShareScopeKind
     let targetId: UInt64
     let decoder: VideoToolboxDecoder
+    let metricsTracker = StreamMetricsTracker()
+    let statsModel = RemoteWindowStatsModel()
     private weak var bridge: NNControllerBridge?
     private(set) var windowEpoch: UInt64
     private let onClosed: (UInt64) -> Void
@@ -102,11 +106,16 @@ final class RemoteWindowController: NSWindowController, NSWindowDelegate {
     private var onSelectDisplayMode: ((UInt32, UInt32, UInt32) -> Void)?
     private var onMatchClientResolution: (() -> Void)?
     private var onSelectViewScaleMode: ((NNViewScaleMode) -> Void)?
+    private var onCycleOverlayMode: (() -> Void)?
+    private var onHideOverlay: (() -> Void)?
 
+    private var overlayHostingView: PassThroughOverlayHostingView<ParsecStatsOverlayView>?
+    private var statsTimer: Timer?
     private var toolbarAccessory: NSTitlebarAccessoryViewController?
     private var resPopup: NSPopUpButton?
     private var scalePopup: NSPopUpButton?
     private var viewModePopup: NSPopUpButton?
+    private var hudButton: NSButton?
     private var resActions: [() -> Void] = []
     private var scaleChoices: [UInt32] = []
     private var resizeWorkItem: DispatchWorkItem?
@@ -120,12 +129,18 @@ final class RemoteWindowController: NSWindowController, NSWindowDelegate {
         windowEpoch: UInt64,
         geometryEpoch: UInt64,
         initialViewScaleMode: NNViewScaleMode = .fit,
+        initialOverlayMode: NNStatsOverlayMode = .compact,
+        initialOverlayPosition: NNStatsOverlayPosition = .topCenter,
+        initialOverlayOpacity: Double = 0.80,
+        i18n: NNI18n,
         bridge: NNControllerBridge,
         onFilesDropped: @escaping ([URL]) -> Void,
         onSelectDisplayScale: ((UInt32) -> Void)? = nil,
         onSelectDisplayMode: ((UInt32, UInt32, UInt32) -> Void)? = nil,
         onMatchClientResolution: (() -> Void)? = nil,
         onSelectViewScaleMode: ((NNViewScaleMode) -> Void)? = nil,
+        onCycleOverlayMode: (() -> Void)? = nil,
+        onHideOverlay: (() -> Void)? = nil,
         onClosed: @escaping (UInt64) -> Void
     ) {
         self.scopeKind = scopeKind
@@ -136,23 +151,51 @@ final class RemoteWindowController: NSWindowController, NSWindowDelegate {
         self.onSelectDisplayMode = onSelectDisplayMode
         self.onMatchClientResolution = onMatchClientResolution
         self.onSelectViewScaleMode = onSelectViewScaleMode
+        self.onCycleOverlayMode = onCycleOverlayMode
+        self.onHideOverlay = onHideOverlay
         self.onClosed = onClosed
         let rect = NSRect(origin: .zero, size: initialSize)
         let view = MetalVideoView(frame: rect)
+        view.autoresizingMask = [.width, .height]
         view.windowEpoch = windowEpoch
         view.geometryEpoch = geometryEpoch
         view.viewScaleMode = initialViewScaleMode
         view.onFilesDropped = onFilesDropped
         self.videoView = view
 
+        self.statsModel.mode = initialOverlayMode
+        self.statsModel.position = initialOverlayPosition
+        self.statsModel.opacity = initialOverlayOpacity
+
+        let tracker = self.metricsTracker
         self.decoder = VideoToolboxDecoder(
             onDecodedFrame: { [weak view] pb, _ in
                 view?.submitPixelBuffer(pb)
             },
             onNeedsKeyFrame: { [weak bridge] in
                 bridge?.requestKeyFrame(windowEpoch: windowEpoch, dueToCongestion: false)
+            },
+            onDecodeTimingMs: { ms in
+                tracker.recordDecodedFrame(decodeMs: ms)
             }
         )
+
+        let container = NSView(frame: rect)
+        container.autoresizingMask = [.width, .height]
+        container.addSubview(view)
+
+        let overlay = PassThroughOverlayHostingView(
+            rootView: ParsecStatsOverlayView(
+                stats: self.statsModel,
+                i18n: i18n,
+                onCycleMode: { onCycleOverlayMode?() },
+                onHide: { onHideOverlay?() }
+            )
+        )
+        overlay.frame = rect
+        overlay.autoresizingMask = [.width, .height]
+        container.addSubview(overlay)
+        self.overlayHostingView = overlay
 
         let win = NSWindow(
             contentRect: rect,
@@ -161,7 +204,7 @@ final class RemoteWindowController: NSWindowController, NSWindowDelegate {
             defer: false
         )
         win.title = title
-        win.contentView = view
+        win.contentView = container
         win.acceptsMouseMovedEvents = true
         win.center()
         super.init(window: win)
@@ -170,6 +213,28 @@ final class RemoteWindowController: NSWindowController, NSWindowDelegate {
         view.onInputEvent = { [weak self] ev in
             self?.bridge?.sendInput(ev)
         }
+
+        // 每 0.5 秒采样网络遥测（网速 / RTT / 丢包 / BBR3 估测带宽）与硬件解码帧率
+        self.statsTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let media = self.metricsTracker.sample()
+                let telemetry = self.bridge?.telemetry()
+                self.statsModel.update(telemetry: telemetry, media: media)
+            }
+        }
+    }
+
+    func applyOverlayPrefs(mode: NNStatsOverlayMode, position: NNStatsOverlayPosition, opacity: Double) {
+        statsModel.mode = mode
+        statsModel.position = position
+        statsModel.opacity = opacity
+        updateHudButtonAppearance(mode: mode)
+    }
+
+    private func updateHudButtonAppearance(mode: NNStatsOverlayMode) {
+        guard let btn = hudButton else { return }
+        btn.contentTintColor = (mode == .off) ? .secondaryLabelColor : .controlAccentColor
     }
 
     required init?(coder: NSCoder) {
@@ -217,10 +282,18 @@ final class RemoteWindowController: NSWindowController, NSWindowDelegate {
             let rPop = makePopup(#selector(resPopupDidChange(_:)))
             let sPop = makePopup(#selector(scalePopupDidChange(_:)))
             let vPop = makePopup(#selector(viewModePopupDidChange(_:)))
-            let container = NSView(frame: NSRect(x: 0, y: 0, width: 300, height: 26))
+            let hBtn = NSButton(frame: NSRect(x: 0, y: 3, width: 28, height: 20))
+            hBtn.bezelStyle = .recessed
+            hBtn.controlSize = .small
+            hBtn.image = NSImage(systemSymbolName: "speedometer", accessibilityDescription: "HUD")
+            hBtn.imagePosition = .imageOnly
+            hBtn.target = self
+            hBtn.action = #selector(hudButtonClicked(_:))
+            let container = NSView(frame: NSRect(x: 0, y: 0, width: 340, height: 26))
             container.addSubview(rPop)
             container.addSubview(sPop)
             container.addSubview(vPop)
+            container.addSubview(hBtn)
 
             let acc = NSTitlebarAccessoryViewController()
             acc.layoutAttribute = .trailing
@@ -230,9 +303,10 @@ final class RemoteWindowController: NSWindowController, NSWindowDelegate {
             self.resPopup = rPop
             self.scalePopup = sPop
             self.viewModePopup = vPop
+            self.hudButton = hBtn
         }
 
-        guard let rPop = resPopup, let sPop = scalePopup, let vPop = viewModePopup,
+        guard let rPop = resPopup, let sPop = scalePopup, let vPop = viewModePopup, let hBtn = hudButton,
               let container = toolbarAccessory?.view else { return }
 
         var curX: CGFloat = 4
@@ -313,9 +387,19 @@ final class RemoteWindowController: NSWindowController, NSWindowDelegate {
         vPop.sizeToFit()
         let vw = max(64, vPop.frame.width + 4)
         vPop.frame = NSRect(x: curX, y: 3, width: vw, height: 20)
-        curX += vw + 8
+        curX += vw + 6
+
+        // 4. Parsec 风格性能看板切换按钮（点击在 紧凑 / 详细 / 隐藏 间循环）
+        hBtn.toolTip = i18n.t("hud.btn_tooltip")
+        hBtn.frame = NSRect(x: curX, y: 3, width: 28, height: 20)
+        updateHudButtonAppearance(mode: statsModel.mode)
+        curX += 28 + 8
 
         container.frame = NSRect(x: 0, y: 0, width: curX, height: 26)
+    }
+
+    @objc private func hudButtonClicked(_ sender: NSButton) {
+        onCycleOverlayMode?()
     }
 
     @objc private func resPopupDidChange(_ sender: NSPopUpButton) {
@@ -357,6 +441,8 @@ final class RemoteWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
+        statsTimer?.invalidate()
+        statsTimer = nil
         decoder.invalidate()
         bridge?.unsubscribe(windowEpoch: windowEpoch)
         onClosed(windowEpoch)
@@ -399,6 +485,10 @@ final class AppModel: ObservableObject, NNHostDelegate {
         static let targetFps = "dev.nnremote.target_fps"
         static let maxBitrateMbps = "dev.nnremote.max_bitrate_mbps"
         static let showRemoteCursor = "dev.nnremote.show_remote_cursor"
+        static let showHostControlBanner = "dev.nnremote.host.show_control_banner"
+        static let statsOverlayMode = "dev.nnremote.hud.mode"
+        static let statsOverlayPosition = "dev.nnremote.hud.position"
+        static let statsOverlayOpacity = "dev.nnremote.hud.opacity"
     }
 
     enum SettingsTab: String, CaseIterable, Identifiable {
@@ -457,6 +547,31 @@ final class AppModel: ObservableObject, NNHostDelegate {
             pushStreamPreferencesIfConnected()
         }
     }
+    @Published var showHostControlBanner: Bool = true {
+        didSet {
+            UserDefaults.standard.set(showHostControlBanner, forKey: PrefKeys.showHostControlBanner)
+            hostBannerController.sync(with: self)
+        }
+    }
+    @Published var statsOverlayMode: NNStatsOverlayMode = .compact {
+        didSet {
+            UserDefaults.standard.set(statsOverlayMode.rawValue, forKey: PrefKeys.statsOverlayMode)
+            syncOverlayPrefsToOpenWindows()
+        }
+    }
+    @Published var statsOverlayPosition: NNStatsOverlayPosition = .topCenter {
+        didSet {
+            UserDefaults.standard.set(statsOverlayPosition.rawValue, forKey: PrefKeys.statsOverlayPosition)
+            syncOverlayPrefsToOpenWindows()
+        }
+    }
+    @Published var statsOverlayOpacity: Double = 0.80 {
+        didSet {
+            UserDefaults.standard.set(statsOverlayOpacity, forKey: PrefKeys.statsOverlayOpacity)
+            syncOverlayPrefsToOpenWindows()
+        }
+    }
+    @Published var activeHostSessions: [NNActiveSessionInfo] = []
     @Published var ticketTtlSecs: UInt64 = 300 {
         didSet { UserDefaults.standard.set(Int(ticketTtlSecs), forKey: PrefKeys.ticketTtl) }
     }
@@ -498,7 +613,7 @@ final class AppModel: ObservableObject, NNHostDelegate {
     @Published var authorizedControllers: [NNAuthorizedController] = []
     @Published var statusLog: String = ""
     @Published var lastReceivedFile: NNReceivedFileInfo?
-    @Published var updateInfo: NNUpdateInfo?
+    let updater = NNAutoUpdater()
     @Published var languagePref: NNLanguagePref = .auto {
         didSet {
             i18n.pref = languagePref
@@ -554,8 +669,11 @@ final class AppModel: ObservableObject, NNHostDelegate {
     /// 脱离主线程的视频解码快路径：受锁保护的解码器镜像表 + 专属 `.userInteractive` 串行解码队列，
     /// 彻底避免视频帧经过 SwiftUI 主线程 RunLoop 排队造成 UI 卡顿与解码抖动。
     nonisolated private let videoWindowLock = NSLock()
-    nonisolated(unsafe) private var videoDecoderFastMap: [UInt64: VideoToolboxDecoder] = [:]
+    nonisolated(unsafe) private var videoDecoderFastMap: [UInt64: (VideoToolboxDecoder, StreamMetricsTracker)] = [:]
     nonisolated private let videoDecodeQueue = DispatchQueue(label: "dev.nnremote.video.decode", qos: .userInteractive)
+    private let hostBannerController = HostSessionBannerController()
+    private var hostSessionTimer: Timer?
+    private var updaterCancellable: AnyCancellable?
     private var telemetryTimer: Timer?
     private var ticketCountdownTimer: Timer?
     private var activePersistedHostId: String?
@@ -592,6 +710,25 @@ final class AppModel: ObservableObject, NNHostDelegate {
             self.maxBitrateMbps = UInt32(savedBr)
         }
         self.showRemoteCursor = ud.bool(forKey: PrefKeys.showRemoteCursor)
+        if ud.object(forKey: PrefKeys.showHostControlBanner) != nil {
+            self.showHostControlBanner = ud.bool(forKey: PrefKeys.showHostControlBanner)
+        }
+        if let rawHudMode = ud.string(forKey: PrefKeys.statsOverlayMode),
+           let parsedHudMode = NNStatsOverlayMode(rawValue: rawHudMode) {
+            self.statsOverlayMode = parsedHudMode
+        }
+        if let rawHudPos = ud.string(forKey: PrefKeys.statsOverlayPosition),
+           let parsedHudPos = NNStatsOverlayPosition(rawValue: rawHudPos) {
+            self.statsOverlayPosition = parsedHudPos
+        }
+        let savedHudOp = ud.double(forKey: PrefKeys.statsOverlayOpacity)
+        if savedHudOp >= 0.30 && savedHudOp <= 0.98 {
+            self.statsOverlayOpacity = savedHudOp
+        }
+        self.updaterCancellable = updater.objectWillChange.sink { [weak self] _ in
+            self?.objectWillChange.send()
+        }
+        self.updater.attach(i18n: i18n)
         let savedTtl = ud.integer(forKey: PrefKeys.ticketTtl)
         if savedTtl >= 60 {
             self.ticketTtlSecs = UInt64(savedTtl)
@@ -684,6 +821,14 @@ final class AppModel: ObservableObject, NNHostDelegate {
             }
         }
 
+        hostSessionTimer?.invalidate()
+        hostSessionTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.refreshActiveHostSessions()
+            }
+        }
+        refreshActiveHostSessions()
+
         Task {
             let list = await hostController.listShareableWindows()
             self.lastHostWindowSnapshot = list
@@ -756,6 +901,7 @@ final class AppModel: ObservableObject, NNHostDelegate {
             self.lastHostWindowSnapshot = list
             bridge.updateWindows(list)
             self.refreshAuthorizedControllers()
+            self.refreshActiveHostSessions()
             self.hostNatDiag = self.hostBridge?.networkDiagnostics()
             self.diagUpdatedAt = Date()
             self.localDisplays = ScreenCapturer.listDisplays()
@@ -858,7 +1004,44 @@ final class AppModel: ObservableObject, NNHostDelegate {
         connectWithTicket()
     }
 
+    func refreshActiveHostSessions() {
+        let list = hostBridge?.activeSessions() ?? []
+        activeHostSessions = list
+        hostBannerController.sync(with: self)
+    }
+
+    func disconnectHostSession(_ sessionId: UInt64) {
+        guard let hostBridge else { return }
+        if hostBridge.disconnectSession(id: sessionId) {
+            triggerHaptic()
+            refreshActiveHostSessions()
+            statusLog = i18n.t("host.active.disconnect")
+        }
+    }
+
+    func cycleStatsOverlayMode() {
+        statsOverlayMode = statsOverlayMode.nextMode()
+    }
+
+    func hideStatsOverlay() {
+        statsOverlayMode = .off
+    }
+
+    private func syncOverlayPrefsToOpenWindows() {
+        for (_, wc) in openRemoteWindows {
+            wc.applyOverlayPrefs(
+                mode: statsOverlayMode,
+                position: statsOverlayPosition,
+                opacity: statsOverlayOpacity
+            )
+        }
+    }
+
     func stopHost() {
+        hostSessionTimer?.invalidate()
+        hostSessionTimer = nil
+        activeHostSessions = []
+        hostBannerController.hide()
         ticketCountdownTimer?.invalidate()
         ticketCountdownTimer = nil
         ticketExpiresAt = nil
@@ -1031,7 +1214,7 @@ final class AppModel: ObservableObject, NNHostDelegate {
     private func registerRemoteWindow(_ wc: RemoteWindowController, forEpoch epoch: UInt64) {
         openRemoteWindows[epoch] = wc
         videoWindowLock.lock()
-        videoDecoderFastMap[epoch] = wc.decoder
+        videoDecoderFastMap[epoch] = (wc.decoder, wc.metricsTracker)
         videoWindowLock.unlock()
     }
 
@@ -1051,9 +1234,15 @@ final class AppModel: ObservableObject, NNHostDelegate {
 
     nonisolated private func dispatchIncomingVideoFrame(_ frame: NNReceivedVideoFrame) {
         videoWindowLock.lock()
-        let decoder = videoDecoderFastMap[frame.windowEpoch]
+        let entry = videoDecoderFastMap[frame.windowEpoch]
         videoWindowLock.unlock()
-        guard let decoder else { return }
+        guard let (decoder, tracker) = entry else { return }
+        tracker.recordIncomingFrame(
+            bytes: frame.data.count,
+            codec: frame.codec,
+            width: frame.visibleWidth,
+            height: frame.visibleHeight
+        )
         videoDecodeQueue.async {
             decoder.decode(annexB: frame.data, codec: frame.codec, ptsUs: frame.ptsUs)
         }
@@ -1355,6 +1544,10 @@ final class AppModel: ObservableObject, NNHostDelegate {
             windowEpoch: sub.windowEpoch,
             geometryEpoch: sub.geometryEpoch,
             initialViewScaleMode: viewScaleMode,
+            initialOverlayMode: statsOverlayMode,
+            initialOverlayPosition: statsOverlayPosition,
+            initialOverlayOpacity: statsOverlayOpacity,
+            i18n: i18n,
             bridge: bridge,
             onFilesDropped: { [weak self] urls in
                 self?.sendFiles(urls)
@@ -1370,6 +1563,12 @@ final class AppModel: ObservableObject, NNHostDelegate {
             },
             onSelectViewScaleMode: { [weak self] mode in
                 self?.viewScaleMode = mode
+            },
+            onCycleOverlayMode: { [weak self] in
+                self?.cycleStatsOverlayMode()
+            },
+            onHideOverlay: { [weak self] in
+                self?.hideStatsOverlay()
             },
             onClosed: { [weak self] epoch in
                 self?.unregisterRemoteWindow(forEpoch: epoch)
@@ -1404,6 +1603,10 @@ final class AppModel: ObservableObject, NNHostDelegate {
             windowEpoch: sub.windowEpoch,
             geometryEpoch: sub.geometryEpoch,
             initialViewScaleMode: viewScaleMode,
+            initialOverlayMode: statsOverlayMode,
+            initialOverlayPosition: statsOverlayPosition,
+            initialOverlayOpacity: statsOverlayOpacity,
+            i18n: i18n,
             bridge: bridge,
             onFilesDropped: { [weak self] urls in
                 self?.sendFiles(urls)
@@ -1419,6 +1622,12 @@ final class AppModel: ObservableObject, NNHostDelegate {
             },
             onSelectViewScaleMode: { [weak self] mode in
                 self?.viewScaleMode = mode
+            },
+            onCycleOverlayMode: { [weak self] in
+                self?.cycleStatsOverlayMode()
+            },
+            onHideOverlay: { [weak self] in
+                self?.hideStatsOverlay()
             },
             onClosed: { [weak self] epoch in
                 self?.unregisterRemoteWindow(forEpoch: epoch)
@@ -1471,35 +1680,7 @@ final class AppModel: ObservableObject, NNHostDelegate {
     }
 
     func checkForUpdates() {
-        let curVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.0"
-        let urls = NNRuntime.updateCheckUrls()
-        tryUpdateCheck(urls: urls, index: 0, curVer: curVer)
-    }
-
-    private func tryUpdateCheck(urls: [String], index: Int, curVer: String) {
-        guard index < urls.count, let url = URL(string: urls[index]) else {
-            self.statusLog = self.i18n.t("update.failed")
-            return
-        }
-        var req = URLRequest(url: url)
-        req.setValue("NNRemote/\(curVer)", forHTTPHeaderField: "User-Agent")
-        req.timeoutInterval = 6
-        URLSession.shared.dataTask(with: req) { [weak self] data, _, err in
-            DispatchQueue.main.async {
-                guard let self else { return }
-                if err == nil,
-                   let data,
-                   let body = String(data: data, encoding: .utf8),
-                   let info = NNRuntime.parseGithubRelease(currentVersion: curVer, releaseJson: body) {
-                    self.updateInfo = info
-                    self.statusLog = info.update_available
-                        ? "\(self.i18n.t("update.available")): v\(info.latest_version)"
-                        : "\(self.i18n.t("update.latest")) (v\(info.current_version))"
-                    return
-                }
-                self.tryUpdateCheck(urls: urls, index: index + 1, curVer: curVer)
-            }
-        }.resume()
+        updater.checkForUpdates(userInitiated: true)
     }
 
     func disconnectController() {
@@ -1535,6 +1716,7 @@ final class AppModel: ObservableObject, NNHostDelegate {
         Task { @MainActor [weak self] in
             guard let self, let bridge = self.hostBridge else { return }
             self.refreshAuthorizedControllers()
+            self.refreshActiveHostSessions()
 
             var resolvedTargetId = targetId
             if scopeKind == .singleWindow,
@@ -1711,6 +1893,7 @@ final class AppModel: ObservableObject, NNHostDelegate {
         displayManager.restoreAllDisplays()
         Task { @MainActor [weak self] in
             self?.localDisplays = ScreenCapturer.listDisplays()
+            self?.refreshActiveHostSessions()
         }
     }
 
@@ -2052,12 +2235,16 @@ struct ContentView: View {
                     }
                 }
 
-                if let upd = model.updateInfo, upd.update_available, let url = URL(string: upd.html_url) {
+                if model.updater.hasActionableUpdate {
                     Button {
-                        NSWorkspace.shared.open(url)
+                        model.updater.showUpdateSheet = true
                     } label: {
-                        Label("v\(upd.latest_version)", systemImage: "arrow.down.circle.fill")
-                            .foregroundStyle(Color.accentColor)
+                        HStack(spacing: 4) {
+                            Image(systemName: "arrow.down.circle.fill")
+                            Text(toolbarUpdateBadgeText)
+                                .font(.system(size: 11.5, weight: .semibold))
+                        }
+                        .foregroundStyle(Color.accentColor)
                     }
                 }
 
@@ -2086,6 +2273,27 @@ struct ContentView: View {
         }
         .sheet(isPresented: $model.showZoomedQR) {
             ZoomedQRSheet(model: model)
+        }
+        .sheet(isPresented: Binding(
+            get: { model.updater.showUpdateSheet },
+            set: { model.updater.showUpdateSheet = $0 }
+        )) {
+            UpdateSheetView(updater: model.updater, i18n: i18n)
+        }
+    }
+
+    private var toolbarUpdateBadgeText: String {
+        switch model.updater.phase {
+        case .available(let info):
+            return "v\(info.latest_version)"
+        case .downloading(_, let p, _, _):
+            return "\(Int(p * 100))%"
+        case .verifying:
+            return "SHA…"
+        case .readyToInstall:
+            return i18n.t("update.install_now")
+        default:
+            return i18n.t("update.available")
         }
     }
 
@@ -2233,6 +2441,10 @@ struct ContentView: View {
 
     private var hostRunningBody: some View {
         VStack(spacing: 12) {
+            if !model.activeHostSessions.isEmpty {
+                activeHostSessionsCard
+            }
+
             if model.isTicketExpired {
                 VStack(spacing: 12) {
                     Spacer(minLength: 10)
@@ -2256,6 +2468,7 @@ struct ContentView: View {
                 .frame(maxWidth: .infinity, minHeight: 196)
             } else {
                 // 整数倍锐利像素渲染二维码 + 12pt 纯白静区（无重影黑晕）
+                let qrDim: CGFloat = model.activeHostSessions.isEmpty ? 148 : 114
                 if let qr = QRCodeRenderer.render(model.currentTicket, scale: 8) {
                     Button {
                         model.showZoomedQR = true
@@ -2265,8 +2478,8 @@ struct ContentView: View {
                                 .interpolation(.none)
                                 .resizable()
                                 .scaledToFit()
-                                .frame(width: 148, height: 148)
-                                .padding(12)
+                                .frame(width: qrDim, height: qrDim)
+                                .padding(model.activeHostSessions.isEmpty ? 12 : 9)
                                 .background(Color.white, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                                 .overlay(
                                     RoundedRectangle(cornerRadius: 14, style: .continuous)
@@ -2429,6 +2642,66 @@ struct ContentView: View {
             .buttonStyle(.plain)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    /// 被控端实时连入状态面板：一眼看到谁正在控制/查看本机、传输模式/RTT/实时推流速度，并支持一键断开。
+    private var activeHostSessionsCard: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(Color.green)
+                    .frame(width: 7, height: 7)
+                Text("\(i18n.t("host.active.sessions_count")) (\(model.activeHostSessions.count))")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(.primary)
+                Spacer()
+            }
+            ForEach(model.activeHostSessions) { sess in
+                let elapsed = max(0, Int(Date().timeIntervalSince1970) - Int(sess.connected_at_unix_s))
+                HStack(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 5) {
+                            Text(sess.client_label.isEmpty ? String(sess.peer_id.prefix(10)) : sess.client_label)
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                            Text(sess.read_only ? i18n.t("card.share.perm_view") : i18n.t("card.share.perm_control"))
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(sess.read_only ? Color.blue : Color.green)
+                                .padding(.horizontal, 5.5)
+                                .padding(.vertical, 1.5)
+                                .background((sess.read_only ? Color.blue : Color.green).opacity(0.14), in: Capsule())
+                        }
+                        Text("\(sess.is_relay ? "Relay" : "P2P") \(String(format: "%.1fms", sess.rtt_ms)) · ↑ \(formatBitrateBps(sess.tx_bps)) · \(formatDurationSecs(elapsed))")
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
+                    Button {
+                        model.disconnectHostSession(sess.session_id)
+                    } label: {
+                        Text(i18n.t("host.active.disconnect"))
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.red)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(Color.red.opacity(0.12), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .padding(.horizontal, 11)
+        .padding(.vertical, 9)
+        .background(
+            Color.green.opacity(colorScheme == .dark ? 0.12 : 0.08),
+            in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .strokeBorder(Color.green.opacity(0.28), lineWidth: 0.6)
+        )
     }
 
     // MARK: - Right Card: Connect to Remote Computer
@@ -3395,6 +3668,63 @@ struct SettingsWindowView: View {
             }
 
             settingsGroup {
+                VStack(alignment: .leading, spacing: 9) {
+                    Text(i18n.t("hud.section"))
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+
+                    HStack {
+                        Text(i18n.t("hud.mode"))
+                            .font(.system(size: 13, weight: .medium))
+                        Spacer()
+                        Picker(i18n.t("hud.mode"), selection: $model.statsOverlayMode) {
+                            Text(i18n.t("hud.mode.off")).tag(NNStatsOverlayMode.off)
+                            Text(i18n.t("hud.mode.compact")).tag(NNStatsOverlayMode.compact)
+                            Text(i18n.t("hud.mode.detailed")).tag(NNStatsOverlayMode.detailed)
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .frame(width: 230)
+                    }
+
+                    groupDivider
+
+                    HStack {
+                        Text(i18n.t("hud.position"))
+                            .font(.system(size: 13, weight: .medium))
+                        Spacer()
+                        Picker(i18n.t("hud.position"), selection: $model.statsOverlayPosition) {
+                            Text(i18n.t("hud.pos.top_left")).tag(NNStatsOverlayPosition.topLeft)
+                            Text(i18n.t("hud.pos.top_center")).tag(NNStatsOverlayPosition.topCenter)
+                            Text(i18n.t("hud.pos.top_right")).tag(NNStatsOverlayPosition.topRight)
+                            Text(i18n.t("hud.pos.bottom_left")).tag(NNStatsOverlayPosition.bottomLeft)
+                            Text(i18n.t("hud.pos.bottom_right")).tag(NNStatsOverlayPosition.bottomRight)
+                        }
+                        .labelsHidden()
+                        .frame(width: 190)
+                        .disabled(model.statsOverlayMode == .off)
+                    }
+
+                    groupDivider
+
+                    HStack(spacing: 12) {
+                        Text(i18n.t("hud.opacity"))
+                            .font(.system(size: 13, weight: .medium))
+                        Slider(value: $model.statsOverlayOpacity, in: 0.35...0.95, step: 0.05)
+                            .disabled(model.statsOverlayMode == .off)
+                        Text("\(Int(model.statsOverlayOpacity * 100))%")
+                            .font(.system(size: 12, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 38, alignment: .trailing)
+                    }
+
+                    Text(i18n.t("hud.shortcut_hint"))
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            settingsGroup {
                 settingsToggleRow(i18n.t("audio.sync"), isOn: $model.audioEnabled)
                 groupDivider
                 settingsToggleRow(i18n.t("clipboard.sync"), isOn: $model.clipboardSyncEnabled)
@@ -3426,6 +3756,8 @@ struct SettingsWindowView: View {
                 settingsToggleRow(i18n.t("app.launch_login"), isOn: $model.launchAtLogin)
                 groupDivider
                 settingsToggleRow(i18n.t("host.autostart"), isOn: $model.autoStartHost)
+                groupDivider
+                settingsToggleRow(i18n.t("host.active.show_banner"), isOn: $model.showHostControlBanner)
             }
 
             settingsGroup {
@@ -3465,17 +3797,12 @@ struct SettingsWindowView: View {
             }
 
             settingsGroup {
-                HStack {
-                    Button {
-                        model.revealDownloadsFolder()
-                    } label: {
-                        Label(i18n.t("file.open_downloads"), systemImage: "folder")
-                    }
-                    Spacer()
-                    Button(i18n.t("update.check")) {
-                        model.checkForUpdates()
-                    }
-                }
+                SettingsAutoUpdateSection(
+                    updater: model.updater,
+                    i18n: i18n,
+                    hairline: hairline,
+                    onOpenDownloads: { model.revealDownloadsFolder() }
+                )
                 if !model.statusLog.isEmpty {
                     Text(model.statusLog)
                         .font(.system(size: 11.5))
@@ -3641,6 +3968,12 @@ struct NNRemoteApp: App {
                 }
                 .keyboardShortcut(",", modifiers: .command)
             }
+            CommandGroup(after: .toolbar) {
+                Button(i18n.t("hud.btn_tooltip")) {
+                    model.cycleStatsOverlayMode()
+                }
+                .keyboardShortcut("o", modifiers: [.command, .shift])
+            }
         }
 
         Window(i18n.t("settings.title"), id: "settings") {
@@ -3651,6 +3984,16 @@ struct NNRemoteApp: App {
 
         MenuBarExtra {
             Text(model.hostRunning ? i18n.t("tray.host_running") : i18n.t("tray.host_stopped"))
+            if model.hostRunning && !model.activeHostSessions.isEmpty {
+                Divider()
+                ForEach(model.activeHostSessions) { sess in
+                    let name = sess.client_label.isEmpty ? String(sess.peer_id.prefix(10)) : sess.client_label
+                    Text("\(sess.read_only ? i18n.t("host.active.view_title") : i18n.t("host.active.banner_title")) \(name) · ↑ \(formatBitrateBps(sess.tx_bps))")
+                    Button("\(i18n.t("host.active.disconnect")): \(name)") {
+                        model.disconnectHostSession(sess.session_id)
+                    }
+                }
+            }
             Divider()
             Button(i18n.t("tray.show")) {
                 openWindow(id: "main")
@@ -3669,7 +4012,15 @@ struct NNRemoteApp: App {
                 openWindow(id: "settings")
                 NSApp.activate(ignoringOtherApps: true)
             }
-            Button(i18n.t("update.check")) { model.checkForUpdates() }
+            if model.updater.hasActionableUpdate {
+                Button(i18n.t("update.modal_title")) {
+                    openWindow(id: "main")
+                    NSApp.activate(ignoringOtherApps: true)
+                    model.updater.showUpdateSheet = true
+                }
+            } else {
+                Button(i18n.t("update.check")) { model.checkForUpdates() }
+            }
             Divider()
             Button(i18n.t("tray.quit")) {
                 model.stopHost()
@@ -3678,6 +4029,207 @@ struct NNRemoteApp: App {
             }
         } label: {
             Image(nsImage: TrayIconRenderer.makeH2TemplateImage())
+        }
+    }
+}
+
+/// 设置页「自动更新与版本管理」独立子视图（绑定 `NNAutoUpdater` 持久化开关、频率、镜像源、下载校验进度与一键安装）。
+private struct SettingsAutoUpdateSection: View {
+    @ObservedObject var updater: NNAutoUpdater
+    @ObservedObject var i18n: NNI18n
+    let hairline: Color
+    let onOpenDownloads: () -> Void
+
+    private var lastCheckedText: String {
+        guard let dt = updater.lastCheckedAt else { return i18n.t("update.never_checked") }
+        let df = DateFormatter()
+        df.dateStyle = .short
+        df.timeStyle = .short
+        return df.string(from: dt)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text(i18n.t("update.section"))
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text("v\(updater.currentVersion)")
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .foregroundStyle(.secondary)
+            }
+
+            HStack {
+                Text(i18n.t("update.auto_check"))
+                    .font(.system(size: 13, weight: .medium))
+                Spacer()
+                Toggle("", isOn: $updater.autoCheckEnabled)
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .labelsHidden()
+            }
+
+            Rectangle().fill(hairline).frame(height: 0.5)
+
+            HStack {
+                Text(i18n.t("update.frequency"))
+                    .font(.system(size: 13, weight: .medium))
+                Spacer()
+                Picker(i18n.t("update.frequency"), selection: $updater.frequency) {
+                    Text(i18n.t("update.freq.startup")).tag(NNUpdateFrequency.startup)
+                    Text(i18n.t("update.freq.daily")).tag(NNUpdateFrequency.daily)
+                    Text(i18n.t("update.freq.weekly")).tag(NNUpdateFrequency.weekly)
+                    Text(i18n.t("update.freq.manual")).tag(NNUpdateFrequency.manual)
+                }
+                .labelsHidden()
+                .frame(width: 150)
+                .disabled(!updater.autoCheckEnabled)
+            }
+
+            Rectangle().fill(hairline).frame(height: 0.5)
+
+            HStack {
+                Text(i18n.t("update.auto_download"))
+                    .font(.system(size: 13, weight: .medium))
+                Spacer()
+                Toggle("", isOn: $updater.autoDownloadEnabled)
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .labelsHidden()
+                    .disabled(!updater.autoCheckEnabled)
+            }
+
+            Rectangle().fill(hairline).frame(height: 0.5)
+
+            VStack(alignment: .leading, spacing: 5) {
+                Text(i18n.t("update.mirror_label"))
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.secondary)
+                TextField(i18n.t("update.mirror_ph"), text: $updater.customMirrorUrl)
+                    .font(.system(size: 12, design: .monospaced))
+                    .textFieldStyle(.roundedBorder)
+            }
+
+            if !updater.skippedVersion.isEmpty {
+                HStack(spacing: 8) {
+                    Text("\(i18n.t("update.skipped_badge")): v\(updater.skippedVersion)")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                    Button(i18n.t("update.clear_skipped")) {
+                        updater.clearSkippedVersion()
+                    }
+                    .controlSize(.mini)
+                }
+            }
+
+            Rectangle().fill(hairline).frame(height: 0.5)
+
+            phaseInlineView
+
+            HStack(spacing: 8) {
+                Button(action: onOpenDownloads) {
+                    Label(i18n.t("file.open_downloads"), systemImage: "folder")
+                }
+                .controlSize(.small)
+
+                Spacer()
+
+                Text("\(i18n.t("update.last_checked")): \(lastCheckedText)")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.tertiary)
+
+                actionButton
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var phaseInlineView: some View {
+        switch updater.phase {
+        case .checking:
+            HStack(spacing: 6) {
+                ProgressView().controlSize(.small)
+                Text(i18n.t("update.checking"))
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+            }
+        case .upToDate(let v):
+            Label("\(i18n.t("update.latest")) (v\(v))", systemImage: "checkmark.circle.fill")
+                .font(.system(size: 12))
+                .foregroundStyle(.green)
+        case .available(let info):
+            HStack {
+                Label("\(i18n.t("update.available")): v\(info.latest_version)", systemImage: "sparkles")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(Color.accentColor)
+                Spacer()
+                Button(i18n.t("update.download_btn")) {
+                    updater.showUpdateSheet = true
+                    updater.startDownload(info)
+                }
+                .controlSize(.small)
+            }
+        case .downloading(_, let p, let recv, let total):
+            VStack(alignment: .leading, spacing: 4) {
+                ProgressView(value: p)
+                HStack {
+                    Text(i18n.t("update.downloading"))
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    let rStr = formatByteSize(UInt64(max(0, recv)))
+                    let tStr = total > 0 ? " / \(formatByteSize(UInt64(total)))" : ""
+                    Text("\(rStr)\(tStr) (\(Int(p * 100))%)")
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                }
+            }
+        case .verifying:
+            HStack(spacing: 6) {
+                ProgressView().controlSize(.small)
+                Text(i18n.t("update.verifying"))
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+            }
+        case .readyToInstall(let info, _, _):
+            HStack {
+                Label("\(i18n.t("update.ready_install")) (v\(info.latest_version))", systemImage: "checkmark.shield.fill")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.green)
+                Spacer()
+                Button(i18n.t("update.install_now")) {
+                    updater.installDownloadedUpdate()
+                }
+                .controlSize(.small)
+            }
+        case .failed(let msg, _):
+            Label(msg, systemImage: "exclamationmark.triangle.fill")
+                .font(.system(size: 11.5))
+                .foregroundStyle(.orange)
+        case .idle:
+            EmptyView()
+        }
+    }
+
+    @ViewBuilder
+    private var actionButton: some View {
+        switch updater.phase {
+        case .readyToInstall:
+            Button(i18n.t("update.install_now")) {
+                updater.installDownloadedUpdate()
+            }
+            .controlSize(.small)
+        case .available:
+            Button(i18n.t("update.modal_title")) {
+                updater.showUpdateSheet = true
+            }
+            .controlSize(.small)
+        default:
+            Button(i18n.t("update.check")) {
+                updater.checkForUpdates(userInitiated: true)
+            }
+            .controlSize(.small)
         }
     }
 }

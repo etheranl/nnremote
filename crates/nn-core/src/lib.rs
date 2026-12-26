@@ -59,15 +59,16 @@ pub use session::{EpochStamp, InputLease, SessionAuthority};
 pub use transport::{
     classify_nat_diag_code, handle_host_connection, receive_video_segment,
     run_fec_datagram_receiver, scope_to_window_epoch, send_closed_gop_segment,
-    send_file_on_connection, CongestionMode, ControllerSession, EndpointBindOptions,
-    FastInputSender, HostHooks, HostState, NatDiagnostics, NnEndpoint, PathSnapshot,
-    SegmentRxSummary, STREAM_PRIORITY_AUDIO, STREAM_PRIORITY_BULK, STREAM_PRIORITY_CONTROL,
-    STREAM_PRIORITY_INPUT, STREAM_PRIORITY_VIDEO,
+    send_file_on_connection, ActiveSessionInfo, CongestionMode, ControllerSession,
+    EndpointBindOptions, FastInputSender, HostHooks, HostState, NatDiagnostics, NnEndpoint,
+    PathSnapshot, SegmentRxSummary, SessionTelemetry, STREAM_PRIORITY_AUDIO, STREAM_PRIORITY_BULK,
+    STREAM_PRIORITY_CONTROL, STREAM_PRIORITY_INPUT, STREAM_PRIORITY_VIDEO,
 };
 pub use updater::{
-    parse_github_release_json, parse_release_json_with_mirror, update_check_urls, SemVer,
-    UpdateCheckResult, CURRENT_APP_VERSION, GITHUB_LATEST_RELEASE_API, GITHUB_RELEASES_PAGE,
-    R2_PUBLIC_BASE_URL,
+    parse_github_release_json, parse_release_json_for_platform, parse_release_json_with_mirror,
+    parse_sha256sums_for_file, sha256_hex, update_check_urls, update_check_urls_with_custom,
+    verify_file_sha256, SemVer, UpdateCheckResult, CURRENT_APP_VERSION, GITHUB_LATEST_RELEASE_API,
+    GITHUB_RELEASES_PAGE, R2_PUBLIC_BASE_URL,
 };
 pub use window::{
     ContentInsets, CursorMode, CursorPosDatagram, CursorShapeUpdate, CursorTracker, LogicalRect,

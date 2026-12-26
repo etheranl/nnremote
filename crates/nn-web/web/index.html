@@ -330,6 +330,46 @@
     }
     .hud-pill button.icon-only { padding: 5px 8px; }
 
+    /* Parsec-style Adjustable Live Performance Overlay */
+    .perf-hud {
+      display: none;
+      position: fixed;
+      bottom: max(14px, env(safe-area-inset-bottom));
+      left: 50%;
+      transform: translateX(-50%);
+      z-index: 28;
+      pointer-events: none;
+      color: #FFFFFF;
+      background: rgba(12, 13, 18, 0.80);
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      backdrop-filter: blur(16px);
+      -webkit-backdrop-filter: blur(16px);
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.42);
+      font-variant-numeric: tabular-nums;
+      font-size: 11.5px;
+    }
+    body.in-session .perf-hud.visible { display: flex; }
+    .perf-hud.compact {
+      align-items: center;
+      gap: 9px;
+      padding: 5px 12px;
+      border-radius: 999px;
+    }
+    .perf-hud.detailed {
+      flex-direction: column;
+      gap: 6px;
+      padding: 10px 14px;
+      border-radius: 12px;
+      min-width: 310px;
+    }
+    .perf-hud .p-sep { width: 1px; height: 11px; background: rgba(255, 255, 255, 0.22); }
+    .perf-hud .p-speed { color: #73DCFF; font-weight: 600; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .perf-hud .p-mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .perf-hud .p-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; }
+    .perf-hud .p-cell { display: flex; flex-direction: column; gap: 1px; }
+    .perf-hud .p-lbl { font-size: 9.5px; color: rgba(255, 255, 255, 0.56); }
+    .perf-hud .p-val { font-size: 11.5px; font-weight: 600; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+
     /* More Popover inside HUD */
     .more-wrap { position: relative; }
     .more-menu {
@@ -452,6 +492,10 @@
           <button id="viewModeBtn">
             <svg class="icon-svg" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M8 9h8v6H8z"/></svg>
             <span id="viewModeLabel" data-i18n="view_fit">Fit</span>
+          </button>
+          <button id="perfHudBtn">
+            <svg class="icon-svg" viewBox="0 0 24 24"><path d="M4 17a8 8 0 1 1 16 0"/><path d="M12 13l4-4"/></svg>
+            <span id="perfHudLabel" data-i18n="hud_compact">HUD: Compact</span>
           </button>
           <button id="touchModeBtn">
             <svg class="icon-svg" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="M4 15h16"/></svg>
@@ -577,6 +621,7 @@
     <!-- Remote video stage -->
     <div id="stageWrap" class="stage-wrap">
       <video id="remoteVideo" autoplay playsinline muted tabindex="0"></video>
+      <div id="perfHud" class="perf-hud compact" aria-live="off"></div>
       <input id="imeInput" class="hidden-ime" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" />
     </div>
   </main>
@@ -683,6 +728,12 @@
       view_fit: 'View: Fit',
       view_fill: 'View: Fill',
       view_original: 'View: 1:1',
+      hud_compact: 'Stats HUD: Compact',
+      hud_detailed: 'Stats HUD: Detailed',
+      hud_off: 'Stats HUD: Off',
+      hud_down: 'Down',
+      hud_rtt: 'RTT',
+      hud_loss: 'Loss',
       connecting: 'Establishing encrypted connection...',
       connect_err: 'Could not connect: ',
       gw_err: 'Cannot reach local gateway: ',
@@ -743,6 +794,12 @@
       view_fit: '画面：等比适应',
       view_fill: '画面：铺满窗口',
       view_original: '画面：1:1 像素',
+      hud_compact: '性能看板：紧凑',
+      hud_detailed: '性能看板：详细',
+      hud_off: '性能看板：隐藏',
+      hud_down: '下行网速',
+      hud_rtt: '延迟',
+      hud_loss: '丢包率',
       connecting: '正在建立加密连接…',
       connect_err: '未能连接：',
       gw_err: '无法连接本地网关：',
@@ -803,6 +860,12 @@
       view_fit: 'Вид: Вписать',
       view_fill: 'Вид: Заполнить',
       view_original: 'Вид: 1:1',
+      hud_compact: 'Статистика: Компакт',
+      hud_detailed: 'Статистика: Подробно',
+      hud_off: 'Статистика: Скрыта',
+      hud_down: 'Приём',
+      hud_rtt: 'Пинг',
+      hud_loss: 'Потери',
       connecting: 'Установка защищённого соединения…',
       connect_err: 'Ошибка подключения: ',
       gw_err: 'Нет связи со шлюзом: ',
@@ -863,6 +926,12 @@
       view_fit: 'Affichage : Ajuster',
       view_fill: 'Affichage : Remplir',
       view_original: 'Affichage : 1:1',
+      hud_compact: 'HUD : Compact',
+      hud_detailed: 'HUD : Détaillé',
+      hud_off: 'HUD : Masqué',
+      hud_down: 'Débit',
+      hud_rtt: 'Latence',
+      hud_loss: 'Perte',
       connecting: 'Connexion chiffrée en cours…',
       connect_err: 'Échec de connexion : ',
       gw_err: 'Passerelle locale inaccessible : ',
@@ -921,6 +990,9 @@
     if (typeof updateViewModeUi === 'function') {
       updateViewModeUi();
     }
+    if (typeof updatePerfHudUi === 'function') {
+      updatePerfHudUi();
+    }
     document.querySelectorAll('.saved-item button').forEach((b) => { b.textContent = t('reconnect'); });
   }
 
@@ -965,6 +1037,56 @@
   let currentDisplayScale = null;
   let currentDisplayModes = null;
   let viewScaleMode = localStorage.getItem('nnremote.view_mode') || 'fit';
+  let perfHudMode = localStorage.getItem('nnremote.perf_hud') || 'compact';
+  let prevRtcSample = { bytes: 0, ts: 0, pktsRecv: 0, pktsLost: 0 };
+  let lastPerfData = { bps: 0, fps: 0, rttMs: 0, lossPct: 0, w: 0, h: 0 };
+  const perfHud = $('perfHud');
+
+  function formatWebBps(bps) {
+    if (bps >= 1_000_000) return `${(bps / 1_000_000).toFixed(1)} Mbps`;
+    if (bps >= 1_000) return `${Math.round(bps / 1_000)} Kbps`;
+    return `${Math.round(bps)} bps`;
+  }
+
+  function updatePerfHudUi() {
+    const lbl = $('perfHudLabel');
+    if (lbl) lbl.textContent = t(perfHudMode === 'detailed' ? 'hud_detailed' : (perfHudMode === 'off' ? 'hud_off' : 'hud_compact'));
+    if (!perfHud) return;
+    if (perfHudMode === 'off') {
+      perfHud.classList.remove('visible');
+      return;
+    }
+    perfHud.classList.add('visible');
+    perfHud.classList.toggle('compact', perfHudMode === 'compact');
+    perfHud.classList.toggle('detailed', perfHudMode === 'detailed');
+    const d = lastPerfData;
+    const resStr = (d.w && d.h) ? `${d.w}×${d.h}` : '';
+    const dotColor = (d.lossPct >= 3 || d.rttMs >= 80) ? '#FF453A' : ((d.lossPct >= 0.5 || d.rttMs >= 35) ? '#FF9F0A' : '#30D158');
+    if (perfHudMode === 'compact') {
+      perfHud.innerHTML =
+        `<span style="width:7px;height:7px;border-radius:99px;background:${dotColor};display:inline-block"></span>` +
+        `<span class="p-mono">${d.rttMs.toFixed(1)}ms</span>` +
+        `<span class="p-sep"></span>` +
+        `<span class="p-mono">${Math.round(d.fps)} fps</span>` +
+        `<span class="p-sep"></span>` +
+        `<span class="p-speed">↓ ${formatWebBps(d.bps)}</span>` +
+        (resStr ? `<span class="p-sep"></span><span class="p-mono">${resStr}</span>` : '') +
+        (d.lossPct >= 0.1 ? `<span class="p-sep"></span><span class="p-mono" style="color:#FF9F0A">${d.lossPct.toFixed(1)}%</span>` : '');
+    } else {
+      perfHud.innerHTML =
+        `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px">` +
+        `<span style="display:inline-flex;align-items:center;gap:6px;font-weight:600"><span style="width:7px;height:7px;border-radius:99px;background:${dotColor};display:inline-block"></span>${escapeHtml(pathPill.textContent || 'WebRTC')}</span>` +
+        `<span class="p-mono" style="opacity:0.75">${resStr || 'H.264'}</span>` +
+        `</div>` +
+        `<div class="p-grid">` +
+        `<div class="p-cell"><span class="p-lbl">${escapeHtml(t('hud_down'))}</span><span class="p-val" style="color:#73DCFF">${formatWebBps(d.bps)}</span></div>` +
+        `<div class="p-cell"><span class="p-lbl">FPS</span><span class="p-val" style="color:#30D158">${Math.round(d.fps)}</span></div>` +
+        `<div class="p-cell"><span class="p-lbl">${escapeHtml(t('hud_rtt'))}</span><span class="p-val">${d.rttMs.toFixed(1)}ms</span></div>` +
+        `<div class="p-cell"><span class="p-lbl">${escapeHtml(t('hud_loss'))}</span><span class="p-val">${d.lossPct.toFixed(1)}%</span></div>` +
+        `</div>`;
+    }
+  }
+  updatePerfHudUi();
 
   resModeSelect.value = localStorage.getItem('nnremote.res_mode') || 'keep_host';
   restoreDispCheck.checked = (localStorage.getItem('nnremote.restore_disp') ?? 'true') !== 'false';
@@ -1156,17 +1278,43 @@
     if (!ansRes.ok) throw new Error(ansData.error || 'WebRTC error');
     await pc.setRemoteDescription({ type: 'answer', sdp: ansData.sdp });
 
+    prevRtcSample = { bytes: 0, ts: 0, pktsRecv: 0, pktsLost: 0 };
     statsTimer = setInterval(async () => {
       if (!pc) return;
       const stats = await pc.getStats();
+      let rttMs = lastPerfData.rttMs;
+      let inbound = null;
       stats.forEach((s) => {
-        if (s.type === 'inbound-rtp' && s.kind === 'video') {
-          const fps = s.framesPerSecond ? Math.round(s.framesPerSecond) : 0;
-          const res = (s.frameWidth && s.frameHeight) ? `${s.frameWidth}×${s.frameHeight}` : '';
-          statsPill.textContent = `${res} ${fps}fps`.trim();
+        if (s.type === 'inbound-rtp' && s.kind === 'video') inbound = s;
+        if (s.type === 'candidate-pair' && s.state === 'succeeded' && typeof s.currentRoundTripTime === 'number') {
+          rttMs = s.currentRoundTripTime * 1000;
         }
       });
-    }, 1500);
+      if (inbound) {
+        const fps = inbound.framesPerSecond || 0;
+        const w = inbound.frameWidth || 0;
+        const h = inbound.frameHeight || 0;
+        const bytes = inbound.bytesReceived || 0;
+        const ts = inbound.timestamp || performance.now();
+        const pktsRecv = inbound.packetsReceived || 0;
+        const pktsLost = inbound.packetsLost || 0;
+        let bps = lastPerfData.bps;
+        let lossPct = lastPerfData.lossPct;
+        if (prevRtcSample.ts > 0 && ts > prevRtcSample.ts) {
+          const dtSec = (ts - prevRtcSample.ts) / 1000;
+          bps = Math.max(0, ((bytes - prevRtcSample.bytes) * 8) / dtSec);
+          const dRecv = Math.max(0, pktsRecv - prevRtcSample.pktsRecv);
+          const dLost = Math.max(0, pktsLost - prevRtcSample.pktsLost);
+          const dTot = dRecv + dLost;
+          lossPct = dTot > 0 ? (dLost / dTot) * 100 : 0;
+        }
+        prevRtcSample = { bytes, ts, pktsRecv, pktsLost };
+        lastPerfData = { bps, fps, rttMs, lossPct, w, h };
+        const res = (w && h) ? `${w}×${h}` : '';
+        statsPill.textContent = `${res} ${Math.round(fps)}fps · ↓${formatWebBps(bps)}`.trim();
+        updatePerfHudUi();
+      }
+    }, 1000);
   }
 
   function waitIceGathering(peer) {
@@ -1439,6 +1587,13 @@
   window.addEventListener('keydown', (e) => {
     if (!dc || dc.readyState !== 'open') return;
     if ($('clipModal').classList.contains('open')) return;
+    if (e.altKey && e.shiftKey && e.code === 'KeyO') {
+      e.preventDefault();
+      perfHudMode = perfHudMode === 'compact' ? 'detailed' : (perfHudMode === 'detailed' ? 'off' : 'compact');
+      localStorage.setItem('nnremote.perf_hud', perfHudMode);
+      updatePerfHudUi();
+      return;
+    }
     if (e.isComposing || e.key === 'Process') return;
     if (document.activeElement === imeInput) return;
     e.preventDefault();
@@ -1516,6 +1671,12 @@
     viewScaleMode = viewScaleMode === 'fit' ? 'fill' : (viewScaleMode === 'fill' ? 'original' : 'fit');
     localStorage.setItem('nnremote.view_mode', viewScaleMode);
     updateViewModeUi();
+    moreMenu.classList.remove('open');
+  };
+  $('perfHudBtn').onclick = () => {
+    perfHudMode = perfHudMode === 'compact' ? 'detailed' : (perfHudMode === 'detailed' ? 'off' : 'compact');
+    localStorage.setItem('nnremote.perf_hud', perfHudMode);
+    updatePerfHudUi();
     moreMenu.classList.remove('open');
   };
   scaleSelect.onchange = () => {

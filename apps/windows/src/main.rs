@@ -98,6 +98,11 @@ fn main() {
             clipboard_sync: saved_cfg.clipboard_sync,
         }));
     }
+    if saved_cfg.auto_check_updates {
+        let _ = tx.send(EngineEvent::Ui(UiCommand::CheckUpdates {
+            user_initiated: false,
+        }));
+    }
 
     let initial_snapshot = engine.initial_snapshot();
     let engine_task = rt.spawn(async move {

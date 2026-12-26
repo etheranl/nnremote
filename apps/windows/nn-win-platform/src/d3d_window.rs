@@ -44,6 +44,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::Ime::{
     ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, GCS_RESULTSTR,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_SHIFT};
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::Shell::PropertiesSystem::{
     IPropertyStore, SHGetPropertyStoreForWindow,
@@ -51,13 +52,13 @@ use windows::Win32::UI::Shell::PropertiesSystem::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
     GetWindowLongPtrW, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW,
-    SetCursor, SetTimer, SetWindowLongPtrW, ShowWindow, TranslateMessage, CREATESTRUCTW,
-    CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA, IDC_ARROW, IDC_CROSS, IDC_HAND,
-    IDC_IBEAM, IDC_SIZENS, IDC_SIZEWE, MSG, SW_SHOW, WM_APP, WM_CLOSE, WM_CREATE, WM_DESTROY,
-    WM_DROPFILES, WM_IME_COMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
-    WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    SetCursor, SetTimer, SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage,
+    CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA, IDC_ARROW, IDC_CROSS,
+    IDC_HAND, IDC_IBEAM, IDC_SIZENS, IDC_SIZEWE, MSG, SW_SHOW, WM_APP, WM_CLOSE, WM_CREATE,
+    WM_DESTROY, WM_DROPFILES, WM_IME_COMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 use windows::Win32::Foundation::PROPERTYKEY;
 use windows_core::{GUID, Interface, PCWSTR};
@@ -70,6 +71,7 @@ use crate::types::{
 
 const WM_NN_NEW_FRAME: u32 = WM_APP + 10;
 const WM_NN_CLOSE_SELF: u32 = WM_APP + 11;
+const WM_NN_UPDATE_HUD: u32 = WM_APP + 12;
 const RESIZE_TIMER_ID: usize = 0x5152;
 const RESIZE_DEBOUNCE_MS: u32 = 200;
 
@@ -182,12 +184,13 @@ fn compute_view_rects(
     }
 }
 
-/// 单个远端应用窗口句柄（线程安全提交新帧与光标形状）。
+/// 单个远端应用窗口句柄（线程安全提交新帧、光标形状与实时性能看板标题信息）。
 pub struct RemoteWin32Window {
     hwnd_raw: Arc<Mutex<usize>>,
     latest_frame: Arc<Mutex<Option<DecodedBgraFrame>>>,
     cursor_code: Arc<AtomicU8>,
     view_scale_mode: Arc<AtomicU8>,
+    hud_suffix: Arc<Mutex<String>>,
     closed: Arc<AtomicBool>,
     ui_thread: Option<JoinHandle<()>>,
 }
@@ -206,12 +209,14 @@ impl RemoteWin32Window {
         let latest_frame = Arc::new(Mutex::new(None));
         let cursor_code = Arc::new(AtomicU8::new(0));
         let view_scale_mode = Arc::new(AtomicU8::new(initial_scale_mode.as_u8()));
+        let hud_suffix = Arc::new(Mutex::new(String::new()));
         let closed = Arc::new(AtomicBool::new(false));
 
         let t_hwnd = Arc::clone(&hwnd_raw);
         let t_frame = Arc::clone(&latest_frame);
         let t_cursor = Arc::clone(&cursor_code);
         let t_scale = Arc::clone(&view_scale_mode);
+        let t_hud = Arc::clone(&hud_suffix);
         let t_closed = Arc::clone(&closed);
 
         let ui_thread = thread::Builder::new()
@@ -226,6 +231,7 @@ impl RemoteWin32Window {
                     t_frame,
                     t_cursor,
                     t_scale,
+                    t_hud,
                     t_closed,
                     vk_to_hid,
                     on_event,
@@ -249,9 +255,35 @@ impl RemoteWin32Window {
             latest_frame,
             cursor_code,
             view_scale_mode,
+            hud_suffix,
             closed,
             ui_thread: Some(ui_thread),
         })
+    }
+
+    /// 零开销刷新远端窗口实时性能看板状态（空字符串代表隐藏 HUD，仅显示原始窗口名）。
+    pub fn set_stats_hud(&self, suffix: &str) {
+        if self.closed.load(Ordering::Relaxed) {
+            return;
+        }
+        {
+            let mut g = self.hud_suffix.lock().unwrap_or_else(|e| e.into_inner());
+            if g.as_str() == suffix {
+                return;
+            }
+            *g = suffix.to_string();
+        }
+        let raw = *self.hwnd_raw.lock().unwrap_or_else(|e| e.into_inner());
+        if raw != 0 {
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(raw as *mut c_void)),
+                    WM_NN_UPDATE_HUD,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        }
     }
 
     pub fn set_view_scale_mode(&self, mode: WinViewScaleMode) {
@@ -598,9 +630,11 @@ impl D3dPresenter {
 
 struct WindowState {
     window_epoch: u64,
+    base_title: String,
     latest_frame: Arc<Mutex<Option<DecodedBgraFrame>>>,
     cursor_code: Arc<AtomicU8>,
     view_scale_mode: Arc<AtomicU8>,
+    hud_suffix: Arc<Mutex<String>>,
     vk_to_hid: VkToHidFn,
     on_event: WindowEventCallback,
     presenter: Option<D3dPresenter>,
@@ -627,6 +661,7 @@ fn run_remote_window_loop(
     latest_frame: Arc<Mutex<Option<DecodedBgraFrame>>>,
     cursor_code: Arc<AtomicU8>,
     view_scale_mode: Arc<AtomicU8>,
+    hud_suffix: Arc<Mutex<String>>,
     closed: Arc<AtomicBool>,
     vk_to_hid: VkToHidFn,
     on_event: WindowEventCallback,
@@ -650,9 +685,11 @@ fn run_remote_window_loop(
 
         let state = Box::new(WindowState {
             window_epoch,
+            base_title: title.clone(),
             latest_frame,
             cursor_code,
             view_scale_mode,
+            hud_suffix,
             vk_to_hid,
             on_event: Arc::clone(&on_event),
             presenter: None,
@@ -753,6 +790,21 @@ unsafe extern "system" fn remote_wnd_proc(
     let state = &mut *(ptr_val as *mut WindowState);
 
     match msg {
+        WM_NN_UPDATE_HUD => {
+            let suffix = state
+                .hud_suffix
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let full = if suffix.is_empty() {
+                state.base_title.clone()
+            } else {
+                format!("{}  —  {suffix}", state.base_title)
+            };
+            let wide = to_wide_z(&full);
+            let _ = SetWindowTextW(hwnd, PCWSTR(wide.as_ptr()));
+            LRESULT(0)
+        }
         WM_NN_NEW_FRAME => {
             let frame_opt = state
                 .latest_frame
@@ -960,6 +1012,16 @@ unsafe extern "system" fn remote_wnd_proc(
         }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             let vk = wparam.0 as u16;
+            // Ctrl + Shift + O：本地切换 Parsec 风格实时性能看板（紧凑 / 详细 / 隐藏），不转发至远端电脑
+            if vk == 0x4F
+                && GetKeyState(VK_CONTROL.0 as i32) < 0
+                && GetKeyState(VK_SHIFT.0 as i32) < 0
+            {
+                (state.on_event)(RemoteWindowEvent::CycleStatsOverlayMode {
+                    window_epoch: state.window_epoch,
+                });
+                return LRESULT(0);
+            }
             let extended = ((lparam.0 >> 24) & 1) != 0;
             if let Some(hid) = (state.vk_to_hid)(vk, extended) {
                 (state.on_event)(RemoteWindowEvent::Input {

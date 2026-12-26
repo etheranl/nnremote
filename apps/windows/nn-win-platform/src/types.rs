@@ -21,6 +21,91 @@ pub enum WinViewScaleMode {
     Original,
 }
 
+/// Parsec 风格主控端性能看板显示模式（隐藏 / 紧凑 / 详细）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum WinStatsOverlayMode {
+    Off,
+    #[default]
+    Compact,
+    Detailed,
+}
+
+impl WinStatsOverlayMode {
+    pub fn as_u8(self) -> u8 {
+        match self {
+            Self::Off => 0,
+            Self::Compact => 1,
+            Self::Detailed => 2,
+        }
+    }
+
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::Off,
+            2 => Self::Detailed,
+            _ => Self::Compact,
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Compact => Self::Detailed,
+            Self::Detailed => Self::Off,
+            Self::Off => Self::Compact,
+        }
+    }
+}
+
+/// 性能看板锚定方位（默认顶部居中，对标 Parsec）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum WinStatsOverlayPosition {
+    TopLeft,
+    #[default]
+    TopCenter,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+/// 自动更新巡检频率。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum WinUpdateFrequency {
+    Startup,
+    #[default]
+    Daily,
+    Weekly,
+    Manual,
+}
+
+impl WinUpdateFrequency {
+    pub fn interval_secs(self) -> Option<u64> {
+        match self {
+            Self::Startup => Some(0),
+            Self::Daily => Some(86_400),
+            Self::Weekly => Some(86_400 * 7),
+            Self::Manual => None,
+        }
+    }
+
+    pub fn to_index(self) -> usize {
+        match self {
+            Self::Startup => 0,
+            Self::Daily => 1,
+            Self::Weekly => 2,
+            Self::Manual => 3,
+        }
+    }
+
+    pub fn from_index(idx: usize) -> Self {
+        match idx {
+            0 => Self::Startup,
+            2 => Self::Weekly,
+            3 => Self::Manual,
+            _ => Self::Daily,
+        }
+    }
+}
+
 impl WinViewScaleMode {
     pub fn as_u8(self) -> u8 {
         match self {
@@ -180,6 +265,9 @@ pub enum RemoteWindowEvent {
         window_epoch: u64,
         paths: Vec<String>,
     },
+    CycleStatsOverlayMode {
+        window_epoch: u64,
+    },
 }
 
 /// Windows 原生控制中心界面发向后台引擎的操作命令。
@@ -248,6 +336,27 @@ pub enum UiCommand {
         max_bitrate_mbps: u32,
         show_remote_cursor: bool,
     },
+    DisconnectHostSession {
+        session_id: u64,
+    },
+    SetStatsOverlayPrefs {
+        mode: WinStatsOverlayMode,
+        position: WinStatsOverlayPosition,
+        opacity_pct: u8,
+    },
+    SetAutoUpdatePrefs {
+        auto_check: bool,
+        frequency: WinUpdateFrequency,
+        auto_download: bool,
+        custom_mirror: String,
+    },
+    CheckUpdates {
+        user_initiated: bool,
+    },
+    DownloadAndInstallUpdate,
+    SkipUpdateVersion {
+        version: String,
+    },
     Shutdown,
 }
 
@@ -283,6 +392,56 @@ pub struct RemoteWindowView {
     pub protected_content: bool,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct WinActiveSessionView {
+    pub session_id: u64,
+    pub peer_id: String,
+    pub client_label: String,
+    pub read_only: bool,
+    pub remote_addr: String,
+    pub is_relay: bool,
+    pub rtt_ms: f32,
+    pub tx_bps: u64,
+    pub rx_bps: u64,
+    pub active_streams: u32,
+    pub connected_at_unix_s: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct WinControllerStatsView {
+    pub is_relay: bool,
+    pub remote_addr: String,
+    pub rtt_ms: f32,
+    pub rx_bps: u64,
+    pub tx_bps: u64,
+    pub loss_pct: f32,
+    pub bbr_bandwidth_bps: Option<u64>,
+    pub fps: f32,
+    pub width: u16,
+    pub height: u16,
+    pub codec_name: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct WinUpdateStatusView {
+    pub checking: bool,
+    pub update_available: bool,
+    pub latest_version: String,
+    pub release_notes: String,
+    pub html_url: String,
+    pub download_url: String,
+    pub download_filename: String,
+    pub download_size: u64,
+    pub sha256: Option<String>,
+    pub sha256sums_url: Option<String>,
+    pub downloading: bool,
+    pub download_progress_pct: u8,
+    pub verifying: bool,
+    pub verified_local_path: Option<String>,
+    pub sha256_verified: bool,
+    pub status_message: String,
+}
+
 /// 引擎推送给控制中心界面的状态快照。
 #[derive(Debug, Clone, Default)]
 pub struct UiSnapshot {
@@ -293,6 +452,7 @@ pub struct UiSnapshot {
     pub host_portmapper_enabled: bool,
     pub current_ticket: String,
     pub authorized_controllers: Vec<AuthorizedControllerView>,
+    pub active_host_sessions: Vec<WinActiveSessionView>,
     pub controller_connected: bool,
     pub reconnecting: bool,
     pub audio_enabled: bool,
@@ -300,6 +460,16 @@ pub struct UiSnapshot {
     pub auto_start_host: bool,
     pub path_badge: String,
     pub ctrl_nat_diag_code: String,
+    pub controller_stats: WinControllerStatsView,
+    pub stats_overlay_mode: WinStatsOverlayMode,
+    pub stats_overlay_position: WinStatsOverlayPosition,
+    pub stats_overlay_opacity_pct: u8,
+    pub auto_check_updates: bool,
+    pub update_frequency: WinUpdateFrequency,
+    pub auto_download_updates: bool,
+    pub custom_update_mirror: String,
+    pub skipped_update_version: String,
+    pub update_status: WinUpdateStatusView,
     pub known_hosts: Vec<KnownHostView>,
     pub remote_windows: Vec<RemoteWindowView>,
     pub remote_display_scale: WinDisplayScaleView,

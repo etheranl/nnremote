@@ -6,10 +6,10 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use iroh::EndpointAddr;
 use nn_core::audio::{read_audio_packet, AudioPacket};
@@ -20,16 +20,19 @@ use nn_core::media::{
 };
 use nn_core::proto::{read_control_msg, read_stream_kind, CodecCapabilities, ControlMsg, InputAction, StreamKind};
 use nn_core::{
-    handle_host_connection, keymap, run_fec_datagram_receiver, ControllerSession, DeviceIdentity,
-    DisplayMode, DisplayModesInfo, DisplayScaleInfo, FastInputSender, HostHooks, HostState,
-    LogicalRect, NetworkPolicy, NnEndpoint, NnError, PairingTicket, PermissionMask, ShareScope,
-    StreamPreferences, SystemCursorShape, TrustStore, WindowNode,
+    handle_host_connection, keymap, parse_release_json_for_platform, parse_sha256sums_for_file,
+    run_fec_datagram_receiver, update_check_urls_with_custom, verify_file_sha256,
+    ControllerSession, DeviceIdentity, DisplayMode, DisplayModesInfo, DisplayScaleInfo,
+    FastInputSender, HostHooks, HostState, LogicalRect, NetworkPolicy, NnEndpoint, NnError,
+    PairingTicket, PermissionMask, ShareScope, StreamPreferences, SystemCursorShape, TrustStore,
+    UpdateCheckResult, WindowNode,
 };
 use nn_win_platform::{
     AuthorizedControllerView, CursorKind, EncodedPacket, KnownHostView, RemoteInputPacket,
-    RemoteWindowEvent, RemoteWindowView, UiCommand, UiSnapshot, WinAppConfig, WinCodecKind,
-    WinDisplayMode, WinDisplayModesView, WinDisplayScaleView, WinHwKey, WinPolicyKind, WinRect,
-    WinResolutionMode, WinViewScaleMode, WinWindowInfo,
+    RemoteWindowEvent, RemoteWindowView, UiCommand, UiSnapshot, WinActiveSessionView,
+    WinAppConfig, WinCodecKind, WinControllerStatsView, WinDisplayMode, WinDisplayModesView,
+    WinDisplayScaleView, WinHwKey, WinPolicyKind, WinRect, WinResolutionMode, WinStatsOverlayMode,
+    WinUpdateStatusView, WinViewScaleMode, WinWindowInfo,
 };
 use tokio::sync::{mpsc, Mutex};
 use tokio::task::JoinHandle;
@@ -89,6 +92,20 @@ pub trait PlatformDriver: Send + Sync + 'static {
         (1920, 1080)
     }
     fn set_remote_view_scale_mode(&self, _mode: WinViewScaleMode) {}
+    fn set_remote_stats_hud(&self, _suffix: &str) {}
+    fn http_get_text(&self, _url: &str) -> Result<String, String> {
+        Err("当前驱动未实现 HTTPS 获取".into())
+    }
+    fn http_download_file(
+        &self,
+        _url: &str,
+        _dest: &Path,
+        _on_progress: Arc<dyn Fn(u64, u64) + Send + Sync>,
+    ) -> Result<u64, String> {
+        Err("当前驱动未实现 HTTPS 下载".into())
+    }
+    fn launch_installer(&self, _path: &Path) {}
+    fn open_url(&self, _url: &str) {}
     fn inject_host_input(&self, target_rect: WinRect, target_hwnd: Option<u64>, action: &InputAction);
     fn release_host_keys(&self, keys: &[WinHwKey]);
 
@@ -130,7 +147,71 @@ struct ActiveHost {
     endpoint: NnEndpoint,
     state: Arc<Mutex<HostState>>,
     accept_task: JoinHandle<()>,
+    monitor_task: JoinHandle<()>,
     targets: Arc<StdMutex<HashMap<u64, HostTargetRecord>>>,
+}
+
+#[derive(Debug)]
+struct VideoRxMetrics {
+    frames_in_window: u32,
+    bytes_in_window: u64,
+    window_start: Instant,
+    last_fps: f32,
+    last_video_bps: u64,
+    last_width: u16,
+    last_height: u16,
+    last_codec: &'static str,
+}
+
+impl Default for VideoRxMetrics {
+    fn default() -> Self {
+        Self {
+            frames_in_window: 0,
+            bytes_in_window: 0,
+            window_start: Instant::now(),
+            last_fps: 0.0,
+            last_video_bps: 0,
+            last_width: 0,
+            last_height: 0,
+            last_codec: "H.264",
+        }
+    }
+}
+
+impl VideoRxMetrics {
+    fn record(&mut self, au: &EncodedAccessUnit) {
+        self.frames_in_window += 1;
+        self.bytes_in_window = self.bytes_in_window.saturating_add(au.payload.len() as u64);
+        if au.visible_width > 0 {
+            self.last_width = au.visible_width;
+        }
+        if au.visible_height > 0 {
+            self.last_height = au.visible_height;
+        }
+        self.last_codec = match au.codec {
+            VideoCodec::H264_8Bit => "H.264",
+            VideoCodec::Hevc8BitMain => "HEVC",
+            VideoCodec::Hevc10BitMain10 => "HEVC 10b",
+        };
+    }
+
+    fn sample(&mut self) -> (f32, u64, u16, u16, String) {
+        let elapsed = self.window_start.elapsed().as_secs_f64();
+        if elapsed >= 0.45 {
+            self.last_fps = (self.frames_in_window as f64 / elapsed) as f32;
+            self.last_video_bps = ((self.bytes_in_window as f64) * 8.0 / elapsed) as u64;
+            self.frames_in_window = 0;
+            self.bytes_in_window = 0;
+            self.window_start = Instant::now();
+        }
+        (
+            self.last_fps,
+            self.last_video_bps,
+            self.last_width,
+            self.last_height,
+            self.last_codec.to_string(),
+        )
+    }
 }
 
 struct ActiveController {
@@ -170,6 +251,19 @@ pub enum EngineEvent {
     ControllerDropped,
     ReconnectTick { attempt: u32 },
     PathBadgeUpdated(String),
+    ControllerTelemetryUpdated {
+        badge: String,
+        stats: WinControllerStatsView,
+    },
+    HostActiveSessionsUpdated(Vec<WinActiveSessionView>),
+    UpdateCheckFinished {
+        user_initiated: bool,
+        result: Option<UpdateCheckResult>,
+    },
+    UpdateDownloadProgress(u8),
+    UpdateDownloadFinished {
+        result: Result<(PathBuf, bool), String>,
+    },
     RefreshHostAcl,
 }
 
@@ -439,8 +533,13 @@ impl<D: PlatformDriver> HostHooks for EngineHostHooks<D> {
         self.driver.set_host_stream_prefs(prefs);
     }
 
+    fn on_session_connected(&self, _session: &nn_core::ActiveSessionInfo) {
+        let _ = self.event_tx.send(EngineEvent::RefreshHostAcl);
+    }
+
     fn on_session_disconnected(&self) {
         self.driver.restore_host_displays();
+        let _ = self.event_tx.send(EngineEvent::RefreshHostAcl);
     }
 }
 
@@ -551,6 +650,14 @@ impl<D: PlatformDriver> AppEngine<D> {
                 target_fps: cfg.target_fps,
                 max_bitrate_mbps: cfg.max_bitrate_mbps,
                 show_remote_cursor: cfg.show_remote_cursor,
+                stats_overlay_mode: cfg.stats_overlay_mode,
+                stats_overlay_position: cfg.stats_overlay_position,
+                stats_overlay_opacity_pct: cfg.stats_overlay_opacity_pct,
+                auto_check_updates: cfg.auto_check_updates,
+                update_frequency: cfg.update_frequency,
+                auto_download_updates: cfg.auto_download_updates,
+                custom_update_mirror: cfg.custom_update_mirror.clone(),
+                skipped_update_version: cfg.skipped_update_version.clone(),
                 status_text: "就绪".into(),
                 ..Default::default()
             },
@@ -591,7 +698,7 @@ impl<D: PlatformDriver> AppEngine<D> {
 
     async fn reload_authorized_controllers(&mut self) {
         if let Some(ref h) = self.host {
-            let guard = h.state.lock().await;
+            let mut guard = h.state.lock().await;
             self.snapshot.authorized_controllers = guard
                 .trust
                 .authorized_controllers()
@@ -601,8 +708,14 @@ impl<D: PlatformDriver> AppEngine<D> {
                     revoked: c.revoked,
                 })
                 .collect();
+            self.snapshot.active_host_sessions = guard
+                .active_sessions_snapshot()
+                .into_iter()
+                .map(to_win_active_session_view)
+                .collect();
         } else {
             self.snapshot.authorized_controllers.clear();
+            self.snapshot.active_host_sessions.clear();
         }
     }
 
@@ -792,6 +905,54 @@ impl<D: PlatformDriver> AppEngine<D> {
                     }
                     self.emit_snapshot();
                 }
+                UiCommand::DisconnectHostSession { session_id } => {
+                    self.disconnect_host_session(session_id).await;
+                }
+                UiCommand::SetStatsOverlayPrefs {
+                    mode,
+                    position,
+                    opacity_pct,
+                } => {
+                    self.config.stats_overlay_mode = mode;
+                    self.config.stats_overlay_position = position;
+                    self.config.stats_overlay_opacity_pct = opacity_pct.clamp(35, 95);
+                    self.config.save(&self.data_root);
+                    self.snapshot.stats_overlay_mode = mode;
+                    self.snapshot.stats_overlay_position = position;
+                    self.snapshot.stats_overlay_opacity_pct = self.config.stats_overlay_opacity_pct;
+                    self.push_hud_to_open_windows();
+                    self.emit_snapshot();
+                }
+                UiCommand::SetAutoUpdatePrefs {
+                    auto_check,
+                    frequency,
+                    auto_download,
+                    custom_mirror,
+                } => {
+                    self.config.auto_check_updates = auto_check;
+                    self.config.update_frequency = frequency;
+                    self.config.auto_download_updates = auto_download;
+                    self.config.custom_update_mirror = custom_mirror.trim().to_string();
+                    self.config.save(&self.data_root);
+                    self.snapshot.auto_check_updates = auto_check;
+                    self.snapshot.update_frequency = frequency;
+                    self.snapshot.auto_download_updates = auto_download;
+                    self.snapshot.custom_update_mirror = self.config.custom_update_mirror.clone();
+                    self.emit_snapshot();
+                }
+                UiCommand::CheckUpdates { user_initiated } => {
+                    self.spawn_update_check(user_initiated);
+                }
+                UiCommand::DownloadAndInstallUpdate => {
+                    self.spawn_update_download_and_install();
+                }
+                UiCommand::SkipUpdateVersion { version } => {
+                    self.config.skipped_update_version = version.clone();
+                    self.config.save(&self.data_root);
+                    self.snapshot.skipped_update_version = version;
+                    self.snapshot.update_status.update_available = false;
+                    self.emit_snapshot();
+                }
                 UiCommand::Shutdown => {
                     self.disconnect_controller().await;
                     self.stop_host().await;
@@ -845,6 +1006,36 @@ impl<D: PlatformDriver> AppEngine<D> {
                     self.snapshot.ctrl_nat_diag_code = diag.diag_code;
                 }
                 self.emit_snapshot();
+            }
+            EngineEvent::ControllerTelemetryUpdated { badge, stats } => {
+                self.snapshot.path_badge = badge;
+                self.snapshot.controller_stats = stats;
+                if let Some(ref c) = self.controller {
+                    let paths = c.session.lock().await.paths();
+                    let diag = c.endpoint.nat_diagnostics(Some(&paths));
+                    self.snapshot.ctrl_nat_diag_code = diag.diag_code;
+                }
+                self.push_hud_to_open_windows();
+                self.emit_snapshot();
+            }
+            EngineEvent::HostActiveSessionsUpdated(sessions) => {
+                self.snapshot.active_host_sessions = sessions;
+                self.emit_snapshot();
+            }
+            EngineEvent::UpdateCheckFinished {
+                user_initiated,
+                result,
+            } => {
+                self.handle_update_check_finished(user_initiated, result);
+            }
+            EngineEvent::UpdateDownloadProgress(pct) => {
+                self.snapshot.update_status.downloading = true;
+                self.snapshot.update_status.download_progress_pct = pct;
+                self.snapshot.update_status.status_message = format!("下载更新中… {pct}%");
+                self.emit_snapshot();
+            }
+            EngineEvent::UpdateDownloadFinished { result } => {
+                self.handle_update_download_finished(result);
             }
             EngineEvent::RefreshHostAcl => {
                 self.reload_authorized_controllers().await;
@@ -973,6 +1164,23 @@ impl<D: PlatformDriver> AppEngine<D> {
             }
         }));
 
+        let st_mon = Arc::clone(&state);
+        let mon_tx = self.event_tx.clone();
+        let monitor_task = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(1));
+            loop {
+                ticker.tick().await;
+                let sessions: Vec<WinActiveSessionView> = st_mon
+                    .lock()
+                    .await
+                    .active_sessions_snapshot()
+                    .into_iter()
+                    .map(to_win_active_session_view)
+                    .collect();
+                let _ = mon_tx.send(EngineEvent::HostActiveSessionsUpdated(sessions));
+            }
+        });
+
         self.snapshot.host_running = true;
         self.snapshot.host_endpoint_id = endpoint.id().to_string();
         self.snapshot.current_ticket = ticket_str;
@@ -986,6 +1194,7 @@ impl<D: PlatformDriver> AppEngine<D> {
             endpoint,
             state,
             accept_task,
+            monitor_task,
             targets,
         });
         self.reload_authorized_controllers().await;
@@ -999,6 +1208,7 @@ impl<D: PlatformDriver> AppEngine<D> {
         self.driver.stop_all_captures();
         self.driver.restore_host_displays();
         if let Some(h) = self.host.take() {
+            h.monitor_task.abort();
             h.accept_task.abort();
             h.targets.lock().unwrap_or_else(|e| e.into_inner()).clear();
             h.endpoint.close().await;
@@ -1006,7 +1216,249 @@ impl<D: PlatformDriver> AppEngine<D> {
         self.snapshot.host_running = false;
         self.snapshot.current_ticket.clear();
         self.snapshot.authorized_controllers.clear();
+        self.snapshot.active_host_sessions.clear();
         self.snapshot.status_text = "Host 已停止".into();
+        self.emit_snapshot();
+    }
+
+    async fn disconnect_host_session(&mut self, session_id: u64) {
+        let Some(ref h) = self.host else {
+            return;
+        };
+        let kicked = {
+            let mut guard = h.state.lock().await;
+            let ok = guard.disconnect_session(session_id);
+            self.snapshot.active_host_sessions = guard
+                .active_sessions_snapshot()
+                .into_iter()
+                .map(to_win_active_session_view)
+                .collect();
+            ok
+        };
+        if kicked {
+            self.snapshot.status_text = "已断开远端连入会话".into();
+            self.emit_snapshot();
+        }
+    }
+
+    fn push_hud_to_open_windows(&self) {
+        let suffix = format_stats_hud_suffix(
+            self.config.stats_overlay_mode,
+            &self.snapshot.controller_stats,
+        );
+        self.driver.set_remote_stats_hud(&suffix);
+    }
+
+    fn spawn_update_check(&mut self, user_initiated: bool) {
+        if self.snapshot.update_status.checking || self.snapshot.update_status.downloading {
+            return;
+        }
+        if !user_initiated {
+            if !self.config.auto_check_updates {
+                return;
+            }
+            let Some(iv) = self.config.update_frequency.interval_secs() else {
+                return;
+            };
+            let now = unix_now_secs();
+            if iv > 0 && now.saturating_sub(self.config.last_update_check_unix_s) < iv {
+                return;
+            }
+        }
+        self.snapshot.update_status.checking = true;
+        self.snapshot.update_status.status_message = "正在检查更新…".into();
+        self.emit_snapshot();
+
+        let driver = Arc::clone(&self.driver);
+        let tx = self.event_tx.clone();
+        let mirror = self.config.custom_update_mirror.trim().to_string();
+        let mirror_opt = if mirror.is_empty() { None } else { Some(mirror) };
+        let urls = update_check_urls_with_custom(mirror_opt.as_deref());
+        let cur_ver = env!("CARGO_PKG_VERSION").to_string();
+
+        tokio::task::spawn_blocking(move || {
+            let mut parsed = None;
+            for url in urls {
+                if let Ok(body) = driver.http_get_text(&url) {
+                    if let Some(info) = parse_release_json_for_platform(
+                        &cur_ver,
+                        &body,
+                        "windows-x64-setup",
+                        mirror_opt.as_deref(),
+                    ) {
+                        parsed = Some(info);
+                        break;
+                    }
+                }
+            }
+            let _ = tx.send(EngineEvent::UpdateCheckFinished {
+                user_initiated,
+                result: parsed,
+            });
+        });
+    }
+
+    fn handle_update_check_finished(
+        &mut self,
+        user_initiated: bool,
+        result: Option<UpdateCheckResult>,
+    ) {
+        self.snapshot.update_status.checking = false;
+        let Some(info) = result else {
+            if user_initiated {
+                self.snapshot.update_status.status_message = "检查更新失败".into();
+                self.snapshot.status_text = "检查更新失败，请检查网络或镜像源设置".into();
+            } else {
+                self.snapshot.update_status.status_message.clear();
+            }
+            self.emit_snapshot();
+            return;
+        };
+
+        self.config.last_update_check_unix_s = unix_now_secs();
+        self.config.save(&self.data_root);
+
+        if !info.update_available {
+            self.snapshot.update_status = WinUpdateStatusView {
+                status_message: format!("已是最新版本 (v{})", info.current_version),
+                ..Default::default()
+            };
+            if user_initiated {
+                self.snapshot.status_text = self.snapshot.update_status.status_message.clone();
+            }
+            self.emit_snapshot();
+            return;
+        }
+
+        if !user_initiated && self.config.skipped_update_version == info.latest_version {
+            self.snapshot.update_status.status_message.clear();
+            self.emit_snapshot();
+            return;
+        }
+
+        self.snapshot.update_status = WinUpdateStatusView {
+            checking: false,
+            update_available: true,
+            latest_version: info.latest_version.clone(),
+            release_notes: info.release_notes,
+            html_url: info.html_url,
+            download_url: info.download_url.unwrap_or_default(),
+            download_filename: info
+                .download_filename
+                .unwrap_or_else(|| format!("NNRemote-v{}-windows-x64-setup.exe", info.latest_version)),
+            download_size: info.download_size.unwrap_or(0),
+            sha256: info.sha256,
+            sha256sums_url: info.sha256sums_url,
+            downloading: false,
+            download_progress_pct: 0,
+            verifying: false,
+            verified_local_path: None,
+            sha256_verified: false,
+            status_message: format!("发现新版本 v{}", info.latest_version),
+        };
+        self.snapshot.status_text = format!("发现新版本 v{}，可点击顶部按钮一键下载校验安装", info.latest_version);
+        self.emit_snapshot();
+
+        if self.config.auto_download_updates && !self.snapshot.update_status.download_url.is_empty() {
+            self.spawn_update_download_and_install();
+        }
+    }
+
+    fn spawn_update_download_and_install(&mut self) {
+        let upd = self.snapshot.update_status.clone();
+        if !upd.update_available || upd.downloading || upd.verifying {
+            return;
+        }
+        if upd.download_url.is_empty() {
+            if !upd.html_url.is_empty() {
+                self.driver.open_url(&upd.html_url);
+            }
+            return;
+        }
+        self.snapshot.update_status.downloading = true;
+        self.snapshot.update_status.download_progress_pct = 0;
+        self.snapshot.update_status.status_message = "正在下载更新…".into();
+        self.emit_snapshot();
+
+        let driver = Arc::clone(&self.driver);
+        let tx = self.event_tx.clone();
+        let dest = default_downloads_dir()
+            .join("Updates")
+            .join(&upd.download_filename);
+        let expected_size = upd.download_size;
+
+        tokio::task::spawn_blocking(move || {
+            let last_pct = Arc::new(AtomicU64::new(0));
+            let tx_prog = tx.clone();
+            let lp = Arc::clone(&last_pct);
+            let dl_res = driver.http_download_file(
+                &upd.download_url,
+                &dest,
+                Arc::new(move |done, total| {
+                    let denom = if total > 0 { total } else { expected_size };
+                    if let Some(raw_pct) = done.saturating_mul(100).checked_div(denom) {
+                        let pct = raw_pct.min(100);
+                        let prev = lp.swap(pct, Ordering::AcqRel);
+                        if pct != prev {
+                            let _ = tx_prog.send(EngineEvent::UpdateDownloadProgress(pct as u8));
+                        }
+                    }
+                }),
+            );
+            let outcome = match dl_res {
+                Err(e) => Err(format!("下载失败: {e}")),
+                Ok(_) => {
+                    let mut expected_sha = upd.sha256.clone();
+                    if expected_sha.is_none() {
+                        if let Some(ref sums_url) = upd.sha256sums_url {
+                            if let Ok(sums_txt) = driver.http_get_text(sums_url) {
+                                expected_sha =
+                                    parse_sha256sums_for_file(&sums_txt, &upd.download_filename);
+                            }
+                        }
+                    }
+                    if let Some(expected) = expected_sha {
+                        match verify_file_sha256(&dest, &expected) {
+                            Ok(true) => Ok((dest, true)),
+                            Ok(false) => {
+                                let _ = std::fs::remove_file(&dest);
+                                Err("SHA-256 校验失败，已自动删除不安全安装包！".into())
+                            }
+                            Err(e) => {
+                                let _ = std::fs::remove_file(&dest);
+                                Err(format!("校验文件失败: {e}"))
+                            }
+                        }
+                    } else {
+                        Ok((dest, false))
+                    }
+                }
+            };
+            let _ = tx.send(EngineEvent::UpdateDownloadFinished { result: outcome });
+        });
+    }
+
+    fn handle_update_download_finished(&mut self, result: Result<(PathBuf, bool), String>) {
+        self.snapshot.update_status.downloading = false;
+        self.snapshot.update_status.verifying = false;
+        match result {
+            Ok((path, verified)) => {
+                self.snapshot.update_status.verified_local_path =
+                    Some(path.to_string_lossy().to_string());
+                self.snapshot.update_status.sha256_verified = verified;
+                self.snapshot.update_status.status_message = if verified {
+                    "SHA-256 校验通过，正在启动安装程序…".into()
+                } else {
+                    "下载完成，正在启动安装程序…".into()
+                };
+                self.snapshot.status_text = self.snapshot.update_status.status_message.clone();
+                self.driver.launch_installer(&path);
+            }
+            Err(msg) => {
+                self.snapshot.update_status.status_message = msg.clone();
+                self.snapshot.status_text = msg;
+            }
+        }
         self.emit_snapshot();
     }
 
@@ -1256,10 +1708,12 @@ impl<D: PlatformDriver> AppEngine<D> {
 
         let conn = session.conn.clone();
         let session_arc = Arc::new(Mutex::new(session));
+        let video_metrics = Arc::new(StdMutex::new(VideoRxMetrics::default()));
 
         // 后台单向流 + 弱网 FEC Datagram 双路接收循环（共享 VideoReceiverHub 自动幂等去重）
         let rx_driver = Arc::clone(&self.driver);
         let rx_session = Arc::clone(&session_arc);
+        let rx_metrics = Arc::clone(&video_metrics);
         let rx_tx = self.event_tx.clone();
         let rx_task = tokio::spawn(async move {
             let hub = Arc::new(Mutex::new(VideoReceiverHub::default()));
@@ -1267,11 +1721,13 @@ impl<D: PlatformDriver> AppEngine<D> {
             let hub_uni = Arc::clone(&hub);
             let drv_uni = Arc::clone(&rx_driver);
             let sess_uni = Arc::clone(&rx_session);
+            let met_uni = Arc::clone(&rx_metrics);
             let uni_loop = async move {
                 while let Ok(mut uni) = conn_uni.accept_uni().await {
                     let h = Arc::clone(&hub_uni);
                     let drv = Arc::clone(&drv_uni);
                     let sess = Arc::clone(&sess_uni);
+                    let met = Arc::clone(&met_uni);
                     let tx = rx_tx.clone();
                     tokio::spawn(async move {
                         let Ok(kind) = read_stream_kind(&mut uni).await else {
@@ -1284,12 +1740,15 @@ impl<D: PlatformDriver> AppEngine<D> {
                                 };
                                 while let Ok(Some(au)) = read_video_frame(&mut uni, &seg_hdr).await {
                                     let accepted = h.lock().await.accept_for_decode(&au);
-                                    if accepted && !drv.push_encoded_video_to_window(&au) {
-                                        let _ = sess
-                                            .lock()
-                                            .await
-                                            .request_keyframe(au.window_epoch, false)
-                                            .await;
+                                    if accepted {
+                                        met.lock().unwrap_or_else(|e| e.into_inner()).record(&au);
+                                        if !drv.push_encoded_video_to_window(&au) {
+                                            let _ = sess
+                                                .lock()
+                                                .await
+                                                .request_keyframe(au.window_epoch, false)
+                                                .await;
+                                        }
                                     }
                                 }
                             }
@@ -1338,7 +1797,12 @@ impl<D: PlatformDriver> AppEngine<D> {
                 }
             };
 
+            let fec_metrics = Arc::clone(&rx_metrics);
             let fec_loop = run_fec_datagram_receiver(conn, hub, move |au| {
+                fec_metrics
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .record(&au);
                 let _ = rx_driver.push_encoded_video_to_window(&au);
             });
 
@@ -1348,13 +1812,16 @@ impl<D: PlatformDriver> AppEngine<D> {
             }
         });
 
-        // 2 秒心跳：刷新 P2P/Relay 路径与 RTT、续租 30 秒 InputLease，断链即触发自动重连
+        // 1 秒实时遥测 + 每 2 秒续租 30 秒 InputLease，刷新网速/RTT/丢包/FPS 与 Parsec 风格 HUD
         let tel_session = Arc::clone(&session_arc);
+        let tel_metrics = Arc::clone(&video_metrics);
         let tel_tx = self.event_tx.clone();
         let telemetry_task = tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(Duration::from_secs(2));
+            let mut ticker = tokio::time::interval(Duration::from_secs(1));
+            let mut tick_count: u64 = 0;
             loop {
                 ticker.tick().await;
+                tick_count += 1;
                 let mut guard = tel_session.lock().await;
                 if !guard.is_alive() {
                     drop(guard);
@@ -1362,13 +1829,35 @@ impl<D: PlatformDriver> AppEngine<D> {
                     break;
                 }
                 let badge = format_path_badge(&guard.paths());
-                let lease_ok = guard.acquire_input_lease(30_000).await.is_ok();
+                let tel = guard.telemetry_snapshot();
+                let lease_ok = if tick_count % 2 == 1 {
+                    guard.acquire_input_lease(30_000).await.is_ok()
+                } else {
+                    true
+                };
                 drop(guard);
                 if !lease_ok {
                     let _ = tel_tx.send(EngineEvent::ControllerDropped);
                     break;
                 }
-                let _ = tel_tx.send(EngineEvent::PathBadgeUpdated(badge));
+                let (fps, video_bps, width, height, codec_name) = tel_metrics
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .sample();
+                let stats = WinControllerStatsView {
+                    is_relay: tel.is_relay,
+                    remote_addr: tel.remote_addr,
+                    rtt_ms: tel.rtt_ms as f32,
+                    rx_bps: tel.rx_bps.max(video_bps),
+                    tx_bps: tel.tx_bps,
+                    loss_pct: tel.loss_pct,
+                    bbr_bandwidth_bps: tel.bbr_bandwidth_bps,
+                    fps,
+                    width,
+                    height,
+                    codec_name,
+                };
+                let _ = tel_tx.send(EngineEvent::ControllerTelemetryUpdated { badge, stats });
             }
         });
 
@@ -1782,6 +2271,88 @@ impl<D: PlatformDriver> AppEngine<D> {
                     self.send_file_to_remote(&p).await;
                 }
             }
+            RemoteWindowEvent::CycleStatsOverlayMode { .. } => {
+                let next = self.config.stats_overlay_mode.next();
+                self.config.stats_overlay_mode = next;
+                self.config.save(&self.data_root);
+                self.snapshot.stats_overlay_mode = next;
+                self.push_hud_to_open_windows();
+                self.emit_snapshot();
+            }
+        }
+    }
+}
+
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn to_win_active_session_view(s: nn_core::ActiveSessionInfo) -> WinActiveSessionView {
+    WinActiveSessionView {
+        session_id: s.session_id,
+        peer_id: s.peer_id,
+        client_label: s.client_label,
+        read_only: s.read_only,
+        remote_addr: s.remote_addr,
+        is_relay: s.is_relay,
+        rtt_ms: s.rtt_ms as f32,
+        tx_bps: s.tx_bps,
+        rx_bps: s.rx_bps,
+        active_streams: s.active_streams,
+        connected_at_unix_s: s.connected_at_unix_s,
+    }
+}
+
+fn format_bps_hud(bps: u64) -> String {
+    if bps >= 1_000_000 {
+        format!("{:.1} Mbps", (bps as f64) / 1_000_000.0)
+    } else if bps >= 1_000 {
+        format!("{:.0} Kbps", (bps as f64) / 1_000.0)
+    } else {
+        format!("{bps} bps")
+    }
+}
+
+fn format_stats_hud_suffix(mode: WinStatsOverlayMode, s: &WinControllerStatsView) -> String {
+    match mode {
+        WinStatsOverlayMode::Off => String::new(),
+        WinStatsOverlayMode::Compact => {
+            let kind = if s.is_relay { "Relay" } else { "P2P" };
+            let res = if s.width > 0 && s.height > 0 {
+                format!(" · {} {}×{}", s.codec_name, s.width, s.height)
+            } else {
+                String::new()
+            };
+            format!(
+                "{kind} {:.1}ms · {:.0}fps · ↓{}{res}",
+                s.rtt_ms,
+                s.fps,
+                format_bps_hud(s.rx_bps)
+            )
+        }
+        WinStatsOverlayMode::Detailed => {
+            let kind = if s.is_relay { "Relay" } else { "P2P" };
+            let bbr = s
+                .bbr_bandwidth_bps
+                .filter(|&b| b > 0)
+                .map(|b| format!(" · BW {}", format_bps_hud(b)))
+                .unwrap_or_default();
+            let res = if s.width > 0 && s.height > 0 {
+                format!(" · {} {}×{}", s.codec_name, s.width, s.height)
+            } else {
+                String::new()
+            };
+            format!(
+                "{kind} {:.1}ms · ↓{} ↑{} · {:.0}fps · Loss {:.1}%{bbr}{res}",
+                s.rtt_ms,
+                format_bps_hud(s.rx_bps),
+                format_bps_hud(s.tx_bps),
+                s.fps,
+                s.loss_pct
+            )
         }
     }
 }
@@ -1808,6 +2379,10 @@ mod tests {
         host_clipboard: StdMutex<String>,
         ctrl_clipboard: StdMutex<String>,
         active_captures: StdMutex<Vec<u64>>,
+        last_hud_suffix: StdMutex<String>,
+        mock_http_text: StdMutex<HashMap<String, String>>,
+        mock_download_bytes: StdMutex<Vec<u8>>,
+        launched_installers: StdMutex<Vec<PathBuf>>,
     }
 
     impl PlatformDriver for MockDriver {
@@ -1911,6 +2486,37 @@ mod tests {
         fn apply_ctrl_clipboard(&self, text: &str) {
             *self.ctrl_clipboard.lock().unwrap() = text.to_string();
         }
+        fn set_remote_stats_hud(&self, suffix: &str) {
+            *self.last_hud_suffix.lock().unwrap() = suffix.to_string();
+        }
+        fn http_get_text(&self, url: &str) -> Result<String, String> {
+            self.mock_http_text
+                .lock()
+                .unwrap()
+                .get(url)
+                .cloned()
+                .ok_or_else(|| format!("404 {url}"))
+        }
+        fn http_download_file(
+            &self,
+            _url: &str,
+            dest: &Path,
+            on_progress: Arc<dyn Fn(u64, u64) + Send + Sync>,
+        ) -> Result<u64, String> {
+            if let Some(parent) = dest.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let bytes = self.mock_download_bytes.lock().unwrap().clone();
+            std::fs::write(dest, &bytes).map_err(|e| e.to_string())?;
+            on_progress(bytes.len() as u64, bytes.len() as u64);
+            Ok(bytes.len() as u64)
+        }
+        fn launch_installer(&self, path: &Path) {
+            self.launched_installers
+                .lock()
+                .unwrap()
+                .push(path.to_path_buf());
+        }
     }
 
     #[tokio::test]
@@ -1991,6 +2597,204 @@ mod tests {
         assert!(last_snap.lock().unwrap().controller_connected);
 
         // 7. 优雅关闭
+        assert!(!engine.handle_event(EngineEvent::Ui(UiCommand::Shutdown)).await);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn win_engine_host_kick_hud_and_verified_auto_update() {
+        let tmp = std::env::temp_dir().join(format!(
+            "nn-win-upd-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let driver = Arc::new(MockDriver::default());
+        let last_snap = Arc::new(StdMutex::new(UiSnapshot::default()));
+        let snap_ref = Arc::clone(&last_snap);
+
+        let (mut engine, _tx, mut rx) = AppEngine::new(
+            tmp.clone(),
+            Arc::clone(&driver),
+            Arc::new(move |s| {
+                *snap_ref.lock().unwrap() = s;
+            }),
+        );
+
+        // 1. 启动 Host 并连入，验证被控会话列表可见且可一键踢出
+        engine
+            .start_host_with_policy_and_port(NetworkPolicy::LoopbackOnly, 0, false)
+            .await;
+        let ticket = last_snap.lock().unwrap().current_ticket.clone();
+        engine
+            .connect_with_ticket(NetworkPolicy::LoopbackOnly, &ticket)
+            .await;
+
+        let mut found_session_id = None;
+        for _ in 0..20 {
+            while let Ok(ev) = rx.try_recv() {
+                let _ = engine.handle_event(ev).await;
+            }
+            if let Some(s) = last_snap.lock().unwrap().active_host_sessions.first() {
+                found_session_id = Some(s.session_id);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let sid = found_session_id.expect("Host 应能看到活跃连入会话");
+
+        // 2. 切换 Parsec HUD 模式（Compact -> Detailed -> Off -> Compact）
+        engine
+            .handle_event(EngineEvent::RemoteWindow(
+                RemoteWindowEvent::CycleStatsOverlayMode { window_epoch: 1 },
+            ))
+            .await;
+        assert_eq!(
+            last_snap.lock().unwrap().stats_overlay_mode,
+            WinStatsOverlayMode::Detailed
+        );
+        assert!(driver.last_hud_suffix.lock().unwrap().contains("Loss"));
+
+        engine
+            .handle_event(EngineEvent::RemoteWindow(
+                RemoteWindowEvent::CycleStatsOverlayMode { window_epoch: 1 },
+            ))
+            .await;
+        assert_eq!(
+            last_snap.lock().unwrap().stats_overlay_mode,
+            WinStatsOverlayMode::Off
+        );
+        assert!(driver.last_hud_suffix.lock().unwrap().is_empty());
+
+        // 3. 被控端一键断开连入会话
+        engine
+            .handle_event(EngineEvent::Ui(UiCommand::DisconnectHostSession {
+                session_id: sid,
+            }))
+            .await;
+        assert!(last_snap.lock().unwrap().active_host_sessions.is_empty());
+
+        // 4. 自动更新流程：先测试 SHA-256 不匹配时必须删包且严禁拉起安装程序
+        let payload = b"fake-signed-windows-installer-bytes".to_vec();
+        let good_sha = nn_core::sha256_hex(&payload);
+        let bad_sha = "0".repeat(64);
+        *driver.mock_download_bytes.lock().unwrap() = payload.clone();
+
+        let mirror_url = "https://dl.example.com/latest.json";
+        let make_manifest = |sha: &str| {
+            format!(
+                r#"{{
+                    "tag_name": "v9.9.9",
+                    "body": "Auto-update test",
+                    "downloads": {{
+                        "windows_x64_setup": {{
+                            "url": "https://dl.example.com/NNRemote-v9.9.9-windows-x64-setup.exe",
+                            "filename": "NNRemote-v9.9.9-windows-x64-setup.exe",
+                            "size": {},
+                            "sha256": "{sha}"
+                        }}
+                    }}
+                }}"#,
+                payload.len()
+            )
+        };
+
+        engine
+            .handle_event(EngineEvent::Ui(UiCommand::SetAutoUpdatePrefs {
+                auto_check: true,
+                frequency: nn_win_platform::WinUpdateFrequency::Daily,
+                auto_download: false,
+                custom_mirror: mirror_url.into(),
+            }))
+            .await;
+        driver
+            .mock_http_text
+            .lock()
+            .unwrap()
+            .insert(mirror_url.into(), make_manifest(&bad_sha));
+
+        engine
+            .handle_event(EngineEvent::Ui(UiCommand::CheckUpdates {
+                user_initiated: true,
+            }))
+            .await;
+        for _ in 0..30 {
+            while let Ok(ev) = rx.try_recv() {
+                let _ = engine.handle_event(ev).await;
+            }
+            if last_snap.lock().unwrap().update_status.update_available {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(last_snap.lock().unwrap().update_status.update_available);
+
+        engine
+            .handle_event(EngineEvent::Ui(UiCommand::DownloadAndInstallUpdate))
+            .await;
+        for _ in 0..30 {
+            while let Ok(ev) = rx.try_recv() {
+                let _ = engine.handle_event(ev).await;
+            }
+            if !last_snap.lock().unwrap().update_status.downloading {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            driver.launched_installers.lock().unwrap().is_empty(),
+            "SHA-256 不匹配绝不能启动安装程序"
+        );
+        assert!(
+            !default_downloads_dir()
+                .join("Updates")
+                .join("NNRemote-v9.9.9-windows-x64-setup.exe")
+                .exists(),
+            "校验失败的脏安装包必须被删除"
+        );
+
+        // 5. 替换为正确 SHA-256：校验通过后应自动启动已验证安装包
+        driver
+            .mock_http_text
+            .lock()
+            .unwrap()
+            .insert(mirror_url.into(), make_manifest(&good_sha));
+        engine
+            .handle_event(EngineEvent::Ui(UiCommand::CheckUpdates {
+                user_initiated: true,
+            }))
+            .await;
+        for _ in 0..30 {
+            while let Ok(ev) = rx.try_recv() {
+                let _ = engine.handle_event(ev).await;
+            }
+            if last_snap.lock().unwrap().update_status.sha256.as_deref() == Some(good_sha.as_str()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        engine
+            .handle_event(EngineEvent::Ui(UiCommand::DownloadAndInstallUpdate))
+            .await;
+        for _ in 0..30 {
+            while let Ok(ev) = rx.try_recv() {
+                let _ = engine.handle_event(ev).await;
+            }
+            if !driver.launched_installers.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(driver.launched_installers.lock().unwrap().len(), 1);
+        assert!(last_snap.lock().unwrap().update_status.sha256_verified);
+        let _ = std::fs::remove_file(
+            default_downloads_dir()
+                .join("Updates")
+                .join("NNRemote-v9.9.9-windows-x64-setup.exe"),
+        );
+
         assert!(!engine.handle_event(EngineEvent::Ui(UiCommand::Shutdown)).await);
         let _ = std::fs::remove_dir_all(&tmp);
     }

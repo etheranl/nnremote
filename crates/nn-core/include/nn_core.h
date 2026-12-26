@@ -263,6 +263,19 @@ int32_t nn_controller_set_stream_prefs(
     bool show_remote_cursor
 );
 
+/* 被控端实时连入会话管理、主控端 Parsec 风格实时网速/丢包遥测与自动更新平台解析 */
+char *nn_host_active_sessions_json(NnHostHandle *host);
+int32_t nn_host_disconnect_session(NnHostHandle *host, uint64_t session_id);
+char *nn_controller_telemetry_json(NnControllerHandle *ctrl);
+char *nn_update_check_urls_with_custom_json(const char *custom_url_or_null);
+char *nn_parse_release_for_platform_json(
+    const char *current_version,
+    const char *release_json,
+    const char *platform_key,
+    const char *custom_mirror_or_null
+);
+char *nn_extract_sha256_for_file(const char *sums_text, const char *filename);
+
 #ifdef __cplusplus
 }
 #endif

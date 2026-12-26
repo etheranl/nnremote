@@ -16,13 +16,16 @@ public final class VideoToolboxDecoder: @unchecked Sendable {
 
     private let onDecodedFrame: (CVPixelBuffer, UInt64) -> Void
     private let onNeedsKeyFrame: (() -> Void)?
+    private let onDecodeTimingMs: ((Double) -> Void)?
 
     public init(
         onDecodedFrame: @escaping (CVPixelBuffer, UInt64) -> Void,
-        onNeedsKeyFrame: (() -> Void)? = nil
+        onNeedsKeyFrame: (() -> Void)? = nil,
+        onDecodeTimingMs: ((Double) -> Void)? = nil
     ) {
         self.onDecodedFrame = onDecodedFrame
         self.onNeedsKeyFrame = onNeedsKeyFrame
+        self.onDecodeTimingMs = onDecodeTimingMs
     }
 
     deinit {
@@ -158,6 +161,7 @@ public final class VideoToolboxDecoder: @unchecked Sendable {
         guard sbStatus == noErr, let sb = sampleBuffer else { return }
 
         var infoFlags = VTDecodeInfoFlags()
+        let submitNs = DispatchTime.now().uptimeNanoseconds
         let decodeStatus = VTDecompressionSessionDecodeFrame(
             activeSession,
             sampleBuffer: sb,
@@ -171,6 +175,8 @@ public final class VideoToolboxDecoder: @unchecked Sendable {
                 return
             }
             guard status == noErr, let pixelBuffer = imageBuffer else { return }
+            let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds &- submitNs) / 1_000_000.0
+            self.onDecodeTimingMs?(elapsedMs)
             self.onDecodedFrame(pixelBuffer, ptsUs)
         }
 

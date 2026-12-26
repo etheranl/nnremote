@@ -5,7 +5,10 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::types::{WinPolicyKind, WinResolutionMode, WinViewScaleMode};
+use crate::types::{
+    WinPolicyKind, WinResolutionMode, WinStatsOverlayMode, WinStatsOverlayPosition,
+    WinUpdateFrequency, WinViewScaleMode,
+};
 
 fn default_true() -> bool {
     true
@@ -13,6 +16,10 @@ fn default_true() -> bool {
 
 fn default_fps() -> u32 {
     60
+}
+
+fn default_opacity_pct() -> u8 {
+    80
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -38,6 +45,24 @@ pub struct WinAppConfig {
     pub max_bitrate_mbps: u32,
     #[serde(default)]
     pub show_remote_cursor: bool,
+    #[serde(default)]
+    pub stats_overlay_mode: WinStatsOverlayMode,
+    #[serde(default)]
+    pub stats_overlay_position: WinStatsOverlayPosition,
+    #[serde(default = "default_opacity_pct")]
+    pub stats_overlay_opacity_pct: u8,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+    #[serde(default)]
+    pub update_frequency: WinUpdateFrequency,
+    #[serde(default)]
+    pub auto_download_updates: bool,
+    #[serde(default)]
+    pub custom_update_mirror: String,
+    #[serde(default)]
+    pub skipped_update_version: String,
+    #[serde(default)]
+    pub last_update_check_unix_s: u64,
 }
 
 impl Default for WinAppConfig {
@@ -57,6 +82,15 @@ impl Default for WinAppConfig {
             target_fps: 60,
             max_bitrate_mbps: 0,
             show_remote_cursor: false,
+            stats_overlay_mode: WinStatsOverlayMode::Compact,
+            stats_overlay_position: WinStatsOverlayPosition::TopCenter,
+            stats_overlay_opacity_pct: 80,
+            auto_check_updates: true,
+            update_frequency: WinUpdateFrequency::Daily,
+            auto_download_updates: false,
+            custom_update_mirror: String::new(),
+            skipped_update_version: String::new(),
+            last_update_check_unix_s: 0,
         }
     }
 }
@@ -105,6 +139,10 @@ mod tests {
         cfg.relay_url = "https://relay.example.com".into();
         cfg.host_udp_port = 8000;
         cfg.auto_start_host = true;
+        cfg.stats_overlay_mode = WinStatsOverlayMode::Detailed;
+        cfg.stats_overlay_opacity_pct = 65;
+        cfg.auto_download_updates = true;
+        cfg.custom_update_mirror = "https://dl.example.com/latest.json".into();
         cfg.save(&dir);
 
         let reloaded = WinAppConfig::load_or_default(&dir);

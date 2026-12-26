@@ -30,7 +30,10 @@ use crate::transport::{
     handle_host_connection, run_fec_datagram_receiver, ControllerSession, FastInputSender,
     HostHooks, HostState, NnEndpoint,
 };
-use crate::updater::{parse_github_release_json, update_check_urls};
+use crate::updater::{
+    parse_github_release_json, parse_release_json_for_platform, parse_sha256sums_for_file,
+    update_check_urls, update_check_urls_with_custom,
+};
 use crate::window::{CursorShapeUpdate, ShareScope, SystemCursorShape, WindowNode};
 
 pub const NN_POLICY_TAILNET_ONLY: u8 = 1;
@@ -1863,5 +1866,126 @@ pub unsafe extern "C" fn nn_controller_set_stream_prefs(
             Ok(_) => 0,
             Err(_) => -2,
         }
+    })
+}
+
+/// # Safety
+/// `host` 必须为有效指针；返回当前在线连入本机的控制端会话列表 JSON（需 `nn_string_free` 释放）。
+#[no_mangle]
+pub unsafe extern "C" fn nn_host_active_sessions_json(host: *mut NnHostHandle) -> *mut c_char {
+    ffi_guard(ptr::null_mut(), || {
+        let Some(h) = (unsafe { host.as_ref() }) else {
+            return ptr::null_mut();
+        };
+        let sessions = h
+            .rt
+            .block_on(async { h.state.lock().await.active_sessions_snapshot() });
+        serde_json::to_string(&sessions)
+            .map(into_c_string)
+            .unwrap_or(ptr::null_mut())
+    })
+}
+
+/// # Safety
+/// `host` 必须为有效指针；立即断开指定 `session_id` 的在线控制端（不吊销其长期配对信任）。
+#[no_mangle]
+pub unsafe extern "C" fn nn_host_disconnect_session(
+    host: *mut NnHostHandle,
+    session_id: u64,
+) -> i32 {
+    ffi_guard(-99, || {
+        let Some(h) = (unsafe { host.as_ref() }) else {
+            return -1;
+        };
+        let ok = h
+            .rt
+            .block_on(async { h.state.lock().await.disconnect_session(session_id) });
+        if ok { 0 } else { -2 }
+    })
+}
+
+/// # Safety
+/// `ctrl` 必须为有效指针；返回主控端实时网速/延迟/丢包/BBR3 带宽遥测 JSON（需 `nn_string_free` 释放）。
+#[no_mangle]
+pub unsafe extern "C" fn nn_controller_telemetry_json(
+    ctrl: *mut NnControllerHandle,
+) -> *mut c_char {
+    ffi_guard(ptr::null_mut(), || {
+        let Some(c) = (unsafe { ctrl.as_ref() }) else {
+            return ptr::null_mut();
+        };
+        let snap = c
+            .rt
+            .block_on(async { c.session.lock().await.telemetry_snapshot() });
+        serde_json::to_string(&snap)
+            .map(into_c_string)
+            .unwrap_or(ptr::null_mut())
+    })
+}
+
+/// # Safety
+/// `custom_url_or_null` 可为 NULL；返回含自定义镜像优先级的更新检查 URL JSON 数组（需 `nn_string_free` 释放）。
+#[no_mangle]
+pub unsafe extern "C" fn nn_update_check_urls_with_custom_json(
+    custom_url_or_null: *const c_char,
+) -> *mut c_char {
+    ffi_guard(ptr::null_mut(), || {
+        let custom = cstr_to_string(custom_url_or_null);
+        let urls = update_check_urls_with_custom(custom.as_deref());
+        serde_json::to_string(&urls)
+            .map(into_c_string)
+            .unwrap_or(ptr::null_mut())
+    })
+}
+
+/// # Safety
+/// `current_version`、`release_json`、`platform_key` 必须为有效 C 字符串，`custom_mirror_or_null` 可为 NULL。
+#[no_mangle]
+pub unsafe extern "C" fn nn_parse_release_for_platform_json(
+    current_version: *const c_char,
+    release_json: *const c_char,
+    platform_key: *const c_char,
+    custom_mirror_or_null: *const c_char,
+) -> *mut c_char {
+    ffi_guard(ptr::null_mut(), || {
+        let Some(cur) = cstr_to_string(current_version) else {
+            return ptr::null_mut();
+        };
+        let Some(body) = cstr_to_string(release_json) else {
+            return ptr::null_mut();
+        };
+        let platform = cstr_to_string(platform_key).unwrap_or_default();
+        let custom_mirror = cstr_to_string(custom_mirror_or_null);
+        let Some(res) = parse_release_json_for_platform(
+            &cur,
+            &body,
+            &platform,
+            custom_mirror.as_deref(),
+        ) else {
+            return ptr::null_mut();
+        };
+        serde_json::to_string(&res)
+            .map(into_c_string)
+            .unwrap_or(ptr::null_mut())
+    })
+}
+
+/// # Safety
+/// `sums_text` 与 `filename` 必须为有效 C 字符串；返回匹配的 64 位 SHA-256 十六进制字符串或 NULL。
+#[no_mangle]
+pub unsafe extern "C" fn nn_extract_sha256_for_file(
+    sums_text: *const c_char,
+    filename: *const c_char,
+) -> *mut c_char {
+    ffi_guard(ptr::null_mut(), || {
+        let Some(sums) = cstr_to_string(sums_text) else {
+            return ptr::null_mut();
+        };
+        let Some(fname) = cstr_to_string(filename) else {
+            return ptr::null_mut();
+        };
+        parse_sha256sums_for_file(&sums, &fname)
+            .map(into_c_string)
+            .unwrap_or(ptr::null_mut())
     })
 }

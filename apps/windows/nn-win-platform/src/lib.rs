@@ -26,6 +26,8 @@ pub mod input;
 #[cfg(windows)]
 pub mod mf_codec;
 #[cfg(windows)]
+pub mod win_http;
+#[cfg(windows)]
 pub mod window_catalog;
 
 pub use config::WinAppConfig;

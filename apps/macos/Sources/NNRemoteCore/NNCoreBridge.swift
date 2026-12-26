@@ -289,8 +289,13 @@ public final class NNRuntime: @unchecked Sendable {
         return (try? JSONDecoder().decode([NNKnownHostRecord].self, from: Data(json.utf8))) ?? []
     }
 
-    public static func updateCheckUrls() -> [String] {
-        guard let cstr = nn_update_check_urls_json() else {
+    public static func updateCheckUrls(customUrl: String? = nil) -> [String] {
+        let cstr: UnsafeMutablePointer<CChar>? = if let custom = customUrl, !custom.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            custom.withCString { nn_update_check_urls_with_custom_json($0) }
+        } else {
+            nn_update_check_urls_json()
+        }
+        guard let cstr else {
             return ["https://api.github.com/repos/etheranl/nnremote/releases/latest"]
         }
         defer { nn_string_free(cstr) }
@@ -299,10 +304,23 @@ public final class NNRuntime: @unchecked Sendable {
             ?? ["https://api.github.com/repos/etheranl/nnremote/releases/latest"]
     }
 
-    public static func parseGithubRelease(currentVersion: String, releaseJson: String) -> NNUpdateInfo? {
+    public static func parseReleaseForPlatform(
+        currentVersion: String,
+        releaseJson: String,
+        platform: String = "macos-arm64",
+        customMirror: String? = nil
+    ) -> NNUpdateInfo? {
         let cstr: UnsafeMutablePointer<CChar>? = currentVersion.withCString { curPtr in
             releaseJson.withCString { jsonPtr in
-                nn_parse_github_release_json(curPtr, jsonPtr)
+                platform.withCString { platPtr in
+                    if let mirror = customMirror, !mirror.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        return mirror.withCString { mPtr in
+                            nn_parse_release_for_platform_json(curPtr, jsonPtr, platPtr, mPtr)
+                        }
+                    } else {
+                        return nn_parse_release_for_platform_json(curPtr, jsonPtr, platPtr, nil)
+                    }
+                }
             }
         }
         guard let cstr else { return nil }
@@ -310,14 +328,71 @@ public final class NNRuntime: @unchecked Sendable {
         let outJson = String(cString: cstr)
         return try? JSONDecoder().decode(NNUpdateInfo.self, from: Data(outJson.utf8))
     }
+
+    public static func parseGithubRelease(currentVersion: String, releaseJson: String) -> NNUpdateInfo? {
+        parseReleaseForPlatform(currentVersion: currentVersion, releaseJson: releaseJson, platform: "macos-arm64")
+    }
+
+    public static func extractSha256(fromSums sumsText: String, filename: String) -> String? {
+        let cstr: UnsafeMutablePointer<CChar>? = sumsText.withCString { sPtr in
+            filename.withCString { fPtr in
+                nn_extract_sha256_for_file(sPtr, fPtr)
+            }
+        }
+        guard let cstr else { return nil }
+        defer { nn_string_free(cstr) }
+        return String(cString: cstr)
+    }
 }
 
-public struct NNUpdateInfo: Codable, Equatable {
+public struct NNUpdateInfo: Codable, Equatable, Sendable {
     public let current_version: String
     public let latest_version: String
     public let update_available: Bool
     public let html_url: String
     public let summary: String
+    public let release_notes: String?
+    public let published_at: String?
+    public let download_url: String?
+    public let download_filename: String?
+    public let download_size: UInt64?
+    public let sha256: String?
+    public let sha256sums_url: String?
+}
+
+/// 被控端实时连入的控制端会话信息（供被控界面与桌面浮动胶囊实时显示谁正在连入、延迟与上行网速）。
+public struct NNActiveSessionInfo: Codable, Identifiable, Equatable, Sendable {
+    public let session_id: UInt64
+    public let peer_id: String
+    public let client_label: String
+    public let remote_addr: String
+    public let is_relay: Bool
+    public let rtt_ms: Double
+    public let read_only: Bool
+    public let connected_at_unix_s: UInt64
+    public let tx_bytes: UInt64
+    public let rx_bytes: UInt64
+    public let tx_bps: UInt64
+    public let rx_bps: UInt64
+    public let loss_pct: Float
+    public let active_streams: UInt32
+
+    public var id: UInt64 { session_id }
+}
+
+/// 主控端实时链路与吞吐遥测快照（供 Parsec 风格可调节性能看板使用）。
+public struct NNSessionTelemetry: Codable, Equatable, Sendable {
+    public let is_relay: Bool
+    public let remote_addr: String
+    public let rtt_ms: Double
+    public let rx_bps: UInt64
+    public let tx_bps: UInt64
+    public let rx_bytes_total: UInt64
+    public let tx_bytes_total: UInt64
+    public let loss_pct: Float
+    public let bbr_bandwidth_bps: UInt64?
+    public let cwnd_bytes: UInt64
+    public let fec_recovered_frames: UInt64
 }
 
 public struct NNReceivedFileInfo: Equatable {
@@ -554,6 +629,21 @@ public final class NNHostBridge {
         defer { nn_string_free(cstr) }
         let json = String(cString: cstr)
         return (try? JSONDecoder().decode([NNAuthorizedController].self, from: Data(json.utf8))) ?? []
+    }
+
+    /// 返回当前正在实时连入本机的控制端会话信息（来源设备名、IP/Relay、延迟、上行网速、权限等）。
+    public func activeSessions() -> [NNActiveSessionInfo] {
+        guard let raw, let cstr = nn_host_active_sessions_json(raw) else { return [] }
+        defer { nn_string_free(cstr) }
+        let json = String(cString: cstr)
+        return (try? JSONDecoder().decode([NNActiveSessionInfo].self, from: Data(json.utf8))) ?? []
+    }
+
+    /// 主动踢断指定在线控制端会话（不吊销长期信任）。
+    @discardableResult
+    public func disconnectSession(id sessionId: UInt64) -> Bool {
+        guard let raw else { return false }
+        return nn_host_disconnect_session(raw, sessionId) == 0
     }
 
     @discardableResult
@@ -940,6 +1030,14 @@ public final class NNControllerBridge: @unchecked Sendable {
         defer { nn_string_free(cstr) }
         guard let data = String(cString: cstr).data(using: .utf8) else { return nil }
         return try? JSONDecoder().decode(NNNatDiagnostics.self, from: data)
+    }
+
+    /// 采集主控端实时网速、延迟、丢包率与 BBR3 带宽遥测快照（供 Parsec 风格实时性能看板）。
+    public func telemetry() -> NNSessionTelemetry? {
+        guard let raw, let cstr = nn_controller_telemetry_json(raw) else { return nil }
+        defer { nn_string_free(cstr) }
+        guard let data = String(cString: cstr).data(using: .utf8) else { return nil }
+        return try? JSONDecoder().decode(NNSessionTelemetry.self, from: data)
     }
 
     /// 查询远端显示器 DPI 缩放倍率及支持档位（仅 Windows 被控端返回 `supported == true`）。

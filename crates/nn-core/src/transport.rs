@@ -9,7 +9,7 @@ use bytes::Bytes;
 use iroh::endpoint::{presets, BindOpts, Connection, PortmapperConfig, QuicTransportConfig, RecvStream};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, TransportAddr, Watcher};
 use noq_proto::congestion::{Bbr3Config, CubicConfig};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use tracing::{info, warn};
 
@@ -94,6 +94,41 @@ pub struct PathSnapshot {
     pub is_direct_ip: bool,
     pub is_relay: bool,
     pub rtt_ms: f64,
+}
+
+/// 被控端（Host）当前实时连入的一条控制端会话信息（供被控端界面与浮动状态条展示来源设备、网速与延迟，支持一键踢断）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ActiveSessionInfo {
+    pub session_id: u64,
+    pub peer_id: String,
+    pub client_label: String,
+    pub remote_addr: String,
+    pub is_relay: bool,
+    pub rtt_ms: f64,
+    pub read_only: bool,
+    pub connected_at_unix_s: u64,
+    pub tx_bytes: u64,
+    pub rx_bytes: u64,
+    pub tx_bps: u64,
+    pub rx_bps: u64,
+    pub loss_pct: f32,
+    pub active_streams: u32,
+}
+
+/// 主控端（Controller）实时网络与链路遥测快照（供 Parsec 风格可调节实时性能看板展示真实下行/上行网速、延迟、丢包与估算带宽）。
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct SessionTelemetry {
+    pub is_relay: bool,
+    pub remote_addr: String,
+    pub rtt_ms: f64,
+    pub rx_bps: u64,
+    pub tx_bps: u64,
+    pub rx_bytes_total: u64,
+    pub tx_bytes_total: u64,
+    pub loss_pct: f32,
+    pub bbr_bandwidth_bps: Option<u64>,
+    pub cwnd_bytes: u64,
+    pub fec_recovered_frames: u64,
 }
 
 /// Parsec 风格 NAT 与传输路径实时诊断报告（用于向普通用户清晰展示直连/中继原因与加速建议）。
@@ -579,8 +614,74 @@ pub trait HostHooks: Send + Sync {
     }
     /// 实时应用控制端请求的帧率上限、最大码率与光标模式。
     fn on_set_stream_preferences(&self, _prefs: StreamPreferences) {}
+    /// 远端控制端通过鉴权并连入本机时触发：供被控端及时弹出/刷新连入状态提示。
+    fn on_session_connected(&self, _info: &ActiveSessionInfo) {}
     /// 远端控制会话断开（正常或异常掉线）时触发：供 Host 自动还原临时修改的分辨率与 DPI 缩放。
     fn on_session_disconnected(&self) {}
+}
+
+struct LiveHostSession {
+    session_id: u64,
+    peer_id: String,
+    client_label: String,
+    read_only: bool,
+    connected_at_unix_s: u64,
+    conn: Connection,
+    active_streams: Arc<AtomicU32>,
+    prev_sample: (Instant, u64, u64, u64, u64),
+    last_tx_bps: u64,
+    last_rx_bps: u64,
+    last_loss_pct: f32,
+}
+
+impl LiveHostSession {
+    fn snapshot(&mut self) -> ActiveSessionInfo {
+        let now = Instant::now();
+        let st = self.conn.stats();
+        let tx_bytes = st.udp_tx.bytes;
+        let rx_bytes = st.udp_rx.bytes;
+        let sent_pkts = st.sent_packets;
+        let lost_pkts = st.lost_packets;
+
+        let dt = now.saturating_duration_since(self.prev_sample.0).as_secs_f64();
+        if dt >= 0.25 {
+            let d_tx = tx_bytes.saturating_sub(self.prev_sample.1);
+            let d_rx = rx_bytes.saturating_sub(self.prev_sample.2);
+            let d_sent = sent_pkts.saturating_sub(self.prev_sample.3);
+            let d_lost = lost_pkts.saturating_sub(self.prev_sample.4);
+            self.last_tx_bps = ((d_tx as f64) * 8.0 / dt) as u64;
+            self.last_rx_bps = ((d_rx as f64) * 8.0 / dt) as u64;
+            self.last_loss_pct = if d_sent >= 5 {
+                ((d_lost as f32) * 100.0 / (d_sent as f32)).clamp(0.0, 100.0)
+            } else {
+                0.0
+            };
+            self.prev_sample = (now, tx_bytes, rx_bytes, sent_pkts, lost_pkts);
+        }
+
+        let paths = NnEndpoint::inspect_paths(&self.conn);
+        let sel = paths.iter().find(|p| p.is_selected).or_else(|| paths.first());
+        let (remote_addr, is_relay, rtt_ms) = sel
+            .map(|p| (p.remote_addr.clone(), p.is_relay, p.rtt_ms))
+            .unwrap_or_else(|| (String::new(), false, 0.0));
+
+        ActiveSessionInfo {
+            session_id: self.session_id,
+            peer_id: self.peer_id.clone(),
+            client_label: self.client_label.clone(),
+            remote_addr,
+            is_relay,
+            rtt_ms,
+            read_only: self.read_only,
+            connected_at_unix_s: self.connected_at_unix_s,
+            tx_bytes,
+            rx_bytes,
+            tx_bps: self.last_tx_bps,
+            rx_bps: self.last_rx_bps,
+            loss_pct: self.last_loss_pct,
+            active_streams: self.active_streams.load(Ordering::Relaxed),
+        }
+    }
 }
 
 /// Host 运行时共享状态（严格隔离出站表与入站表、一次性票据核销、单桌面输入租约与实时音视频/推送广播）。
@@ -599,6 +700,8 @@ pub struct HostState {
     pub trust_save_dir: Option<PathBuf>,
     /// 接收控制端发来文件的落盘目录（默认 `~/Downloads/NNRemote`）。
     pub downloads_dir: PathBuf,
+    next_session_id: u64,
+    active_sessions: HashMap<u64, LiveHostSession>,
 }
 
 impl std::fmt::Debug for HostState {
@@ -606,6 +709,7 @@ impl std::fmt::Debug for HostState {
         f.debug_struct("HostState")
             .field("host_id", &self.host_id)
             .field("windows_len", &self.windows.len())
+            .field("active_sessions", &self.active_sessions.len())
             .finish()
     }
 }
@@ -628,7 +732,65 @@ impl HostState {
             hooks: None,
             trust_save_dir: None,
             downloads_dir: default_downloads_dir(),
+            next_session_id: 1,
+            active_sessions: HashMap::new(),
         }
+    }
+
+    /// 返回当前所有实时连入本机的控制端会话列表（按连入时间升序），自动刷新每条连接的实时网速、延迟与路径。
+    pub fn active_sessions_snapshot(&mut self) -> Vec<ActiveSessionInfo> {
+        let mut out: Vec<ActiveSessionInfo> = self
+            .active_sessions
+            .values_mut()
+            .map(|s| s.snapshot())
+            .collect();
+        out.sort_by_key(|s| s.session_id);
+        out
+    }
+
+    /// 主动踢断指定 `session_id` 的在线控制端连接（不吊销长期信任，仅断开当前会话）。
+    pub fn disconnect_session(&mut self, session_id: u64) -> bool {
+        if let Some(sess) = self.active_sessions.remove(&session_id) {
+            sess.conn.close(0u32.into(), b"host_disconnected");
+            true
+        } else {
+            false
+        }
+    }
+
+    fn register_live_session(
+        &mut self,
+        peer_id: EndpointId,
+        client_label: String,
+        read_only: bool,
+        conn: Connection,
+        active_streams: Arc<AtomicU32>,
+    ) -> (u64, ActiveSessionInfo) {
+        let sid = self.next_session_id;
+        self.next_session_id = self.next_session_id.saturating_add(1);
+        let st = conn.stats();
+        let mut live = LiveHostSession {
+            session_id: sid,
+            peer_id: peer_id.to_string(),
+            client_label,
+            read_only,
+            connected_at_unix_s: now_unix_secs(),
+            conn,
+            active_streams,
+            prev_sample: (
+                Instant::now(),
+                st.udp_tx.bytes,
+                st.udp_rx.bytes,
+                st.sent_packets,
+                st.lost_packets,
+            ),
+            last_tx_bps: 0,
+            last_rx_bps: 0,
+            last_loss_pct: 0.0,
+        };
+        let snap = live.snapshot();
+        self.active_sessions.insert(sid, live);
+        (sid, snap)
     }
 
     /// 克隆无锁视频广播发送端（供采集/编码线程 60-120fps 直接发帧，彻底零 Mutex 锁竞争）。
@@ -845,6 +1007,23 @@ pub async fn handle_host_connection(
     };
 
     info!(%peer_id, ?granted_permissions, "Host 已授权控制端连接");
+
+    let session_active_streams = Arc::new(AtomicU32::new(0));
+    let is_read_only = !granted_permissions.contains(PermissionMask::INPUT);
+    let (live_session_id, initial_session_info, connect_hooks) = {
+        let mut guard = state.lock().await;
+        let (sid, info) = guard.register_live_session(
+            peer_id,
+            client_label.clone(),
+            is_read_only,
+            conn.clone(),
+            Arc::clone(&session_active_streams),
+        );
+        (sid, info, guard.hooks.clone())
+    };
+    if let Some(h) = connect_hooks {
+        h.on_session_connected(&initial_session_info);
+    }
 
     // 2.5 为已授权连接启动独立多窗口视频分段推送任务（每窗口各自维护闭合 GOP QUIC uni-stream，弱网期叠加 GF(256) FEC Datagram）
     let (mut video_rx, mut audio_rx, mut push_rx, downloads_dir) = {
@@ -1332,6 +1511,7 @@ pub async fn handle_host_connection(
                             guard.authority.register_subscribed_window(w_epoch, g_epoch);
                             guard.hooks.clone()
                         };
+                        session_active_streams.fetch_add(1, Ordering::Relaxed);
                         if let Some(h) = hooks {
                             h.on_subscribe(w_epoch, scope, &profile);
                         }
@@ -1368,6 +1548,11 @@ pub async fn handle_host_connection(
                     guard.authority.unregister_subscribed_window(window_epoch);
                     guard.hooks.clone()
                 };
+                let _ = session_active_streams.fetch_update(
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                    |v| Some(v.saturating_sub(1)),
+                );
                 if let Some(h) = hooks {
                     h.on_unsubscribe(window_epoch);
                 }
@@ -1697,6 +1882,7 @@ pub async fn handle_host_connection(
     uni_input_task.abort();
     let (released, hooks) = {
         let mut guard = state.lock().await;
+        guard.active_sessions.remove(&live_session_id);
         (guard.authority.revoke_active_lease(), guard.hooks.clone())
     };
     if let Some(h) = hooks {
@@ -1709,6 +1895,17 @@ pub async fn handle_host_connection(
     Ok(())
 }
 
+struct TelemetryWindow {
+    ts: Instant,
+    rx_bytes: u64,
+    tx_bytes: u64,
+    sent_pkts: u64,
+    lost_pkts: u64,
+    last_rx_bps: u64,
+    last_tx_bps: u64,
+    last_loss_pct: f32,
+}
+
 /// 已认证的控制端会话句柄。
 pub struct ControllerSession {
     pub conn: Connection,
@@ -1716,6 +1913,7 @@ pub struct ControllerSession {
     pub granted_permissions: PermissionMask,
     send: iroh::endpoint::SendStream,
     recv: iroh::endpoint::RecvStream,
+    telemetry_prev: std::sync::Mutex<TelemetryWindow>,
 }
 
 impl ControllerSession {
@@ -1868,12 +2066,23 @@ impl ControllerSession {
             }
         };
 
+        let init_st = conn.stats();
         Ok(Self {
             conn,
             session_epoch,
             granted_permissions,
             send,
             recv,
+            telemetry_prev: std::sync::Mutex::new(TelemetryWindow {
+                ts: Instant::now(),
+                rx_bytes: init_st.udp_rx.bytes,
+                tx_bytes: init_st.udp_tx.bytes,
+                sent_pkts: init_st.sent_packets,
+                lost_pkts: init_st.lost_packets,
+                last_rx_bps: 0,
+                last_tx_bps: 0,
+                last_loss_pct: 0.0,
+            }),
         })
     }
 
@@ -2224,6 +2433,79 @@ impl ControllerSession {
 
     pub fn paths(&self) -> Vec<PathSnapshot> {
         NnEndpoint::inspect_paths(&self.conn)
+    }
+
+    /// 采集主控端实时网络与吞吐遥测（下行/上行瞬时网速 bps、RTT、丢包率、BBR3 估算带宽与拥塞窗口）。
+    pub fn telemetry_snapshot(&self) -> SessionTelemetry {
+        let now = Instant::now();
+        let st = self.conn.stats();
+        let rx_bytes = st.udp_rx.bytes;
+        let tx_bytes = st.udp_tx.bytes;
+        let sent_pkts = st.sent_packets;
+        let lost_pkts = st.lost_packets;
+
+        let (rx_bps, tx_bps, loss_pct) = {
+            let mut g = self
+                .telemetry_prev
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let dt = now.saturating_duration_since(g.ts).as_secs_f64();
+            if dt >= 0.25 {
+                let d_rx = rx_bytes.saturating_sub(g.rx_bytes);
+                let d_tx = tx_bytes.saturating_sub(g.tx_bytes);
+                let d_sent = sent_pkts.saturating_sub(g.sent_pkts);
+                let d_lost = lost_pkts.saturating_sub(g.lost_pkts);
+                let r_bps = ((d_rx as f64) * 8.0 / dt) as u64;
+                let t_bps = ((d_tx as f64) * 8.0 / dt) as u64;
+                let l_pct = if d_sent >= 5 {
+                    ((d_lost as f32) * 100.0 / (d_sent as f32)).clamp(0.0, 100.0)
+                } else {
+                    0.0
+                };
+                *g = TelemetryWindow {
+                    ts: now,
+                    rx_bytes,
+                    tx_bytes,
+                    sent_pkts,
+                    lost_pkts,
+                    last_rx_bps: r_bps,
+                    last_tx_bps: t_bps,
+                    last_loss_pct: l_pct,
+                };
+                (r_bps, t_bps, l_pct)
+            } else {
+                (g.last_rx_bps, g.last_tx_bps, g.last_loss_pct)
+            }
+        };
+
+        let paths = self.conn.paths();
+        let sel = paths.iter().find(|p| p.is_selected()).or_else(|| paths.iter().next());
+        let (is_relay, remote_addr, rtt_ms, bbr_bandwidth_bps, cwnd_bytes) = sel
+            .map(|p| {
+                let ps = p.stats();
+                (
+                    p.is_relay(),
+                    p.remote_addr().to_string(),
+                    ps.rtt.as_secs_f64() * 1000.0,
+                    ps.bandwidth_estimate,
+                    ps.cwnd,
+                )
+            })
+            .unwrap_or_else(|| (false, String::new(), 0.0, None, 0));
+
+        SessionTelemetry {
+            is_relay,
+            remote_addr,
+            rtt_ms,
+            rx_bps,
+            tx_bps,
+            rx_bytes_total: rx_bytes,
+            tx_bytes_total: tx_bytes,
+            loss_pct,
+            bbr_bandwidth_bps,
+            cwnd_bytes,
+            fec_recovered_frames: 0,
+        }
     }
 
     /// 创建无锁非阻塞极速输入发送器（独立于 RPC 控制流互斥锁，零 RTT 阻塞）：
@@ -3320,6 +3602,67 @@ mod tests {
         ctrl_ep.close().await;
         let _ = tokio::time::timeout(Duration::from_secs(2), host_task).await;
         assert_eq!(*hooks.cur.lock().unwrap(), (3840, 2160, 60));
+        host_ep.close().await;
+    }
+
+    #[tokio::test]
+    async fn host_active_sessions_telemetry_and_kick_work() {
+        let host_id = DeviceIdentity::generate();
+        let ctrl_id = DeviceIdentity::generate();
+        let host_ep = NnEndpoint::bind(&host_id, NetworkPolicy::LoopbackOnly)
+            .await
+            .unwrap();
+        let ctrl_ep = NnEndpoint::bind(&ctrl_id, NetworkPolicy::LoopbackOnly)
+            .await
+            .unwrap();
+
+        let mut host_state = HostState::new(host_id.endpoint_id(), TrustStore::default());
+        let ticket = host_ep
+            .issue_ticket(300, PermissionMask::FULL_CONTROL)
+            .unwrap();
+        host_state.tickets.register(ticket.clone());
+        let shared = Arc::new(Mutex::new(host_state));
+
+        let accept_state = Arc::clone(&shared);
+        let accept_ep = host_ep.endpoint().clone();
+        let host_task = tokio::spawn(async move {
+            if let Some(inc) = accept_ep.accept().await {
+                if let Ok(conn) = inc.await {
+                    let _ = handle_host_connection(conn, accept_state).await;
+                }
+            }
+        });
+
+        let mut sess = ControllerSession::connect_with_ticket(
+            &ctrl_ep,
+            &ticket,
+            "My-MacBook-Pro",
+            PermissionMask::FULL_CONTROL,
+        )
+        .await
+        .unwrap();
+        let _ = sess.ping(1).await.unwrap();
+
+        // 1. Host 侧能看到实时连入的控制端设备名称、延迟、权限与字节统计
+        let active = shared.lock().await.active_sessions_snapshot();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].client_label, "My-MacBook-Pro");
+        assert!(!active[0].read_only);
+        assert!(active[0].tx_bytes > 0 || active[0].rx_bytes > 0);
+        let sid = active[0].session_id;
+
+        // 2. Controller 侧能采集实时链路遥测
+        let tel = sess.telemetry_snapshot();
+        assert!(!tel.is_relay);
+        assert!(tel.rx_bytes_total > 0 && tel.tx_bytes_total > 0);
+
+        // 3. Host 侧主动一键踢断在线控制端会话 -> 控制端立即感知断连，在线列表归零
+        assert!(shared.lock().await.disconnect_session(sid));
+        let _ = tokio::time::timeout(Duration::from_secs(2), host_task).await;
+        assert!(shared.lock().await.active_sessions_snapshot().is_empty());
+
+        drop(sess);
+        ctrl_ep.close().await;
         host_ep.close().await;
     }
 }
