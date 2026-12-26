@@ -685,7 +685,7 @@ pub(super) unsafe fn paint_home(dc: HDC, state: &ControlWndState) {
         None,
         DI_NORMAL,
     );
-    draw_brand_wordmark(dc, m.rc((c.left + 30, 19, 106, 18)), p.dark);
+    draw_brand_wordmark(dc, m.rc((c.left + 30, 19, 99, 18)), p.dark);
     stroke(
         dc,
         1,
