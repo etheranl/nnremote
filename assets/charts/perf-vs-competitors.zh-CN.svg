@@ -39,8 +39,8 @@
 
   <text x="40" y="131" fill="#38BDF8" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.5" font-weight="700">NNRemote</text>
   <rect x="122" y="120" width="292" height="14" rx="7" fill="#1E293B"/>
-  <rect x="122" y="120" width="18" height="14" rx="7" fill="url(#gCyan)"/>
-  <text x="148" y="131" fill="#38BDF8" font-family="-apple-system,PingFang SC,monospace" font-size="11" font-weight="700">6.8 MB（轻巧 16.6 倍！）</text>
+  <rect x="122" y="120" width="13" height="14" rx="6.5" fill="url(#gCyan)"/>
+  <text x="143" y="131" fill="#38BDF8" font-family="-apple-system,PingFang SC,monospace" font-size="11" font-weight="700">4.8 MB（轻巧 23.5 倍！）</text>
 
   <text x="40" y="159" fill="#CBD5E1" font-family="-apple-system,PingFang SC,sans-serif" font-size="11.5" font-weight="600">RustDesk</text>
   <rect x="122" y="148" width="292" height="14" rx="7" fill="#1E293B"/>
@@ -121,9 +121,9 @@
   <g font-family="-apple-system,PingFang SC,Microsoft YaHei,sans-serif" font-size="10.8">
     <rect x="458" y="324" width="388" height="22" rx="5" fill="#062B22" fill-opacity="0.7"/>
     <text x="464" y="339" fill="#34D399" font-weight="700">NNRemote</text>
-    <text x="546" y="339" fill="#A7F3D0">0.41 µs 专道直发</text>
+    <text x="546" y="339" fill="#A7F3D0">0.35 µs 专道直发</text>
     <text x="670" y="339" fill="#34D399" font-weight="600">原生独立窗</text>
-    <text x="760" y="339" fill="#38BDF8" font-weight="600">三网全自控</text>
+    <text x="760" y="339" fill="#38BDF8" font-weight="600">打洞/四档自控</text>
 
     <text x="464" y="362" fill="#F59E0B" font-weight="600">RustDesk</text>
     <text x="546" y="362" fill="#94A3B8">TCP/UDP + Flutter</text>

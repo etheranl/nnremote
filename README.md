@@ -4,7 +4,7 @@
 
 <p align="center">
   <strong>Use your computers from anywhere — smooth as sitting right in front of them.</strong><br/>
-  Free 4K / 120fps · Pop out individual apps as windows · Pair by scanning a QR code · 100% Private
+  Free 4K / 120fps · Pop out individual apps as windows · Auto P2P hole-punching · Pair by QR code · 4.8 MB macOS &amp; 8.7 MB Windows
 </p>
 
 <p align="center">
@@ -18,23 +18,44 @@
   <a href="https://github.com/etheranl/nnremote/releases/latest"><img src="https://img.shields.io/badge/Release-v0.1.0-38BDF8?style=flat-square" alt="Latest Release" /></a>
   <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Changelog-Keep%20a%20Changelog-34D399?style=flat-square" alt="Changelog" /></a>
   <img src="https://img.shields.io/badge/Platforms-macOS%20%7C%20Win%20%7C%20iOS%20%7C%20Android%20%7C%20Web-6366F1?style=flat-square" alt="5 Platforms" />
-  <img src="https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-94A3B8?style=flat-square" alt="License" />
+  <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-94A3B8?style=flat-square" alt="License" /></a>
 </p>
+
+---
+
+## Interface Preview
+
+Clean, native frosted-glass dual-pane design on macOS (and native Mica / Fluent UI on Windows) — ready out of the box, with full pro controls tucked neatly into Preferences.
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="site/assets/nnremote-macos-light.png" alt="NNRemote macOS Light Mode" width="100%" /><br/>
+      <sub><b>Light Mode</b> — Share this Mac on the left, connect to any device on the right</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="site/assets/nnremote-macos-dark.png" alt="NNRemote macOS Dark Mode" width="100%" /><br/>
+      <sub><b>Dark Mode</b> — One-time QR pairing, saved hosts, live path &amp; NAT diagnostics</sub>
+    </td>
+  </tr>
+</table>
 
 ---
 
 ## Why NNRemote?
 
-Most remote desktop apps force an annoying trade-off: commercial apps lock crisp 4K / high-FPS behind monthly VIP subscriptions and route your devices through company servers, while free open-source tools often feel bulky or laggy on spotty Wi-Fi.
+Most remote desktop apps force an annoying trade-off: commercial tools lock 4K / high-FPS behind monthly VIP subscriptions and route traffic through cloud servers, while free alternatives often feel bulky or freeze on spotty Wi-Fi.
 
-**NNRemote** is built so everyday users get the best of every world — with zero compromises:
+**NNRemote** gives everyday users and power users everything out of the box — with zero compromises:
 
-- **Feels instant, even on weak Wi-Fi or 5G** — Hardware GPU streaming keeps visuals razor-sharp while your mouse and keyboard travel on a dedicated express lane (`0.41 µs` mouse dispatch). When Wi-Fi drops packets, built-in instant repair recovers **99% of frames at 5% packet loss** without waiting to re-send.
-- **Open just one app, not the whole messy screen** — Pull a single app window from your Mac or PC onto your laptop or desktop as its own native window (complete with its own taskbar icon on Windows), and work side-by-side with your local apps.
-- **Free 4K / 120fps forever — no paywalls** — Full H.264 / HEVC hardware quality with no resolution caps, no time limits, and no account required.
-- **Scan a QR code and go** — No sign-up, no passwords to remember. Show a one-time QR code on your computer, scan it from your phone or browser, and reconnect in one tap anytime afterward.
-- **100% private by design** — Connects directly over your Wi-Fi/LAN, your Tailscale network, or your own optional self-hosted relay. Zero third-party commercial cloud servers ever see your screen or clipboard.
-- **Speaks your language automatically** — Built-in **English, 简体中文, Русский, and Français** across all 5 platforms, automatically matching your system language with an in-app switcher anytime.
+- **Feels instant, even on weak Wi-Fi or 5G** — Full GPU zero-copy streaming keeps visuals razor-sharp while mouse and keyboard travel on a dedicated top-priority lane (`0.35 µs` mouse dispatch). Built-in ARM NEON / x86 SSSE3 SIMD RS-FEC repairs dropped packets on the fly — recovering **99% of frames at 5% packet loss** (up to `216 KiB` 4K frames) with zero retransmit stall.
+- **Open just one app, not the whole messy screen** — Pull a single app window from your Mac or PC onto your desktop as its own native window (complete with its own taskbar icon on Windows), and work side-by-side with your local apps.
+- **Free 4K / 120fps forever — ultra-lightweight native app** — Hardware H.264 / HEVC with zero paywalls, zero time limits, and zero heavy web wrappers: only **5.3 MB** macOS DMG (`4.8 MB` ZIP / `10 MB` app) and **8.7 MB** Windows portable EXE.
+- **Works out of the box — zero server setup required** — Default **Auto P2P Hole-Punch** mode connects directly over LAN, IPv6, Tailscale, or UDP NAT traversal with automatic UPnP/NAT-PMP port mapping, falling back to end-to-end encrypted relay only when strict firewalls require it.
+- **Pro display &amp; view controls built in** — Live remote **Windows DPI scaling** (`100%`–`300%`), live **display resolution switching &amp; Match Client Resolution**, automatic restore of original resolution &amp; scaling on disconnect, **Fit / Fill / 1:1** GPU view scaling, plus live FPS (`30/60/120`) and bitrate limits.
+- **Daily-driver ready: audio, files &amp; unattended access** — Zero-driver **48 kHz stereo system audio**, drag-and-drop BLAKE3-verified **encrypted file transfer**, Menu Bar / System Tray resident mode, Launch-at-Login, Windows **Lock-Screen &amp; UAC SYSTEM service**, and drop-proof auto-reconnect.
+- **Scan a QR code &amp; stay private** — No accounts, no passwords. Show a one-time QR code, scan from phone or browser, and reconnect in one tap later. Switch anytime to strict `LAN + Tailscale`, `Tailscale Only`, or your own self-hosted relay.
+- **4 languages built in** — **English, 简体中文, Русский, and Français** across all 5 platforms, auto-matching your system language with an instant switcher.
 
 ---
 
@@ -52,20 +73,21 @@ Most remote desktop apps force an annoying trade-off: commercial apps lock crisp
 | --- | :---: | :---: | :---: | :---: |
 | **4K / 120fps** | **✅ Free** | ✅ Free | 💰 Paid VIP | ✅ Free |
 | **Single-App Window** | **✅ Native** | ❌ Full screen | 🟡 Mini view | ❌ Full screen |
-| **No Cloud / Self-Host** | **✅ Full control** | ✅ Self-host | ❌ Cloud only | 🟡 LAN / VPN |
+| **Auto P2P / Self-Host** | **✅ Both built-in** | ✅ Self-host | ❌ Cloud only | 🟡 LAN / VPN |
 | **Tailscale / LAN Lock** | **✅ Fail-closed** | 🟡 Manual | ❌ No | 🟡 LAN only |
-| **Spotty Wi-Fi Repair** | **✅ 0-RTT FEC** | 🟡 Rate drop | ✅ Proprietary | 🟡 Basic LAN |
+| **Spotty Wi-Fi Repair** | **✅ SIMD 0-RTT FEC** | 🟡 Rate drop | ✅ Proprietary | 🟡 Basic LAN |
+| **Live DPI &amp; Resolution Match** | **✅ Auto-restore** | 🟡 Basic | ✅ Paid / Partial | 🟡 Manual |
 | **No-Account QR Pair** | **✅ One-time QR** | 🟡 ID + Pass | ❌ Account | 🟡 4-digit PIN |
-| **Native App Size** | **✅ 18 MB** | 🟡 Heavy (Flutter) | 🟡 Heavy | ✅ Light |
+| **Native Download Size** | **✅ 4.8 MB Mac / 8.7 MB Win** | 🟡 ~30 MB (Flutter) | 🟡 ~113 MB | 🟡 ~75 MB (Qt) |
 | **Browser (No Install)** | **✅ WebRTC** | 🟡 Extra setup | ❌ App only | ❌ App only |
 
-> **What about TailRemote?** NNRemote adopts TailRemote's zero-copy hardware speed philosophy while adding single-app native windows, weak-network 0-RTT FEC, full 5-platform native apps, and optional self-hosted WAN relay support.
+> **Inspired by the best of TailRemote &amp; UURemote**: NNRemote pairs TailRemote's zero-copy hardware speed philosophy with single-app native windows, Parsec-style NAT hole-punching &amp; display controls, SIMD 0-RTT RS-FEC, and all 5 native platforms.
 
 ---
 
 ## Real Measured Speed
 
-Every number below is measured from our actual release binary — no marketing estimates. You can reproduce every benchmark on your own machine in seconds using `nn-cli`.
+Every number below is measured directly from our release build — no marketing estimates. Reproduce every benchmark locally in seconds using `nn-cli`.
 
 <p align="center">
   <img src="assets/charts/perf-benchmarks.svg" alt="NNRemote Measured Benchmarks" width="100%" />
@@ -76,62 +98,66 @@ Every number below is measured from our actual release binary — no marketing e
 
 | Benchmark (`target/release/nn-cli`) | Result | Notes |
 | --- | --- | --- |
-| First encrypted connect (`bench-perf`) | **5.17 ms** | 1-RTT pipelined handshake + RFC 9266 `tls-exporter` |
-| Express mouse move (`bench-perf`) | **0.41 µs/call** (`2.44M ops/s`) | **153.6× faster** than JSON RPC + ACK (`62.9 µs`) |
-| Express keys & clicks (`bench-perf`) | **0.02 µs/call** (`63.7M ops/s`) | **4,006.6× faster**, `10,000/10,000` delivered |
-| Lock-free video fanout (`bench-perf`) | **0.11 µs/frame** (`9.38M fps`) | Zero-copy `Arc` broadcast across windows |
+| First encrypted connect (`bench-perf`) | **4.47 ms** | 1-RTT pipelined handshake + RFC 9266 `tls-exporter` |
+| Express mouse move (`bench-perf`) | **0.35 µs/call** (`2.82M ops/s`) | **201× faster** than JSON RPC + ACK (`71.3 µs`) |
+| Express keys &amp; clicks (`bench-perf`) | **0.01 µs/call** (`95.5M ops/s`) | **6,807× faster**, `10,000/10,000` delivered |
+| Lock-free video fanout (`bench-perf`) | **0.03 µs/frame** (`35.0M fps`) | Zero-copy `Arc` broadcast across windows |
 | Control lag under multi-window load (`bench-d3`) | **p50 0.31 ms · p95 1.61 ms** | `340.1 Mbps` load, `0` orphan P-frames |
-| 0% loss LAN fast path (`bench-fec`) | **0.3 µs/frame** (`88.7 GB/s`) | Systematic RS-FEC — zero math overhead on clean LAN |
-| 5-packet burst repair (`bench-fec`) | **44.8 µs/frame** (`523.4 MB/s`) | 100% bit-exact GF(256) Cauchy recovery |
-| 5% / 10% random & 4-pkt burst loss (`bench-fec`) | **99% / 96% / 100% 0-RTT** | Up from `25% / 10% / 0%` without FEC |
+| 0% loss LAN fast path (`bench-fec`) | **0.9 µs/frame** (`25.2 GB/s`) | Systematic RS-FEC — zero GF math on clean LAN |
+| 24 KiB frame SIMD encode / 5-pkt repair (`bench-fec`) | **4.6 µs** (`5.12 GB/s`) / **8.9 µs** (`2.64 GB/s`) | ARM NEON `vqtbl1q_u8` / x86 SSSE3 `pshufb` |
+| 128 KiB 4K frame 25-pkt burst repair (`bench-fec`) | **210.4 µs** (`594 MB/s`) | **100%** 0-RTT recovery at 5% &amp; 10% loss (up to 216 KiB) |
+| 5% / 10% random &amp; 4-pkt burst loss (`bench-fec`) | **99% / 96% / 100% 0-RTT** | Up from `27% / 10% / 0%` without FEC |
 
 </details>
 
 ---
 
-## How It Works Under the Hood
+## How It Works &amp; Network Modes
 
 <p align="center">
   <img src="assets/charts/architecture-pipeline.svg" alt="NNRemote Architecture Pipeline" width="100%" />
 </p>
 
-- **Three Clear Privacy Modes**:
-  1. **Wi-Fi + Tailscale (Default)** — Fast local/Tailscale direct connection. Never touches the public internet.
-  2. **Tailscale Only** — Strictly locked to your Tailscale tunnel (`Fail-Closed`).
-  3. **Self-Hosted Internet Mode** — Direct peer-to-peer NAT traversal with automatic fallback to your own [`deploy/iroh-relay.toml`](deploy/iroh-relay.toml).
-- **One-Way Trust & Privacy Protection**:
-  - Controlling a remote computer never grants it permission to control yours.
-  - Password manager entries (`ConcealedType` / `ExcludeClipboardContentFromMonitorProcessing` / Android `EXTRA_IS_SENSITIVE`) are automatically skipped during clipboard sync.
-  - If a connection drops while you're holding a key, the remote computer automatically releases every held key.
+- **Four Clear Network &amp; Privacy Modes**:
+  1. **Auto P2P Hole-Punch (Default · Recommended)** — Connects directly over LAN, IPv6, Tailscale, or automatic UDP NAT traversal (with UPnP / NAT-PMP / PCP port mapping and optional fixed UDP port). Strict symmetric-NAT networks automatically fall back to end-to-end encrypted relay — zero setup required.
+  2. **LAN + Tailscale Only (`Fail-Closed`)** — Strictly restricted to local Wi-Fi/Ethernet and Tailscale interfaces; never touches public relays.
+  3. **Tailscale Only (`Fail-Closed`)** — Strictly bound to your Tailscale tunnel interface.
+  4. **Self-Hosted Internet Relay** — P2P direct first, falling back exclusively to your own private relay ([`deploy/relay/README.md`](deploy/relay/README.md) 1-command Docker Compose + Caddy HTTPS kit).
+- **One-Way Trust &amp; Everyday Privacy**:
+  - **Directional Zero-Trust**: Connecting to someone else's computer never grants them permission to connect back to yours.
+  - **Clipboard Privacy Guard**: Password manager concealed entries (`ConcealedType` / `ExcludeClipboardContentFromMonitorProcessing` / Android `EXTRA_IS_SENSITIVE`) are automatically skipped.
+  - **No Stuck Keys**: If a network drop occurs while holding a modifier or key, the host automatically releases all held keys.
 
 ---
 
-## All 5 Platforms — Native & Lightweight
+## All 5 Platforms — Native &amp; Lightweight
 
 | Platform | Highlights |
 | --- | --- |
-| **macOS** ([`apps/macos`](apps/macos)) | Native SwiftUI + `ScreenCaptureKit` multi-window capture + `VideoToolbox` H.264/HEVC + zero-copy Metal rendering (`18 MB` signed `.app`). |
-| **Windows** ([`apps/windows`](apps/windows)) | Native Win32 + `WGC/DXGI` + GPU `D3D11VideoProcessor` NV12 (-62.5% PCIe traffic) + `Media Foundation` + per-app native `HWND` & taskbar icons. |
-| **iOS** ([`apps/ios`](apps/ios)) | Native SwiftUI + `VideoToolbox` + zero-copy Metal + camera QR scanner + touch/trackpad modes + Bluetooth keyboard HID + `ReplayKit`. |
-| **Android** ([`apps/android`](apps/android)) | Native Kotlin + Rust JNI + `MediaCodec` zero-copy `Surface` + offline QR scanner + `MediaProjection` Host + `AccessibilityService` gestures. |
-| **Web** ([`crates/nn-web`](crates/nn-web)) | Zero-install responsive PWA powered by pure-Rust `str0m` standard WebRTC H.264 — scan QR, drag/paste a screenshot, or open a `#ticket=` link. |
+| **macOS** ([`apps/macos`](apps/macos)) | Native SwiftUI frosted-glass UI, Menu Bar resident + LaunchAgent, `ScreenCaptureKit` (with idle-frame skip &amp; 48 kHz audio), off-main-thread single-pass `VideoToolbox` decode, zero-copy `MetalVideoView` (`10 MB` app / `5.3 MB` DMG). |
+| **Windows** ([`apps/windows`](apps/windows)) | Native Win32 + System Tray + elevated Lock-Screen/UAC service, full GPU VRAM zero-copy capture-to-encode (`WGC/DXGI -> D3D11VideoProcessor -> 3-slot VRAM NV12 ring -> MFCreateDXGISurfaceBuffer -> GPU MFT`), live DPI &amp; resolution switching, per-app native `HWND` &amp; taskbar icons (`8.7 MB` portable EXE / `10.3 MB` Setup). |
+| **iOS** ([`apps/ios`](apps/ios)) | Native SwiftUI + single-pass `VideoToolbox` + zero-copy Metal + camera QR scanner + touch/trackpad modes + Bluetooth keyboard HID + `ReplayKit`. |
+| **Android** ([`apps/android`](apps/android)) | Native Kotlin + Rust JNI + R8 release shrinking + `MediaCodec` zero-copy `Surface` + offline CameraX/ZXing QR scanner + `MediaProjection` Host + `AccessibilityService` input. |
+| **Web** ([`crates/nn-web`](crates/nn-web)) | Zero-install responsive PWA powered by pure-Rust `str0m` standard WebRTC H.264 — scan QR, paste a screenshot, or open a `#ticket=` link, with Fit / Fill / 1:1 scaling and live display controls. |
 
 ---
 
 ## Download (Prebuilt Installers)
 
-Grab the latest prebuilt installers & checksums directly from **[GitHub Releases](https://github.com/etheranl/nnremote/releases/latest)** (see full release notes in [`CHANGELOG.md`](CHANGELOG.md)):
+Grab the latest prebuilt installers &amp; checksums directly from **[GitHub Releases (`v0.1.0`)](https://github.com/etheranl/nnremote/releases/latest)** (full release notes in [`CHANGELOG.md`](CHANGELOG.md)):
 
-| Platform | Download Package | Requirements |
-| --- | --- | --- |
-| **macOS** | [`NNRemote-v0.1.0-macos-arm64.dmg`](https://github.com/etheranl/nnremote/releases/latest) (or `.zip`) | Apple Silicon, macOS 14+ |
-| **Windows** | [`NNRemote-v0.1.0-windows-x64.exe`](https://github.com/etheranl/nnremote/releases/latest) (or `.zip`) | Windows 10 2004+ / 11 (x64) |
-| **Android** | [`NNRemote-v0.1.0-android-universal.apk`](https://github.com/etheranl/nnremote/releases/latest) | Android 8.0+ (`arm64-v8a` & `x86_64`) |
-| **Web / Linux** | [`nn-web-v0.1.0-linux-x64.tar.gz`](https://github.com/etheranl/nnremote/releases/latest) | Browser Viewer gateway (x64 / macOS) |
-| **iOS** | [`NNRemote-v0.1.0-ios-core-arm64.tar.gz`](https://github.com/etheranl/nnremote/releases/latest) | iOS 17+ (sign via Xcode `apps/ios/project.yml`) |
-| **Verify** | [`SHA256SUMS.txt`](https://github.com/etheranl/nnremote/releases/latest) | `sha256sum -c SHA256SUMS.txt` |
+| Platform | Download Package | Size | Requirements |
+| --- | --- | ---: | --- |
+| **macOS (Apple Silicon)** | [`NNRemote-v0.1.0-macos-arm64.dmg`](https://github.com/etheranl/nnremote/releases/latest) (or [`.zip`](https://github.com/etheranl/nnremote/releases/latest)) | **5.3 MB** (`4.8 MB` zip) | Apple Silicon, macOS 14+ |
+| **Windows (Installer)** | [`NNRemote-v0.1.0-windows-x64-setup.exe`](https://github.com/etheranl/nnremote/releases/latest) | **10.3 MB** | Windows 10 2004+ / 11 (x64), optional UAC service |
+| **Windows (Portable)** | [`NNRemote-v0.1.0-windows-x64.exe`](https://github.com/etheranl/nnremote/releases/latest) (or [`.zip`](https://github.com/etheranl/nnremote/releases/latest)) | **8.7 MB** | Zero-install single binary |
+| **Android** | [`NNRemote-v0.1.0-android-universal.apk`](https://github.com/etheranl/nnremote/releases/latest) | **30.2 MB** | Android 8.0+ (`arm64-v8a` &amp; `x86_64`) |
+| **Web / Linux &amp; macOS** | [`nn-web-v0.1.0-linux-x64.tar.gz`](https://github.com/etheranl/nnremote/releases/latest) / `macos-arm64` | **7.1 MB** / **5.8 MB** | Browser Viewer WebRTC gateway |
+| **CLI Tool** | [`nn-cli-v0.1.0-linux-x64.tar.gz`](https://github.com/etheranl/nnremote/releases/latest) / `macos-arm64` | **4.7 MB** / **3.8 MB** | Benchmarks, diagnostics &amp; headless testing |
+| **iOS Core SDK** | [`NNRemote-v0.1.0-ios-core-arm64.tar.gz`](https://github.com/etheranl/nnremote/releases/latest) | **33.0 MB** | iOS 17+ (open `apps/ios/project.yml` in Xcode) |
+| **Checksums** | [`SHA256SUMS.txt`](https://github.com/etheranl/nnremote/releases/latest) | — | Verify with `sha256sum -c SHA256SUMS.txt` |
 
-> **Cutting a new release**: pushing any semantic version tag (`git tag -a v0.2.0 -m "v0.2.0" && git push origin v0.2.0`) automatically builds all platforms, generates `SHA256SUMS.txt`, and publishes a GitHub Release with notes from `CHANGELOG.md`.
+> **Cutting a new release**: pushing any semantic version tag (`git tag -a v0.2.0 -m "v0.2.0" && git push origin v0.2.0`) automatically builds all platforms, generates `SHA256SUMS.txt`, syncs an optional Cloudflare R2 mirror, and publishes a GitHub Release with notes from `CHANGELOG.md`.
 
 ---
 
@@ -149,13 +175,13 @@ open apps/macos/dist/NNRemote.app
 .\apps\windows\dist\NNRemote.exe
 ```
 
-### Web Browser (Desktop & Mobile — No App Install)
+### Web Browser (Desktop &amp; Mobile — No App Install)
 ```bash
 # Local access (or pass --bind <LAN-or-Tailscale-IP>:8420 for phones/tablets)
 cargo run --release -p nn-web -- --bind 127.0.0.1:8420
 ```
 
-### iOS (iOS 17+) & Android (Android 8.0+)
+### iOS (iOS 17+) &amp; Android (Android 8.0+)
 ```bash
 # iOS simulator/device verification (use aarch64-apple-ios release + apps/ios/project.yml for Xcode signing)
 ./apps/ios/build-ios.sh aarch64-apple-ios-sim debug
@@ -164,14 +190,14 @@ cargo run --release -p nn-web -- --bind 127.0.0.1:8420
 ./apps/android/build-android.sh
 ```
 
-### Optional Self-Hosted Relay (for Strict Public NATs)
+### Optional Self-Hosted Relay (1-Command Docker + Caddy HTTPS)
 ```bash
-cd deploy && docker compose up -d
+cd deploy/relay && cp .env.example .env && docker compose up -d
 ```
 
 ---
 
-## Reproduce Benchmarks & Run Tests
+## Reproduce Benchmarks &amp; Run Tests
 
 ```bash
 cargo clippy --workspace --all-targets -- -D warnings
@@ -180,9 +206,27 @@ cargo test --workspace
 cargo run --release -p nn-cli -- self-test
 cargo run --release -p nn-cli -- bench-perf
 cargo run --release -p nn-cli -- bench-d3 --congestion bbr3
-cargo run --release -p nn-cli -- bench-fec
+cargo run --release -p nn-cli -- bench-fec --frames 300 --frame-kb 24
+cargo run --release -p nn-cli -- bench-fec --frames 200 --frame-kb 128
 
 swift test --package-path apps/macos
 ```
 
-For full protocol and security details, see [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
+---
+
+## Documentation
+
+- [Architecture &amp; Protocol Specification](docs/ARCHITECTURE.md)
+- [1-Command Self-Hosted Relay Deployment](deploy/relay/README.md)
+- [Cloudflare R2 Edge Mirror Guide (China-Friendly Direct Downloads)](docs/CLOUDFLARE_R2_CN_MIRROR.md)
+- [Code Signing &amp; Apple Notarization Setup](docs/PUBLIC_RELEASE_SIGNING.md)
+- [Changelog](CHANGELOG.md)
+
+## License
+
+Dual-licensed under either of:
+
+- [MIT License](LICENSE-MIT)
+- [Apache License, Version 2.0](LICENSE-APACHE)
+
+at your option.

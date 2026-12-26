@@ -4,7 +4,7 @@
 
 <p align="center">
   <strong>Pilotez vos ordinateurs à distance — aussi fluide que si vous étiez devant l'écran.</strong><br/>
-  4K / 120fps gratuit · Fenêtres d'applications individuelles · Connexion par QR code · 100% privé
+  4K / 120fps gratuit · Fenêtres d'applications individuelles · Traversée NAT P2P auto · QR code · 4,8 Mo macOS &amp; 8,7 Mo Windows
 </p>
 
 <p align="center">
@@ -18,7 +18,27 @@
   <a href="https://github.com/etheranl/nnremote/releases/latest"><img src="https://img.shields.io/badge/Version-v0.1.0-38BDF8?style=flat-square" alt="Version" /></a>
   <a href="../CHANGELOG.md"><img src="https://img.shields.io/badge/Changelog-v0.1.0-34D399?style=flat-square" alt="Changelog" /></a>
   <img src="https://img.shields.io/badge/Plateformes-macOS%20%7C%20Win%20%7C%20iOS%20%7C%20Android%20%7C%20Web-6366F1?style=flat-square" alt="Plateformes" />
+  <a href="../LICENSE-MIT"><img src="https://img.shields.io/badge/Licence-MIT%20%2F%20Apache--2.0-94A3B8?style=flat-square" alt="Licence" /></a>
 </p>
+
+---
+
+## Aperçu de l'interface
+
+Interface native en verre dépoli à double panneau sur macOS (et interface native Win32 sur Windows) — simple dès le premier lancement, avec tous les réglages avancés dans les Préférences.
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="../site/assets/nnremote-macos-light.png" alt="NNRemote macOS Mode Clair" width="100%" /><br/>
+      <sub><b>Mode clair</b> — Partagez cet ordinateur à gauche, connectez-vous à droite</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="../site/assets/nnremote-macos-dark.png" alt="NNRemote macOS Mode Sombre" width="100%" /><br/>
+      <sub><b>Mode sombre</b> — QR code à usage unique, hôtes enregistrés et diagnostic NAT</sub>
+    </td>
+  </tr>
+</table>
 
 ---
 
@@ -28,12 +48,13 @@ La plupart des logiciels de bureau à distance imposent un compromis frustrant :
 
 **NNRemote** réunit le meilleur des deux mondes, sans compromis :
 
-- **Réactivité immédiate, même en Wi-Fi instable ou en 5G** — L'encodage matériel GPU garde une image nette pendant que souris et clavier empruntent une voie prioritaire (`0,41 µs`). En cas de perte de paquets, la correction instantanée récupère **99 % des images à 5 % de perte** sans attendre de retransmission.
+- **Réactivité immédiate, même en Wi-Fi instable ou en 5G** — Pipeline GPU zero-copy, voie express dédiée à la souris (`0,35 µs`) et correction SIMD GF(256) RS-FEC (ARM NEON / x86 SSSE3) qui récupère **99 % des images à 5 % de perte** (jusqu'aux images 4K de `216 Ko`) sans attente de retransmission.
 - **Ouvrez une seule application, pas tout l'écran** — Affichez n'importe quelle fenêtre de votre Mac ou PC comme une fenêtre native indépendante (avec sa propre icône dans la barre des tâches sous Windows), côte à côte avec vos apps locales.
-- **4K / 120fps gratuit et illimité** — Qualité matérielle H.264 / HEVC complète, sans abonnement, sans limite de durée et sans compte à créer.
-- **Scannez un QR code et c'est connecté** — Affichez un QR code à usage unique sur l'ordinateur, scannez-le depuis votre téléphone ou navigateur, puis reconnectez-vous en un clic par la suite.
-- **100 % privé par conception** — Connexion directe via votre Wi-Fi/LAN, votre réseau Tailscale ou votre propre relais auto-hébergé. Aucun cloud commercial ne voit votre écran ni votre presse-papiers.
-- **Multilingue dès le lancement** — **English, 简体中文, Русский et Français** sur les 5 plateformes, détecté automatiquement selon la langue du système et modifiable à tout moment.
+- **4K / 120fps gratuit et ultra-léger** — Encodage matériel H.264 / HEVC sans abonnement ni compte : seulement **5,3 Mo** pour le DMG macOS (**4,8 Mo** en ZIP / **10 Mo** l'app) et **8,7 Mo** pour l'EXE portable Windows.
+- **Traversée NAT P2P automatique prête à l'emploi** — Le mode **Auto P2P Hole-Punch** par défaut établit des connexions directes (LAN, IPv6, Tailscale, UDP + UPnP/NAT-PMP) avec bascule chiffrée de bout en bout uniquement si nécessaire. Basculez à tout moment vers `LAN + Tailscale`, `Tailscale uniquement` ou votre propre relais auto-hébergé.
+- **Contrôles d'affichage pro** — Mise à l'échelle **Windows DPI en direct** (`100 %`–`300 %`), changement et adaptation automatique de résolution avec restauration à la déconnexion, affichage GPU **Fit / Fill / 1:1**, limites de FPS (`30/60/120`) et de débit.
+- **Audio, fichiers et accès sans surveillance** — **Audio système stéréo 48 kHz** sans pilote virtuel, transfert de fichiers chiffré par glisser-déposer vérifié par BLAKE3, barre de menus / zone de notification, démarrage automatique, service Windows écran de verrouillage / UAC et reconnexion automatique.
+- **Multilingue dès le lancement** — **English, 简体中文, Русский et Français** sur les 5 plateformes.
 
 ---
 
@@ -51,11 +72,11 @@ La plupart des logiciels de bureau à distance imposent un compromis frustrant :
 | --- | :---: | :---: | :---: | :---: |
 | **4K / 120fps** | **✅ Gratuit** | ✅ Gratuit | 💰 Abonnement | ✅ Gratuit |
 | **Fenêtre par application** | **✅ Natif** | ❌ Plein écran | 🟡 Mini-vue | ❌ Plein écran |
-| **Sans cloud / Auto-hébergé** | **✅ Contrôle total** | ✅ Auto-hébergé | ❌ Cloud imposé | 🟡 LAN / VPN |
+| **P2P Auto / Auto-hébergé** | **✅ Les deux intégrés** | ✅ Auto-hébergé | ❌ Cloud imposé | 🟡 LAN / VPN |
 | **Isolation LAN / Tailscale** | **✅ Fail-closed** | 🟡 Manuel | ❌ Non | 🟡 LAN seul |
-| **Résilience Wi-Fi (0-RTT)** | **✅ RS-FEC** | 🟡 Baisse FPS | ✅ Propriétaire | 🟡 Basique LAN |
+| **Résilience Wi-Fi (0-RTT)** | **✅ SIMD RS-FEC** | 🟡 Baisse FPS | ✅ Propriétaire | 🟡 Basique LAN |
 | **QR sans compte** | **✅ QR unique** | 🟡 ID + mot de passe | ❌ Compte requis | 🟡 Code PIN |
-| **Poids de l'app** | **✅ 18 Mo** | 🟡 Lourd (Flutter) | 🟡 Lourd | ✅ Léger |
+| **Poids du téléchargement** | **✅ 4,8 Mo Mac / 8,7 Mo Win** | 🟡 ~30 Mo (Flutter) | 🟡 ~113 Mo | 🟡 ~75 Mo (Qt) |
 | **Navigateur sans install** | **✅ WebRTC** | 🟡 Config requise | ❌ App requise | ❌ App requise |
 
 ---
@@ -73,12 +94,12 @@ Tous les chiffres proviennent directement du binaire release (`nn-cli`) et sont 
 
 | Benchmark (`target/release/nn-cli`) | Résultat | Détails |
 | --- | --- | --- |
-| Première connexion chiffrée (`bench-perf`) | **5,17 ms** | Handshake 1-RTT + RFC 9266 `tls-exporter` |
-| Voie express souris (`bench-perf`) | **0,41 µs/appel** (`2,44M ops/s`) | **153,6× plus rapide** que JSON RPC (`62,9 µs`) |
-| Voie express clavier/clics (`bench-perf`) | **0,02 µs/appel** (`63,7M ops/s`) | **4 006,6× plus rapide**, `10 000/10 000` livrés |
+| Première connexion chiffrée (`bench-perf`) | **4,47 ms** | Handshake 1-RTT + RFC 9266 `tls-exporter` |
+| Voie express souris (`bench-perf`) | **0,35 µs/appel** (`2,82M ops/s`) | **201× plus rapide** que JSON RPC (`71,3 µs`) |
+| Voie express clavier/clics (`bench-perf`) | **0,01 µs/appel** (`95,5M ops/s`) | **6 807× plus rapide**, `10 000/10 000` livrés |
 | Latence contrôle sous charge (`bench-d3`) | **p50 0,31 ms · p95 1,61 ms** | Flux `340,1 Mbps`, `0` image corrompue |
-| Réparation de 5 paquets perdus (`bench-fec`) | **44,8 µs/image** (`523,4 Mo/s`) | 0 % perte : `0,3 µs` (`88,7 Go/s`) |
-| Récupération 0-RTT (5 % / 10 % / rafale 4) | **99 % / 96 % / 100 %** | Sans FEC : `25 % / 10 % / 0 %` |
+| Réparation SIMD de 5 paquets perdus (`bench-fec`) | **8,9 µs/image** (`2,64 Go/s`) | Encodage `4,6 µs` (`5,12 Go/s`) ; 0 % perte : `0,9 µs` |
+| Image 4K 128 Ko (rafale de 25 paquets perdus) | **210,4 µs** (`594 Mo/s`) | **100 %** récupéré en 0-RTT à 5 % et 10 % de perte |
 
 </details>
 
@@ -90,22 +111,23 @@ Tous les chiffres proviennent directement du binaire release (`nn-cli`) et sont 
   <img src="../assets/charts/architecture-pipeline.svg" alt="Architecture NNRemote" width="100%" />
 </p>
 
-- **3 modes de confidentialité réseau** : Wi-Fi + Tailscale (par défaut), Tailscale uniquement (`Fail-Closed`) ou Internet via votre propre relais [`deploy/iroh-relay.toml`](../deploy/iroh-relay.toml).
+- **4 modes réseau** : Auto P2P Hole-Punch (par défaut), Wi-Fi + Tailscale (`Fail-Closed`), Tailscale uniquement (`Fail-Closed`) ou votre propre relais auto-hébergé ([`deploy/relay/README.md`](../deploy/relay/README.md)).
 - **Les 5 plateformes natives** : **macOS**, **Windows**, **iOS**, **Android** et **Web Viewer** (WebRTC H.264 standard sans installation via `str0m`).
 
 ---
 
-## Télécharger
+## Télécharger (`v0.1.0`)
 
 Téléchargez les binaires prêts à l'emploi depuis **[GitHub Releases](https://github.com/etheranl/nnremote/releases/latest)** (notes de version : [`CHANGELOG.md`](../CHANGELOG.md)) :
 
-| Plateforme | Fichier | Prérequis |
-| --- | --- | --- |
-| **macOS** | `NNRemote-v0.1.0-macos-arm64.dmg` / `.zip` | Apple Silicon, macOS 14+ |
-| **Windows** | `NNRemote-v0.1.0-windows-x64.exe` / `.zip` | Windows 10 2004+ / 11 (x64) |
-| **Android** | `NNRemote-v0.1.0-android-universal.apk` | Android 8.0+ |
-| **Web / Linux** | `nn-web-v0.1.0-linux-x64.tar.gz` | Passerelle navigateur WebRTC |
-| **Empreintes** | `SHA256SUMS.txt` | `sha256sum -c SHA256SUMS.txt` |
+| Plateforme | Fichier | Taille | Prérequis |
+| --- | --- | ---: | --- |
+| **macOS** | `NNRemote-v0.1.0-macos-arm64.dmg` / `.zip` | **5,3 Mo** / **4,8 Mo** | Apple Silicon, macOS 14+ |
+| **Windows (Installeur)** | `NNRemote-v0.1.0-windows-x64-setup.exe` | **10,3 Mo** | Windows 10 2004+ / 11 (x64) + service UAC |
+| **Windows (Portable)** | `NNRemote-v0.1.0-windows-x64.exe` / `.zip` | **8,7 Mo** | Exécutable autonome sans installation |
+| **Android** | `NNRemote-v0.1.0-android-universal.apk` | **30,2 Mo** | Android 8.0+ (`arm64-v8a` &amp; `x86_64`) |
+| **Web / Linux &amp; macOS** | `nn-web-v0.1.0-linux-x64.tar.gz` / `macos-arm64` | **7,1 Mo** / **5,8 Mo** | Passerelle navigateur WebRTC |
+| **Empreintes** | `SHA256SUMS.txt` | — | `sha256sum -c SHA256SUMS.txt` |
 
 ---
 
@@ -122,7 +144,7 @@ cargo run --release -p nn-web -- --bind 127.0.0.1:8420
 cargo test --workspace
 cargo run --release -p nn-cli -- bench-perf
 cargo run --release -p nn-cli -- bench-d3 --congestion bbr3
-cargo run --release -p nn-cli -- bench-fec
+cargo run --release -p nn-cli -- bench-fec --frames 300 --frame-kb 24
 ```
 
-Architecture détaillée : [`docs/ARCHITECTURE.md`](ARCHITECTURE.md).
+Documentation : [`docs/ARCHITECTURE.md`](ARCHITECTURE.md) · [`deploy/relay/README.md`](../deploy/relay/README.md) · Licence : [MIT](../LICENSE-MIT) / [Apache-2.0](../LICENSE-APACHE).
