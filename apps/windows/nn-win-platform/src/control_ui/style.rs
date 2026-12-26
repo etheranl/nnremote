@@ -14,10 +14,47 @@ use windows::Win32::UI::Controls::{
 };
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
+use windows::Win32::UI::Shell::SHCreateMemStream;
 use windows::Win32::UI::WindowsAndMessaging::{
     DrawIconEx, SetWindowPos, DI_NORMAL, HICON, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, WINDOW_STYLE, WM_GETFONT,
 };
+
+const BRAND_WORDMARK_LIGHT_PNG: &[u8] =
+    include_bytes!("../../../../../assets/logo/nnremote-brand-text-light.png");
+const BRAND_WORDMARK_DARK_PNG: &[u8] =
+    include_bytes!("../../../../../assets/logo/nnremote-brand-text-dark.png");
+
+/// 使用 GDI+ 双三次高质量抗锯齿绘制固定品牌字标图（零系统字体依赖，跨平台视觉完全一致）。
+unsafe fn draw_brand_wordmark(dc: HDC, rc: RECT, dark: bool) {
+    let bytes = if dark {
+        BRAND_WORDMARK_DARK_PNG
+    } else {
+        BRAND_WORDMARK_LIGHT_PNG
+    };
+    let Some(stream) = SHCreateMemStream(Some(bytes)) else {
+        return;
+    };
+    let mut bitmap: *mut gdip::GpBitmap = std::ptr::null_mut();
+    if gdip::GdipCreateBitmapFromStream(&stream, &mut bitmap) != gdip::Ok || bitmap.is_null() {
+        return;
+    }
+    let mut graphics: *mut gdip::GpGraphics = std::ptr::null_mut();
+    if gdip::GdipCreateFromHDC(dc, &mut graphics) == gdip::Ok && !graphics.is_null() {
+        let _ = gdip::GdipSetInterpolationMode(graphics, gdip::InterpolationModeHighQualityBicubic);
+        let _ = gdip::GdipSetSmoothingMode(graphics, gdip::SmoothingModeAntiAlias);
+        let _ = gdip::GdipDrawImageRectI(
+            graphics,
+            bitmap.cast(),
+            rc.left,
+            rc.top,
+            (rc.right - rc.left).max(1),
+            (rc.bottom - rc.top).max(1),
+        );
+        let _ = gdip::GdipDeleteGraphics(graphics);
+    }
+    let _ = gdip::GdipDisposeImage(bitmap.cast());
+}
 
 type Slot = (i32, i32, i32, i32);
 
@@ -648,6 +685,7 @@ pub(super) unsafe fn paint_home(dc: HDC, state: &ControlWndState) {
         None,
         DI_NORMAL,
     );
+    draw_brand_wordmark(dc, m.rc((c.left + 30, 19, 106, 18)), p.dark);
     stroke(
         dc,
         1,

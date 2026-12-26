@@ -67,7 +67,16 @@ private struct ConnectionView: View {
                                 .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                                 .accessibilityHidden(true)
                         }
-                        Text("NNRemote").font(.headline)
+                        if let wm = UIImage(named: "BrandWordmark") {
+                            Image(uiImage: wm)
+                                .resizable()
+                                .interpolation(.high)
+                                .scaledToFit()
+                                .frame(height: 17)
+                                .accessibilityLabel("NNRemote")
+                        } else {
+                            Text("NNRemote").font(.headline)
+                        }
                     }
                 }
                 ToolbarItem(placement: .topBarTrailing) {

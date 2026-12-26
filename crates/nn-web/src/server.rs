@@ -30,6 +30,7 @@ use crate::webrtc::{cursor_shape_name, start_webrtc_peer, GatewayToBrowserMsg, W
 const INDEX_HTML: &str = include_str!("../web/index.html");
 const MANIFEST_JSON: &str = include_str!("../web/manifest.webmanifest");
 const LOGO_SVG: &str = include_str!("../../../assets/logo/nnremote-logo.svg");
+const WORDMARK_SVG: &str = include_str!("../../../assets/logo/nnremote-brand-text.svg");
 const ICON_192_PNG: &[u8] = include_bytes!("../../../assets/logo/nnremote-icon-192.png");
 
 struct ActiveGatewaySession {
@@ -137,6 +138,7 @@ pub fn build_router(data_dir: PathBuf, bind_ip: IpAddr) -> Router {
     Router::new()
         .route("/", get(serve_index))
         .route("/favicon.svg", get(serve_logo_svg))
+        .route("/wordmark.svg", get(serve_wordmark_svg))
         .route("/icon-192.png", get(serve_icon_png))
         .route("/manifest.webmanifest", get(serve_manifest))
         .route("/api/status", get(api_status))
@@ -152,6 +154,10 @@ async fn serve_index() -> Html<&'static str> {
 
 async fn serve_logo_svg() -> Response {
     ([(header::CONTENT_TYPE, "image/svg+xml")], LOGO_SVG).into_response()
+}
+
+async fn serve_wordmark_svg() -> Response {
+    ([(header::CONTENT_TYPE, "image/svg+xml")], WORDMARK_SVG).into_response()
 }
 
 async fn serve_icon_png() -> Response {

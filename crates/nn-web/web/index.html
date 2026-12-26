@@ -89,11 +89,13 @@
 
     .brand {
       display: flex; align-items: center; gap: 9px;
-      font-weight: 600; font-size: 14.5px; letter-spacing: -0.01em;
     }
-    .brand img {
+    .brand img.brand-icon {
       width: 24px; height: 24px; border-radius: 6px;
       border: 0.5px solid var(--border);
+    }
+    .brand img.brand-wordmark {
+      height: 17px; width: auto; display: block;
     }
 
     .icon-svg {
@@ -453,8 +455,8 @@
   <!-- Clean Landing Top Bar -->
   <header class="landing-bar">
     <div class="brand">
-      <img src="/favicon.svg" alt="NNRemote" />
-      <span>NNRemote</span>
+      <img class="brand-icon" src="/favicon.svg" alt="" aria-hidden="true" />
+      <img class="brand-wordmark" src="/wordmark.svg" alt="NNRemote" />
     </div>
     <select id="langSelect" aria-label="Language">
       <option value="auto" data-i18n="lang_auto">System Default</option>

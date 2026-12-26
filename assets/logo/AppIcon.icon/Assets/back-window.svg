@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <linearGradient id="nnMint" x1="390" y1="182" x2="838" y2="674" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#10B981"/>
+    </linearGradient>
+    <linearGradient id="nnGlassMint" x1="416" y1="208" x2="812" y2="648" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#10B981" stop-opacity="0.08"/>
+    </linearGradient>
+  </defs>
+  <rect x="416" y="208" width="396" height="440" rx="72" fill="url(#nnGlassMint)"/>
+  <path d="M786 428L786 576C786 601.41 765.41 622 740 622L488 622C462.59 622 442 601.41 442 576L442 280C442 254.59 462.59 234 488 234L740 234C765.41 234 786 254.59 786 280L786 428ZM838 428L838 280C838 225.88 794.12 182 740 182L488 182C433.88 182 390 225.88 390 280L390 576C390 630.12 433.88 674 488 674L740 674C794.12 674 838 630.12 838 576L838 428Z" fill="url(#nnMint)"/>
+</svg>

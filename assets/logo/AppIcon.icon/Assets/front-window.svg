@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <linearGradient id="nnGlassFront" x1="212" y1="376" x2="608" y2="816" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1E3A8A" stop-opacity="0.96"/>
+      <stop offset="100%" stop-color="#0E2050" stop-opacity="0.99"/>
+    </linearGradient>
+  </defs>
+  <rect x="212" y="376" width="396" height="440" rx="72" fill="url(#nnGlassFront)"/>
+  <rect x="238" y="402" width="344" height="388" rx="48" fill="#FFFFFF" fill-opacity="0.07"/>
+  <path d="M634 486L634 448C634 393.88 590.12 350 536 350L284 350C229.88 350 186 393.88 186 448L186 744C186 798.12 229.88 842 284 842L536 842C590.12 842 634 798.12 634 744L634 636L582 636L582 744C582 769.41 561.41 790 536 790L284 790C258.59 790 238 769.41 238 744L238 448C238 422.59 258.59 402 284 402L536 402C561.41 402 582 422.59 582 448L582 486L634 486Z" fill="#FFFFFF"/>
+</svg>

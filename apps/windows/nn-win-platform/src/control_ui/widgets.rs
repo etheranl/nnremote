@@ -256,7 +256,7 @@ pub(super) unsafe fn layout_home(hwnd: HWND, s: &mut ControlWndState) {
         x -= 178;
     }
     put(w.update_action_btn, mode.update, (x, 11, 168, 32), f.small);
-    put(w.brand_title, true, (c.left + 30, 17, 112, 22), f.title);
+    put(w.brand_title, false, (c.left + 30, 17, 112, 22), f.title);
     put(
         w.policy_badge,
         s.custom_policy && x - c.left > 340,

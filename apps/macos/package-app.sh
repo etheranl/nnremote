@@ -18,8 +18,29 @@ chmod +x "$APP_DIR/Contents/MacOS/NNRemote"
 if [ "$MODE" = "release" ]; then
   strip -x "$APP_DIR/Contents/MacOS/NNRemote" || true
 fi
-if [ -f "$ROOT_DIR/assets/logo/NNRemote.icns" ]; then
-  cp "$ROOT_DIR/assets/logo/NNRemote.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"
+if [ -d "$ROOT_DIR/assets/logo/AppIcon.icon" ] && xcrun --find actool >/dev/null 2>&1; then
+  TMP_ICON_PLIST="$(mktemp /tmp/nnremote-icon-plist.XXXXXX)"
+  if xcrun actool "$ROOT_DIR/assets/logo/AppIcon.icon" \
+    --compile "$APP_DIR/Contents/Resources" \
+    --output-format human-readable-text \
+    --optimization space \
+    --output-partial-info-plist "$TMP_ICON_PLIST" \
+    --app-icon AppIcon \
+    --include-all-app-icons \
+    --enable-on-demand-resources NO \
+    --development-region en \
+    --target-device mac \
+    --minimum-deployment-target 14.0 \
+    --platform macosx >/dev/null 2>&1; then
+    true
+  else
+    [ -f "$ROOT_DIR/assets/logo/Assets.car" ] && cp "$ROOT_DIR/assets/logo/Assets.car" "$APP_DIR/Contents/Resources/Assets.car"
+    [ -f "$ROOT_DIR/assets/logo/NNRemote.icns" ] && cp "$ROOT_DIR/assets/logo/NNRemote.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"
+  fi
+  rm -f "$TMP_ICON_PLIST"
+else
+  [ -f "$ROOT_DIR/assets/logo/Assets.car" ] && cp "$ROOT_DIR/assets/logo/Assets.car" "$APP_DIR/Contents/Resources/Assets.car"
+  [ -f "$ROOT_DIR/assets/logo/NNRemote.icns" ] && cp "$ROOT_DIR/assets/logo/NNRemote.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"
 fi
 
 cat > "$APP_DIR/Contents/Info.plist" <<PLIST
@@ -40,6 +61,8 @@ cat > "$APP_DIR/Contents/Info.plist" <<PLIST
   <key>CFBundleDisplayName</key>
   <string>NNRemote</string>
   <key>CFBundleIconFile</key>
+  <string>AppIcon</string>
+  <key>CFBundleIconName</key>
   <string>AppIcon</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>

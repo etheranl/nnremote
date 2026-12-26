@@ -1,5 +1,9 @@
 <p align="center">
-  <img src="../assets/logo/nnremote-wordmark.svg" alt="NNRemote Logo" width="420" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../assets/logo/nnremote-wordmark-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="../assets/logo/nnremote-wordmark-light.svg" />
+    <img src="../assets/logo/nnremote-wordmark-light.svg" alt="NNRemote" width="420" />
+  </picture>
 </p>
 
 <p align="center">

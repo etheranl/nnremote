@@ -142,10 +142,12 @@ internal class MobileHome(
             pad(8, 4)
             place(back, 48, 48)
             place(ImageView(context).apply { setImageResource(R.mipmap.ic_launcher) }, 26, 26, start = 6)
-            place(ui.label("NNRemote", 19, ui.text, true).apply {
-                maxLines = 1
-                ellipsize = TextUtils.TruncateAt.END
-            }, 0, weight = 1f, start = 9)
+            place(ImageView(context).apply {
+                setImageResource(R.drawable.ic_nnremote_wordmark)
+                scaleType = ImageView.ScaleType.FIT_START
+                contentDescription = "NNRemote"
+            }, 118, 20, start = 9)
+            place(android.view.View(context), 0, weight = 1f)
             place(gear, 48, 48)
         }
         view.place(top)

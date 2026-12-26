@@ -2215,9 +2215,7 @@ struct ContentView: View {
             ToolbarItem(placement: .navigation) {
                 HStack(spacing: 8) {
                     BrandLogoView(size: 20)
-                    Text("NNRemote")
-                        .font(.system(size: 13.5, weight: .semibold))
-                        .foregroundStyle(.primary)
+                    BrandWordmarkView(height: 14.5)
                 }
                 .padding(.leading, 4)
             }
