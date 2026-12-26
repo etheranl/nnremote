@@ -13,6 +13,7 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 ### Desktop
 
+- The new NNRemote wordmark supports light and dark appearances across desktop, mobile and web. macOS also gains a layered app icon.
 - Windows groups sharing and connecting into two panels with light and dark themes, per-monitor scaling and five settings pages.
 - Windows and macOS show connected clients and let the host end individual sessions. The statistics overlay shows live connection and video metrics.
 - Desktop updates check downloaded files against the published SHA-256 checksums. The Windows builds are unsigned and the macOS app is ad hoc signed.

@@ -146,8 +146,7 @@ internal class MobileHome(
                 setImageResource(R.drawable.ic_nnremote_wordmark)
                 scaleType = ImageView.ScaleType.FIT_START
                 contentDescription = "NNRemote"
-            }, 118, 20, start = 9)
-            place(android.view.View(context), 0, weight = 1f)
+            }, 0, 20, weight = 1f, start = 9)
             place(gear, 48, 48)
         }
         view.place(top)
