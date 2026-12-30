@@ -1,11 +1,13 @@
 import Foundation
 import CNNCore
 
-/// 对应 `nn-core` 的网络策略枚举。
+/// 对应 `nn-core` 的网络策略枚举（首项为默认「自动」，其余各档严格对应独立连接方式）。
 public enum NNNetworkPolicy: UInt8, CaseIterable, Identifiable, Sendable {
+    case auto = 6
     case publicP2P = 5
-    case lanAndTailnet = 2
+    case lanOnly = 7
     case tailnetOnly = 1
+    case lanAndTailnet = 2
     case allowSelfHostedWan = 3
     case loopbackOnly = 4
 
@@ -13,11 +15,79 @@ public enum NNNetworkPolicy: UInt8, CaseIterable, Identifiable, Sendable {
 
     public var displayName: String {
         switch self {
-        case .publicP2P: return "自动公网打洞（推荐 · 免配置）"
-        case .tailnetOnly: return "仅 Tailscale（严禁 LAN/公网）"
-        case .lanAndTailnet: return "仅局域网 + Tailscale（无公网）"
+        case .auto: return "自动（按速度优选最快路径 · 推荐）"
+        case .publicP2P: return "公网 P2P 打洞（跨网直连）"
+        case .lanOnly: return "仅局域网（禁止公网）"
+        case .tailnetOnly: return "仅 Tailscale（禁止公网）"
+        case .lanAndTailnet: return "局域网 + Tailscale（禁止公网）"
         case .allowSelfHostedWan: return "自建公网中继（私有部署）"
         case .loopbackOnly: return "仅本机回环（自测）"
+        }
+    }
+}
+
+/// 根据活动连接路径识别直连类型，让用户直观看到「自动」模式已优选局域网 / Tailscale / IPv6 / P2P 或回退中继。
+public enum NNConnectionTransportKind: Sendable, Equatable {
+    case lanDirect
+    case tailscaleDirect
+    case ipv6Direct
+    case p2pDirect
+    case relay
+
+    public static func cleanRemoteAddr(_ raw: String) -> String {
+        if raw.hasPrefix("ip:") { return String(raw.dropFirst(3)) }
+        if raw.hasPrefix("relay:") { return String(raw.dropFirst(6)) }
+        return raw
+    }
+
+    public static func classify(isRelay: Bool, remoteAddr: String) -> Self {
+        if isRelay { return .relay }
+        let host = cleanRemoteAddr(remoteAddr)
+        if host.hasPrefix("["), let close = host.firstIndex(of: "]") {
+            let ip6 = String(host[host.index(after: host.startIndex)..<close]).lowercased()
+            if ip6.hasPrefix("fd7a:115c:a1e0:") { return .tailscaleDirect }
+            if ip6.hasPrefix("fc") || ip6.hasPrefix("fd") { return .lanDirect }
+            return .ipv6Direct
+        }
+        let ip4Str = host.split(separator: ":").first.map(String.init) ?? host
+        let octets = ip4Str.split(separator: ".").compactMap { UInt8($0) }
+        if octets.count == 4 {
+            let a = octets[0], b = octets[1]
+            if a == 100 && (64...127).contains(b) { return .tailscaleDirect }
+            if a == 10 || (a == 192 && b == 168) || (a == 172 && (16...31).contains(b)) {
+                return .lanDirect
+            }
+        }
+        return .p2pDirect
+    }
+
+    public var i18nKey: String {
+        switch self {
+        case .lanDirect: return "path.lan"
+        case .tailscaleDirect: return "path.tailscale"
+        case .ipv6Direct: return "path.ipv6"
+        case .p2pDirect: return "path.p2p"
+        case .relay: return "path.relay"
+        }
+    }
+
+    public var shortLabel: String {
+        switch self {
+        case .lanDirect: return "LAN"
+        case .tailscaleDirect: return "Tailscale"
+        case .ipv6Direct: return "IPv6"
+        case .p2pDirect: return "P2P"
+        case .relay: return "Relay"
+        }
+    }
+
+    public var detailLabel: String {
+        switch self {
+        case .lanDirect: return "LAN Direct"
+        case .tailscaleDirect: return "Tailscale Direct"
+        case .ipv6Direct: return "IPv6 Direct"
+        case .p2pDirect: return "P2P Direct"
+        case .relay: return "Relay"
         }
     }
 }
@@ -26,6 +96,66 @@ public enum NNVideoCodec: UInt8, Sendable {
     case h264_8Bit = 1
     case hevc8BitMain = 2
     case hevc10BitMain10 = 3
+    case hevc8Bit444 = 4
+    case hevc10Bit444 = 5
+
+    public var isHevc: Bool { self != .h264_8Bit }
+    public var is10Bit: Bool { self == .hevc10BitMain10 || self == .hevc10Bit444 }
+    public var is444: Bool { self == .hevc8Bit444 || self == .hevc10Bit444 }
+}
+
+public enum NNVideoColorSpace: UInt8, Sendable {
+    case sdrBt709 = 0
+    case hdr10PqBt2020 = 1
+}
+
+/// 对应 Rust `nn_core::CodecCapabilities` JSON，供 C-ABI v2 握手传入实测能力。
+public struct NNCodecCapabilities: Codable, Equatable, Sendable {
+    public var h264_8bit: Bool
+    public var hevc_8bit_main: Bool
+    public var hevc_10bit_main10: Bool
+    public var max_width: UInt32
+    public var max_height: UInt32
+    public var max_fps: UInt32
+    public var hevc_8bit_444: Bool
+    public var hevc_10bit_444: Bool
+    public var hdr10_pq: Bool
+    public var max_bitrate_mbps: UInt32
+    public var max_fps_444: UInt32
+    public var max_fps_hdr10: UInt32
+
+    public init(
+        h264_8bit: Bool = true,
+        hevc_8bit_main: Bool = false,
+        hevc_10bit_main10: Bool = false,
+        max_width: UInt32 = 3840,
+        max_height: UInt32 = 2160,
+        max_fps: UInt32 = 144,
+        hevc_8bit_444: Bool = false,
+        hevc_10bit_444: Bool = false,
+        hdr10_pq: Bool = false,
+        max_bitrate_mbps: UInt32 = 500,
+        max_fps_444: UInt32 = 0,
+        max_fps_hdr10: UInt32 = 0
+    ) {
+        self.h264_8bit = h264_8bit
+        self.hevc_8bit_main = hevc_8bit_main
+        self.hevc_10bit_main10 = hevc_10bit_main10
+        self.max_width = max_width
+        self.max_height = max_height
+        self.max_fps = max_fps
+        self.hevc_8bit_444 = hevc_8bit_444
+        self.hevc_10bit_444 = hevc_10bit_444
+        self.hdr10_pq = hdr10_pq
+        self.max_bitrate_mbps = max_bitrate_mbps
+        self.max_fps_444 = max_fps_444
+        self.max_fps_hdr10 = max_fps_hdr10
+    }
+
+    public func toJsonString() -> String? {
+        guard let data = try? JSONEncoder().encode(self) else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
 }
 
 public enum NNFrameKind: UInt8, Sendable {
@@ -34,7 +164,7 @@ public enum NNFrameKind: UInt8, Sendable {
     case nonReference = 3
 }
 
-public enum NNShareScopeKind: UInt8 {
+public enum NNShareScopeKind: UInt8, Sendable {
     case singleWindow = 1
     case authorizedApp = 2
     case display = 3
@@ -70,12 +200,119 @@ public struct NNAuthorizedController: Codable, Identifiable, Equatable {
     public var id: String { controller_id }
 }
 
-public struct NNPathSnapshot: Codable, Equatable {
+public struct NNPathSnapshot: Codable, Equatable, Sendable {
     public let remote_addr: String
     public let is_selected: Bool
     public let is_direct_ip: Bool
     public let is_relay: Bool
     public let rtt_ms: Double
+    public let rx_bps: UInt64
+    public let tx_bps: UInt64
+    public let peak_bps: UInt64
+    public let max_bandwidth_bps: UInt64
+    public let protocol_cap_bps: UInt64
+    public let cwnd_bytes: UInt64
+    public let loss_pct: Float
+    public let is_probed_candidate: Bool
+    public let host_bbr_bandwidth_bps: UInt64
+    public let queue_delay_ms: Double
+    public let bandwidth_measured: Bool
+    public let is_low_bandwidth_trap: Bool
+
+    public init(
+        remote_addr: String,
+        is_selected: Bool,
+        is_direct_ip: Bool,
+        is_relay: Bool,
+        rtt_ms: Double,
+        rx_bps: UInt64 = 0,
+        tx_bps: UInt64 = 0,
+        peak_bps: UInt64 = 0,
+        max_bandwidth_bps: UInt64 = 0,
+        protocol_cap_bps: UInt64 = 0,
+        cwnd_bytes: UInt64 = 0,
+        loss_pct: Float = 0,
+        is_probed_candidate: Bool = false,
+        host_bbr_bandwidth_bps: UInt64 = 0,
+        queue_delay_ms: Double = 0,
+        bandwidth_measured: Bool = false,
+        is_low_bandwidth_trap: Bool = false
+    ) {
+        self.remote_addr = remote_addr
+        self.is_selected = is_selected
+        self.is_direct_ip = is_direct_ip
+        self.is_relay = is_relay
+        self.rtt_ms = rtt_ms
+        self.rx_bps = rx_bps
+        self.tx_bps = tx_bps
+        self.peak_bps = peak_bps
+        self.max_bandwidth_bps = max_bandwidth_bps
+        self.protocol_cap_bps = protocol_cap_bps
+        self.cwnd_bytes = cwnd_bytes
+        self.loss_pct = loss_pct
+        self.is_probed_candidate = is_probed_candidate
+        self.host_bbr_bandwidth_bps = host_bbr_bandwidth_bps
+        self.queue_delay_ms = queue_delay_ms
+        self.bandwidth_measured = bandwidth_measured
+        self.is_low_bandwidth_trap = is_low_bandwidth_trap
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case remote_addr, is_selected, is_direct_ip, is_relay, rtt_ms
+        case rx_bps, tx_bps, peak_bps, max_bandwidth_bps, protocol_cap_bps
+        case cwnd_bytes, loss_pct, is_probed_candidate
+        case host_bbr_bandwidth_bps, queue_delay_ms, bandwidth_measured, is_low_bandwidth_trap
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        remote_addr = try c.decode(String.self, forKey: .remote_addr)
+        is_selected = try c.decode(Bool.self, forKey: .is_selected)
+        is_direct_ip = try c.decode(Bool.self, forKey: .is_direct_ip)
+        is_relay = try c.decode(Bool.self, forKey: .is_relay)
+        rtt_ms = try c.decode(Double.self, forKey: .rtt_ms)
+        rx_bps = try c.decodeIfPresent(UInt64.self, forKey: .rx_bps) ?? 0
+        tx_bps = try c.decodeIfPresent(UInt64.self, forKey: .tx_bps) ?? 0
+        peak_bps = try c.decodeIfPresent(UInt64.self, forKey: .peak_bps) ?? 0
+        let defaultCap: UInt64 = is_relay ? 12_000_000 : 500_000_000
+        protocol_cap_bps = try c.decodeIfPresent(UInt64.self, forKey: .protocol_cap_bps) ?? defaultCap
+        max_bandwidth_bps = try c.decodeIfPresent(UInt64.self, forKey: .max_bandwidth_bps) ?? protocol_cap_bps
+        cwnd_bytes = try c.decodeIfPresent(UInt64.self, forKey: .cwnd_bytes) ?? 0
+        loss_pct = try c.decodeIfPresent(Float.self, forKey: .loss_pct) ?? 0
+        is_probed_candidate = try c.decodeIfPresent(Bool.self, forKey: .is_probed_candidate) ?? false
+        host_bbr_bandwidth_bps = try c.decodeIfPresent(UInt64.self, forKey: .host_bbr_bandwidth_bps) ?? 0
+        queue_delay_ms = try c.decodeIfPresent(Double.self, forKey: .queue_delay_ms) ?? 0
+        bandwidth_measured = try c.decodeIfPresent(Bool.self, forKey: .bandwidth_measured) ?? false
+        is_low_bandwidth_trap = try c.decodeIfPresent(Bool.self, forKey: .is_low_bandwidth_trap) ?? false
+    }
+}
+
+/// 单通道主动突发测速结果（对应 Rust `nn_core::ChannelProbeResult`）。
+public struct NNChannelProbeResult: Codable, Equatable, Sendable, Identifiable {
+    public var id: UInt8 { policy_id }
+    public let policy_id: UInt8
+    public let channel_kind: String
+    public let reachable: Bool
+    public let is_relay: Bool
+    public let remote_addr: String
+    public let idle_rtt_ms: Double
+    public let loaded_rtt_ms: Double
+    public let measured_bandwidth_bps: UInt64
+    public let protocol_cap_bps: UInt64
+    public let score: Double
+    public let is_low_bandwidth_trap: Bool
+    public let note: String
+}
+
+/// 一次全通道顺序主动测速的汇总报告（对应 Rust `nn_core::ChannelProbeReport`）。
+public struct NNChannelProbeReport: Codable, Equatable, Sendable {
+    public let host_id: String
+    public let high_spec_target: Bool
+    public let measured_at_unix_s: UInt64
+    public let channels: [NNChannelProbeResult]
+    public let recommended_policy_id: UInt8?
+    public let recommended_channel_kind: String?
+    public let recommendation_reason: String
 }
 
 /// Parsec 风格 NAT / UPnP / 路径诊断快照（对应 Rust `nn_core::NatDiagnostics`）。
@@ -149,16 +386,42 @@ public struct NNDisplayModesInfo: Codable, Equatable, Sendable {
     }
 }
 
-/// Parsec / UU 远程风格流媒体偏好（帧率上限 / 码率上限 / 光标烘焙模式）。
+/// Parsec / UU 远程风格流媒体偏好（帧率上限 / 码率上限 / HDR / 4:4:4 / 光标烘焙模式）。
+public struct NNVideoStatus: Decodable, Sendable, Equatable {
+    public let negotiatedLimit: UInt32
+    public let effectiveFps: UInt32?
+    public let confirmed: Bool
+    public let peerMinor: UInt16?
+    public let lastAccepted: Bool?
+    public let geometry: UInt64
+    public let brokenThrough: UInt64?
+    public let colorSpace: String?
+    public let chroma: String?
+    public let sdrWhiteNits: UInt16?
+    public let maxLuminanceNits: UInt16?
+    public let codecConfigGen: UInt32?
+    public let codec: UInt8?
+}
+
 public struct NNStreamPreferences: Equatable, Sendable {
     public let maxFps: UInt32
     public let maxBitrateMbps: UInt32
     public let showRemoteCursor: Bool
+    public let prefer444: Bool
+    public let preferHdr: Bool
 
-    public init(maxFps: UInt32 = 60, maxBitrateMbps: UInt32 = 0, showRemoteCursor: Bool = false) {
+    public init(
+        maxFps: UInt32 = 60,
+        maxBitrateMbps: UInt32 = 0,
+        showRemoteCursor: Bool = false,
+        prefer444: Bool = false,
+        preferHdr: Bool = false
+    ) {
         self.maxFps = maxFps
         self.maxBitrateMbps = maxBitrateMbps
         self.showRemoteCursor = showRemoteCursor
+        self.prefer444 = prefer444
+        self.preferHdr = preferHdr
     }
 }
 
@@ -213,6 +476,8 @@ public struct NNRemoteWindowInfo: Codable, Identifiable, Equatable {
 }
 
 public struct NNReceivedVideoFrame: Sendable {
+    /// 仅用于本进程区分重连前后的回调，不上网、不写入日志。
+    public let connectionID: UUID
     public let windowEpoch: UInt64
     public let geometryEpoch: UInt64
     public let codecConfigGen: UInt32
@@ -287,6 +552,33 @@ public final class NNRuntime: @unchecked Sendable {
         defer { nn_string_free(cstr) }
         let json = String(cString: cstr)
         return (try? JSONDecoder().decode([NNKnownHostRecord].self, from: Data(json.utf8))) ?? []
+    }
+
+    /// 顺序主动探测目标主机各独立通道（LAN / Tailscale / 公网 P2P / 自建中继）的真实带宽与空载/满载延迟。
+    public func probeChannels(
+        dataDir: String,
+        hostId: String,
+        relayUrl: String? = nil,
+        clientLabel: String = "macOS-NNRemote",
+        highSpecTarget: Bool = false
+    ) -> NNChannelProbeReport? {
+        let cstr: UnsafeMutablePointer<CChar>? = dataDir.withCString { dirPtr in
+            hostId.withCString { hostPtr in
+                clientLabel.withCString { labelPtr in
+                    if let relay = relayUrl, !relay.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        return relay.withCString { relayPtr in
+                            nn_probe_channels_json(raw, dirPtr, hostPtr, relayPtr, labelPtr, highSpecTarget ? 1 : 0)
+                        }
+                    } else {
+                        return nn_probe_channels_json(raw, dirPtr, hostPtr, nil, labelPtr, highSpecTarget ? 1 : 0)
+                    }
+                }
+            }
+        }
+        guard let cstr else { return nil }
+        defer { nn_string_free(cstr) }
+        let json = String(cString: cstr)
+        return try? JSONDecoder().decode(NNChannelProbeReport.self, from: Data(json.utf8))
     }
 
     public static func updateCheckUrls(customUrl: String? = nil) -> [String] {
@@ -401,6 +693,57 @@ public struct NNReceivedFileInfo: Equatable {
     public let totalBytes: UInt64
 }
 
+/// 对应 Rust `NnCaptureSpecC`（`PROTOCOL_MINOR >= 2` 确认式 Host 采集规格）。
+public struct NNHostCaptureSpec: Equatable, Sendable {
+    public let captureId: UInt64
+    public let scopeKind: NNShareScopeKind
+    public let targetId: UInt64
+    public let codec: NNVideoCodec
+    public let colorSpace: NNVideoColorSpace
+    public let maxWidth: UInt32
+    public let maxHeight: UInt32
+    public let maxFps: UInt32
+    public let maxBitrateMbps: UInt32
+    public let showRemoteCursor: Bool
+
+    public init(
+        captureId: UInt64,
+        scopeKind: NNShareScopeKind,
+        targetId: UInt64,
+        codec: NNVideoCodec,
+        colorSpace: NNVideoColorSpace,
+        maxWidth: UInt32,
+        maxHeight: UInt32,
+        maxFps: UInt32,
+        maxBitrateMbps: UInt32,
+        showRemoteCursor: Bool
+    ) {
+        self.captureId = captureId
+        self.scopeKind = scopeKind
+        self.targetId = targetId
+        self.codec = codec
+        self.colorSpace = colorSpace
+        self.maxWidth = maxWidth
+        self.maxHeight = maxHeight
+        self.maxFps = maxFps
+        self.maxBitrateMbps = maxBitrateMbps
+        self.showRemoteCursor = showRemoteCursor
+    }
+}
+
+/// 对应 Rust `NnTargetDisplayStateC`（目标显示器当前 HDR 与参考白点状态）。
+public struct NNTargetDisplayState: Equatable, Sendable {
+    public let hdrActive: Bool
+    public let sdrWhiteNits: UInt16
+    public let maxLuminanceNits: UInt16
+
+    public init(hdrActive: Bool = false, sdrWhiteNits: UInt16 = 203, maxLuminanceNits: UInt16 = 0) {
+        self.hdrActive = hdrActive
+        self.sdrWhiteNits = sdrWhiteNits
+        self.maxLuminanceNits = maxLuminanceNits
+    }
+}
+
 public protocol NNHostDelegate: AnyObject {
     func hostDidReceiveSubscribe(windowEpoch: UInt64, scopeKind: NNShareScopeKind, targetId: UInt64, codec: NNVideoCodec)
     func hostDidReceiveUnsubscribe(windowEpoch: UInt64)
@@ -421,6 +764,12 @@ public protocol NNHostDelegate: AnyObject {
     ) -> NNDisplayModesInfo?
     func hostDidUpdateStreamPreferences(_ prefs: NNStreamPreferences)
     func hostDidDisconnectSession()
+    // C-ABI v2 确认式高规格 Host 回调（PROTOCOL_MINOR >= 2）
+    func hostPrepareCapture(_ spec: NNHostCaptureSpec) -> Bool
+    func hostCancelPreparedCapture(captureId: UInt64)
+    func hostActivateCapture(_ spec: NNHostCaptureSpec)
+    func hostDidUpdateTargetBitrate(captureId: UInt64, bitrateBps: UInt32, fecRedundancyPct: UInt8)
+    func hostQueryDisplayState(scopeKind: NNShareScopeKind, targetId: UInt64) -> NNTargetDisplayState
 }
 
 public extension NNHostDelegate {
@@ -436,6 +785,22 @@ public extension NNHostDelegate {
     ) -> NNDisplayModesInfo? { nil }
     func hostDidUpdateStreamPreferences(_ prefs: NNStreamPreferences) {}
     func hostDidDisconnectSession() {}
+    func hostPrepareCapture(_ spec: NNHostCaptureSpec) -> Bool { true }
+    func hostCancelPreparedCapture(captureId: UInt64) {}
+    func hostActivateCapture(_ spec: NNHostCaptureSpec) {
+        hostDidReceiveSubscribe(
+            windowEpoch: spec.captureId,
+            scopeKind: spec.scopeKind,
+            targetId: spec.targetId,
+            codec: spec.codec
+        )
+    }
+    func hostDidUpdateTargetBitrate(captureId: UInt64, bitrateBps: UInt32, fecRedundancyPct: UInt8) {
+        hostDidUpdateBitrateTarget(bitrateBps: bitrateBps, fecRedundancyPct: fecRedundancyPct)
+    }
+    func hostQueryDisplayState(scopeKind: NNShareScopeKind, targetId: UInt64) -> NNTargetDisplayState {
+        NNTargetDisplayState()
+    }
 }
 
 /// Rust Host 会话安全封装。
@@ -452,6 +817,8 @@ public final class NNHostBridge {
         relayUrl: String? = nil,
         supportHevc8Bit: Bool = true,
         udpPort: UInt16 = 0,
+        capabilities: NNCodecCapabilities? = nil,
+        confirmedV2: Bool = false,
         delegate: NNHostDelegate? = nil
     ) {
         self.runtime = runtime
@@ -525,8 +892,63 @@ public final class NNHostBridge {
             }
         )
 
+        let capsJson = capabilities?.toJsonString()
+        let useV2 = confirmedV2 && nn_has_v2_abi() && capsJson != nil
+        var v2Cbs = NnHostVideoCallbacksV2(
+            user_ctx: retained.toOpaque(),
+            prepare_capture: { ctx, specPtr in
+                guard let ctx, let specPtr,
+                      let spec = NNHostBridge.decodeCaptureSpec(specPtr.pointee) else { return -1 }
+                let me = Unmanaged<NNHostBridge>.fromOpaque(ctx).takeUnretainedValue()
+                guard let del = me.delegate else { return -1 }
+                return del.hostPrepareCapture(spec) ? 0 : -1
+            },
+            cancel_prepared_capture: { ctx, captureId in
+                guard let ctx else { return }
+                let me = Unmanaged<NNHostBridge>.fromOpaque(ctx).takeUnretainedValue()
+                me.delegate?.hostCancelPreparedCapture(captureId: captureId)
+            },
+            activate_capture: { ctx, specPtr in
+                guard let ctx, let specPtr,
+                      let spec = NNHostBridge.decodeCaptureSpec(specPtr.pointee) else { return }
+                let me = Unmanaged<NNHostBridge>.fromOpaque(ctx).takeUnretainedValue()
+                me.delegate?.hostActivateCapture(spec)
+            },
+            on_target_bitrate: { ctx, captureId, bitrateBps, fecPct in
+                guard let ctx else { return }
+                let me = Unmanaged<NNHostBridge>.fromOpaque(ctx).takeUnretainedValue()
+                me.delegate?.hostDidUpdateTargetBitrate(
+                    captureId: captureId,
+                    bitrateBps: bitrateBps,
+                    fecRedundancyPct: fecPct
+                )
+            },
+            query_display_state: { ctx, scopeKindRaw, targetId, outPtr in
+                guard let ctx, let outPtr,
+                      let kind = NNShareScopeKind(rawValue: scopeKindRaw) else { return }
+                let me = Unmanaged<NNHostBridge>.fromOpaque(ctx).takeUnretainedValue()
+                let st = me.delegate?.hostQueryDisplayState(scopeKind: kind, targetId: targetId)
+                    ?? NNTargetDisplayState()
+                outPtr.pointee = NnTargetDisplayStateC(
+                    hdr_active: st.hdrActive,
+                    sdr_white_nits: st.sdrWhiteNits,
+                    max_luminance_nits: st.maxLuminanceNits
+                )
+            }
+        )
+
         let started: OpaquePointer? = dataDir.withCString { dirPtr in
-            if let relay = relayUrl, !relay.isEmpty {
+            if useV2, let capsJson {
+                return capsJson.withCString { capsPtr in
+                    if let relay = relayUrl, !relay.isEmpty {
+                        return relay.withCString { relayPtr in
+                            nn_host_start_v2(runtime.raw, dirPtr, policy.rawValue, relayPtr, udpPort, capsPtr, cbs, &v2Cbs)
+                        }
+                    } else {
+                        return nn_host_start_v2(runtime.raw, dirPtr, policy.rawValue, nil, udpPort, capsPtr, cbs, &v2Cbs)
+                    }
+                }
+            } else if let relay = relayUrl, !relay.isEmpty {
                 return relay.withCString { relayPtr in
                     nn_host_start_with_port(runtime.raw, dirPtr, policy.rawValue, relayPtr, supportHevc8Bit, udpPort, cbs)
                 }
@@ -718,6 +1140,42 @@ public final class NNHostBridge {
         }
     }
 
+    private static func decodeCaptureSpec(_ raw: NnCaptureSpecC) -> NNHostCaptureSpec? {
+        guard let kind = NNShareScopeKind(rawValue: raw.scope_kind),
+              let codec = NNVideoCodec(rawValue: raw.codec) else { return nil }
+        let color = NNVideoColorSpace(rawValue: raw.color_space) ?? .sdrBt709
+        return NNHostCaptureSpec(
+            captureId: raw.capture_id,
+            scopeKind: kind,
+            targetId: raw.target_id,
+            codec: codec,
+            colorSpace: color,
+            maxWidth: raw.max_width,
+            maxHeight: raw.max_height,
+            maxFps: raw.max_fps,
+            maxBitrateMbps: raw.max_bitrate_mbps,
+            showRemoteCursor: raw.show_remote_cursor
+        )
+    }
+
+    /// 通知 `nn-core` 目标显示器系统 HDR 开关或 SDR 白点已变更（触发门控定向推送或原子热切）。
+    @discardableResult
+    public func notifyDisplayColorChange(
+        scopeKind: NNShareScopeKind,
+        targetId: UInt64,
+        state: NNTargetDisplayState
+    ) -> Bool {
+        guard let raw, nn_has_v2_abi() else { return false }
+        return nn_host_notify_display_color_change_v1(
+            raw,
+            scopeKind.rawValue,
+            targetId,
+            state.hdrActive,
+            state.sdrWhiteNits,
+            state.maxLuminanceNits
+        ) == 0
+    }
+
     public func stop() {
         if let raw {
             nn_host_stop(raw)
@@ -736,14 +1194,33 @@ public final class NNHostBridge {
 
 /// Rust Controller 会话安全封装。
 public final class NNControllerBridge: @unchecked Sendable {
+    public let connectionID = UUID()
     private let runtime: NNRuntime
-    private var raw: OpaquePointer?
+    // Each call holds a strong reference while using Rust. A disconnect closes admission
+    // immediately, but does not destroy an in-flight RPC or free its callback context.
+    private final class Handle {
+        let pointer: OpaquePointer
+        let owner: Unmanaged<NNControllerBridge>
+
+        init(_ pointer: OpaquePointer, _ owner: Unmanaged<NNControllerBridge>) {
+            self.pointer = pointer
+            self.owner = owner
+        }
+
+        deinit {
+            nn_controller_disconnect(pointer)
+            owner.release()
+        }
+    }
+
+    private let lock = NSLock()
+    private var handle: Handle?
+    private func borrow() -> Handle? { lock.withLock { handle } }
     private let onVideoFrame: (NNReceivedVideoFrame) -> Void
     private let onClipboardText: ((String) -> Void)?
     private let onCursorShape: ((NNCursorShape, Bool, Bool) -> Void)?
     private var onAudioPcm: ((UInt64, UInt32, UInt8, UnsafePointer<Int16>, Int) -> Void)?
     private var onFileReceived: ((NNReceivedFileInfo) -> Void)?
-    private var unmanagedSelf: Unmanaged<NNControllerBridge>?
 
     private func makeCallbacks(retained: Unmanaged<NNControllerBridge>) -> NnControllerCallbacksC {
         NnControllerCallbacksC(
@@ -754,7 +1231,9 @@ public final class NNControllerBridge: @unchecked Sendable {
                 guard let codec = NNVideoCodec(rawValue: h.codec),
                       let kind = NNFrameKind(rawValue: h.kind) else { return }
                 let copied = Data(bytes: dataPtr, count: len)
+                let me = Unmanaged<NNControllerBridge>.fromOpaque(ctx).takeUnretainedValue()
                 let frame = NNReceivedVideoFrame(
+                    connectionID: me.connectionID,
                     windowEpoch: h.window_epoch,
                     geometryEpoch: h.geometry_epoch,
                     codecConfigGen: h.codec_config_gen,
@@ -769,7 +1248,6 @@ public final class NNControllerBridge: @unchecked Sendable {
                     visibleHeight: h.visible_height,
                     data: copied
                 )
-                let me = Unmanaged<NNControllerBridge>.fromOpaque(ctx).takeUnretainedValue()
                 me.onVideoFrame(frame)
             },
             on_clipboard_text: { ctx, textPtr in
@@ -794,6 +1272,7 @@ public final class NNControllerBridge: @unchecked Sendable {
         ticket: String,
         clientLabel: String = "macOS-NNRemote",
         supportHevc8Bit: Bool = true,
+        capabilities: NNCodecCapabilities? = nil,
         onVideoFrame: @escaping (NNReceivedVideoFrame) -> Void,
         onClipboardText: ((String) -> Void)? = nil,
         onCursorShape: ((NNCursorShape, Bool, Bool) -> Void)? = nil
@@ -804,13 +1283,30 @@ public final class NNControllerBridge: @unchecked Sendable {
         self.onCursorShape = onCursorShape
 
         let retained = Unmanaged.passRetained(self)
-        self.unmanagedSelf = retained
         let cbs = makeCallbacks(retained: retained)
+        let capsJson = capabilities?.toJsonString()
+        let useV2 = nn_has_v2_abi() && capsJson != nil
 
         let connected: OpaquePointer? = dataDir.withCString { dirPtr in
             ticket.withCString { ticketPtr in
                 clientLabel.withCString { labelPtr in
-                    if let relay = relayUrl, !relay.isEmpty {
+                    if useV2, let capsJson {
+                        return capsJson.withCString { capsPtr in
+                            if let relay = relayUrl, !relay.isEmpty {
+                                return relay.withCString { relayPtr in
+                                    nn_controller_connect_ticket_v2(
+                                        runtime.raw, dirPtr, policy.rawValue, relayPtr,
+                                        ticketPtr, labelPtr, capsPtr, cbs
+                                    )
+                                }
+                            } else {
+                                return nn_controller_connect_ticket_v2(
+                                    runtime.raw, dirPtr, policy.rawValue, nil,
+                                    ticketPtr, labelPtr, capsPtr, cbs
+                                )
+                            }
+                        }
+                    } else if let relay = relayUrl, !relay.isEmpty {
                         return relay.withCString { relayPtr in
                             nn_controller_connect_ticket(
                                 runtime.raw, dirPtr, policy.rawValue, relayPtr,
@@ -829,10 +1325,9 @@ public final class NNControllerBridge: @unchecked Sendable {
 
         guard let handle = connected else {
             retained.release()
-            self.unmanagedSelf = nil
             return nil
         }
-        self.raw = handle
+        self.handle = Handle(handle, retained)
     }
 
     /// 通过持久化 `EndpointId` 一键免票据重连已配对 Host。
@@ -844,6 +1339,7 @@ public final class NNControllerBridge: @unchecked Sendable {
         persistedHostId: String,
         clientLabel: String = "macOS-NNRemote",
         supportHevc8Bit: Bool = true,
+        capabilities: NNCodecCapabilities? = nil,
         onVideoFrame: @escaping (NNReceivedVideoFrame) -> Void,
         onClipboardText: ((String) -> Void)? = nil,
         onCursorShape: ((NNCursorShape, Bool, Bool) -> Void)? = nil
@@ -854,13 +1350,30 @@ public final class NNControllerBridge: @unchecked Sendable {
         self.onCursorShape = onCursorShape
 
         let retained = Unmanaged.passRetained(self)
-        self.unmanagedSelf = retained
         let cbs = makeCallbacks(retained: retained)
+        let capsJson = capabilities?.toJsonString()
+        let useV2 = nn_has_v2_abi() && capsJson != nil
 
         let connected: OpaquePointer? = dataDir.withCString { dirPtr in
             persistedHostId.withCString { hostPtr in
                 clientLabel.withCString { labelPtr in
-                    if let relay = relayUrl, !relay.isEmpty {
+                    if useV2, let capsJson {
+                        return capsJson.withCString { capsPtr in
+                            if let relay = relayUrl, !relay.isEmpty {
+                                return relay.withCString { relayPtr in
+                                    nn_controller_connect_persisted_v2(
+                                        runtime.raw, dirPtr, policy.rawValue, relayPtr,
+                                        hostPtr, labelPtr, capsPtr, cbs
+                                    )
+                                }
+                            } else {
+                                return nn_controller_connect_persisted_v2(
+                                    runtime.raw, dirPtr, policy.rawValue, nil,
+                                    hostPtr, labelPtr, capsPtr, cbs
+                                )
+                            }
+                        }
+                    } else if let relay = relayUrl, !relay.isEmpty {
                         return relay.withCString { relayPtr in
                             nn_controller_connect_persisted(
                                 runtime.raw, dirPtr, policy.rawValue, relayPtr,
@@ -879,26 +1392,42 @@ public final class NNControllerBridge: @unchecked Sendable {
 
         guard let handle = connected else {
             retained.release()
-            self.unmanagedSelf = nil
             return nil
         }
-        self.raw = handle
+        self.handle = Handle(handle, retained)
     }
 
     public var sessionEpoch: UInt64 {
-        guard let raw else { return 0 }
+        guard let lease = borrow() else { return 0 }
+        defer { withExtendedLifetime(lease) {} }
+        let raw = lease.pointer
         return nn_controller_session_epoch(raw)
     }
 
+    public func videoStatus(windowEpoch: UInt64) -> NNVideoStatus? {
+        guard let lease = borrow() else { return nil }
+        defer { withExtendedLifetime(lease) {} }
+        let raw = lease.pointer
+        guard let json = nn_video_status_if_available(raw, windowEpoch) else { return nil }
+        defer { nn_string_free(json) }
+        return try? JSONDecoder().decode(NNVideoStatus.self, from: Data(String(cString: json).utf8))
+    }
+
     public func paths() -> [NNPathSnapshot] {
-        guard let raw, let cstr = nn_controller_paths_json(raw) else { return [] }
+        guard let lease = borrow() else { return [] }
+        defer { withExtendedLifetime(lease) {} }
+        let raw = lease.pointer
+        guard let cstr = nn_controller_paths_json(raw) else { return [] }
         defer { nn_string_free(cstr) }
         let json = String(cString: cstr)
         return (try? JSONDecoder().decode([NNPathSnapshot].self, from: Data(json.utf8))) ?? []
     }
 
     public func listWindows() -> [NNRemoteWindowInfo] {
-        guard let raw, let cstr = nn_controller_list_windows_json(raw) else { return [] }
+        guard let lease = borrow() else { return [] }
+        defer { withExtendedLifetime(lease) {} }
+        let raw = lease.pointer
+        guard let cstr = nn_controller_list_windows_json(raw) else { return [] }
         defer { nn_string_free(cstr) }
         let json = String(cString: cstr)
         return (try? JSONDecoder().decode([NNRemoteWindowInfo].self, from: Data(json.utf8))) ?? []
@@ -909,7 +1438,9 @@ public final class NNControllerBridge: @unchecked Sendable {
         targetId: UInt64,
         preferredCodec: NNVideoCodec? = nil
     ) -> (windowEpoch: UInt64, geometryEpoch: UInt64, codec: NNVideoCodec)? {
-        guard let raw else { return nil }
+        guard let lease = borrow() else { return nil }
+        defer { withExtendedLifetime(lease) {} }
+        let raw = lease.pointer
         var wEp: UInt64 = 0
         var gEp: UInt64 = 0
         var codecOut: UInt8 = 0
@@ -928,31 +1459,41 @@ public final class NNControllerBridge: @unchecked Sendable {
 
     @discardableResult
     public func unsubscribe(windowEpoch: UInt64) -> Bool {
-        guard let raw else { return false }
+        guard let lease = borrow() else { return false }
+        defer { withExtendedLifetime(lease) {} }
+        let raw = lease.pointer
         return nn_controller_unsubscribe_target(raw, windowEpoch) == 0
     }
 
     @discardableResult
     public func requestResize(requestId: UInt64, windowEpoch: UInt64, logicalW: UInt32, logicalH: UInt32) -> Bool {
-        guard let raw else { return false }
+        guard let lease = borrow() else { return false }
+        defer { withExtendedLifetime(lease) {} }
+        let raw = lease.pointer
         return nn_controller_request_resize(raw, requestId, windowEpoch, logicalW, logicalH) == 0
     }
 
     @discardableResult
     public func requestKeyFrame(windowEpoch: UInt64, dueToCongestion: Bool = false) -> Bool {
-        guard let raw else { return false }
+        guard let lease = borrow() else { return false }
+        defer { withExtendedLifetime(lease) {} }
+        let raw = lease.pointer
         return nn_controller_request_keyframe(raw, windowEpoch, dueToCongestion) == 0
     }
 
     @discardableResult
     public func acquireInputLease(ttlMs: UInt64 = 5000) -> Bool {
-        guard let raw else { return false }
+        guard let lease = borrow() else { return false }
+        defer { withExtendedLifetime(lease) {} }
+        let raw = lease.pointer
         return nn_controller_acquire_input_lease(raw, ttlMs) == 0
     }
 
     @discardableResult
     public func sendInput(_ event: NNInputEvent) -> Bool {
-        guard let raw else { return false }
+        guard let lease = borrow() else { return false }
+        defer { withExtendedLifetime(lease) {} }
+        let raw = lease.pointer
         var ev = NnInputEventC(
             window_epoch: event.windowEpoch,
             geometry_epoch: event.geometryEpoch,
@@ -977,27 +1518,36 @@ public final class NNControllerBridge: @unchecked Sendable {
 
     @discardableResult
     public func sendClipboardText(_ text: String) -> Bool {
-        guard let raw else { return false }
+        guard let lease = borrow() else { return false }
+        defer { withExtendedLifetime(lease) {} }
+        let raw = lease.pointer
         return text.withCString { nn_controller_send_clipboard_text(raw, $0) == 0 }
     }
 
     public func setAudioHandler(_ handler: ((UInt64, UInt32, UInt8, UnsafePointer<Int16>, Int) -> Void)?) {
-        self.onAudioPcm = handler
-        guard let raw, let retained = unmanagedSelf else { return }
+        lock.withLock { self.onAudioPcm = handler }
+        guard let lease = borrow() else { return }
+        defer { withExtendedLifetime(lease) {} }
+        let raw = lease.pointer
+        let retained = lease.owner
         if handler == nil {
             nn_controller_set_audio_callback(raw, nil, nil)
         } else {
             nn_controller_set_audio_callback(raw, retained.toOpaque()) { ctx, pts, sr, ch, ptr, count in
                 guard let ctx, let ptr, count > 0 else { return }
                 let me = Unmanaged<NNControllerBridge>.fromOpaque(ctx).takeUnretainedValue()
-                me.onAudioPcm?(pts, sr, ch, ptr, count)
+                let callback = me.lock.withLock { me.onAudioPcm }
+                callback?(pts, sr, ch, ptr, count)
             }
         }
     }
 
     public func setFileReceivedHandler(_ handler: ((NNReceivedFileInfo) -> Void)?) {
-        self.onFileReceived = handler
-        guard let raw, let retained = unmanagedSelf else { return }
+        lock.withLock { self.onFileReceived = handler }
+        guard let lease = borrow() else { return }
+        defer { withExtendedLifetime(lease) {} }
+        let raw = lease.pointer
+        let retained = lease.owner
         if handler == nil {
             nn_controller_set_file_received_callback(raw, nil, nil)
         } else {
@@ -1009,24 +1559,32 @@ public final class NNControllerBridge: @unchecked Sendable {
                     totalBytes: totalBytes
                 )
                 let me = Unmanaged<NNControllerBridge>.fromOpaque(ctx).takeUnretainedValue()
-                me.onFileReceived?(info)
+                let callback = me.lock.withLock { me.onFileReceived }
+                callback?(info)
             }
         }
     }
 
     @discardableResult
     public func sendFile(path: String) -> Bool {
-        guard let raw else { return false }
+        guard let lease = borrow() else { return false }
+        defer { withExtendedLifetime(lease) {} }
+        let raw = lease.pointer
         return path.withCString { nn_controller_send_file(raw, $0) == 0 }
     }
 
     public var isAlive: Bool {
-        guard let raw else { return false }
+        guard let lease = borrow() else { return false }
+        defer { withExtendedLifetime(lease) {} }
+        let raw = lease.pointer
         return nn_controller_is_alive(raw)
     }
 
     public func networkDiagnostics() -> NNNatDiagnostics? {
-        guard let raw, let cstr = nn_controller_network_diagnostics_json(raw) else { return nil }
+        guard let lease = borrow() else { return nil }
+        defer { withExtendedLifetime(lease) {} }
+        let raw = lease.pointer
+        guard let cstr = nn_controller_network_diagnostics_json(raw) else { return nil }
         defer { nn_string_free(cstr) }
         guard let data = String(cString: cstr).data(using: .utf8) else { return nil }
         return try? JSONDecoder().decode(NNNatDiagnostics.self, from: data)
@@ -1034,7 +1592,10 @@ public final class NNControllerBridge: @unchecked Sendable {
 
     /// 采集主控端实时网速、延迟、丢包率与 BBR3 带宽遥测快照（供 Parsec 风格实时性能看板）。
     public func telemetry() -> NNSessionTelemetry? {
-        guard let raw, let cstr = nn_controller_telemetry_json(raw) else { return nil }
+        guard let lease = borrow() else { return nil }
+        defer { withExtendedLifetime(lease) {} }
+        let raw = lease.pointer
+        guard let cstr = nn_controller_telemetry_json(raw) else { return nil }
         defer { nn_string_free(cstr) }
         guard let data = String(cString: cstr).data(using: .utf8) else { return nil }
         return try? JSONDecoder().decode(NNSessionTelemetry.self, from: data)
@@ -1042,7 +1603,10 @@ public final class NNControllerBridge: @unchecked Sendable {
 
     /// 查询远端显示器 DPI 缩放倍率及支持档位（仅 Windows 被控端返回 `supported == true`）。
     public func getDisplayScale(displayIndex: UInt32 = 0) -> NNDisplayScaleInfo? {
-        guard let raw, let cstr = nn_controller_get_display_scale_json(raw, displayIndex) else { return nil }
+        guard let lease = borrow() else { return nil }
+        defer { withExtendedLifetime(lease) {} }
+        let raw = lease.pointer
+        guard let cstr = nn_controller_get_display_scale_json(raw, displayIndex) else { return nil }
         defer { nn_string_free(cstr) }
         guard let data = String(cString: cstr).data(using: .utf8) else { return nil }
         return try? JSONDecoder().decode(NNDisplayScaleInfo.self, from: data)
@@ -1050,7 +1614,10 @@ public final class NNControllerBridge: @unchecked Sendable {
 
     /// 实时调整远端 Windows 显示器 DPI 缩放倍率（如 100 / 125 / 150 / 175 / 200），无需注销。
     public func setDisplayScale(displayIndex: UInt32 = 0, scalePct: UInt32) -> NNDisplayScaleInfo? {
-        guard let raw, let cstr = nn_controller_set_display_scale_json(raw, displayIndex, scalePct) else { return nil }
+        guard let lease = borrow() else { return nil }
+        defer { withExtendedLifetime(lease) {} }
+        let raw = lease.pointer
+        guard let cstr = nn_controller_set_display_scale_json(raw, displayIndex, scalePct) else { return nil }
         defer { nn_string_free(cstr) }
         guard let data = String(cString: cstr).data(using: .utf8) else { return nil }
         return try? JSONDecoder().decode(NNDisplayScaleInfo.self, from: data)
@@ -1058,7 +1625,10 @@ public final class NNControllerBridge: @unchecked Sendable {
 
     /// 查询远端 Host 显示器可用分辨率列表与当前分辨率（Windows & macOS 原生支持）。
     public func getDisplayModes(displayIndex: UInt32 = 0) -> NNDisplayModesInfo? {
-        guard let raw, let cstr = nn_controller_get_display_modes_json(raw, displayIndex) else { return nil }
+        guard let lease = borrow() else { return nil }
+        defer { withExtendedLifetime(lease) {} }
+        let raw = lease.pointer
+        guard let cstr = nn_controller_get_display_modes_json(raw, displayIndex) else { return nil }
         defer { nn_string_free(cstr) }
         guard let data = String(cString: cstr).data(using: .utf8) else { return nil }
         return try? JSONDecoder().decode(NNDisplayModesInfo.self, from: data)
@@ -1072,7 +1642,10 @@ public final class NNControllerBridge: @unchecked Sendable {
         refreshHz: UInt32 = 60,
         restoreOnDisconnect: Bool = true
     ) -> NNDisplayModesInfo? {
-        guard let raw, let cstr = nn_controller_set_display_mode_json(
+        guard let lease = borrow() else { return nil }
+        defer { withExtendedLifetime(lease) {} }
+        let raw = lease.pointer
+        guard let cstr = nn_controller_set_display_mode_json(
             raw, displayIndex, width, height, refreshHz, restoreOnDisconnect
         ) else { return nil }
         defer { nn_string_free(cstr) }
@@ -1080,22 +1653,56 @@ public final class NNControllerBridge: @unchecked Sendable {
         return try? JSONDecoder().decode(NNDisplayModesInfo.self, from: data)
     }
 
-    /// 实时下发帧率上限、最大码率上限（Mbps，0=自动 ABR）与光标显示模式。
+    /// 实时下发帧率上限、最大码率上限（Mbps，0=自动 ABR）、HDR/4:4:4 与光标显示模式。
     @discardableResult
     public func setStreamPreferences(_ prefs: NNStreamPreferences) -> Bool {
-        guard let raw else { return false }
+        guard let lease = borrow() else { return false }
+        defer { withExtendedLifetime(lease) {} }
+        let raw = lease.pointer
+        if nn_has_v2_abi() {
+            return nn_controller_set_stream_prefs_v2(
+                raw,
+                prefs.maxFps,
+                prefs.maxBitrateMbps,
+                prefs.showRemoteCursor,
+                prefs.prefer444,
+                prefs.preferHdr
+            ) == 0
+        }
+        if prefs.prefer444 || prefs.preferHdr {
+            return false
+        }
         return nn_controller_set_stream_prefs(raw, prefs.maxFps, prefs.maxBitrateMbps, prefs.showRemoteCursor) == 0
     }
 
+    /// RD-056: 同一活跃 window_epoch / codec_config_gen 连续 2 个 IDR 异步硬解失败时，按 VIEW 权限上报排除降级。
+    @discardableResult
+    public func reportDecodeFailure(
+        windowEpoch: UInt64,
+        failedConfigGen: UInt32,
+        failedCodec: NNVideoCodec
+    ) -> Bool {
+        guard let lease = borrow() else { return false }
+        defer { withExtendedLifetime(lease) {} }
+        let raw = lease.pointer
+        if nn_has_v2_abi() {
+            return nn_controller_report_decode_failure_v1(
+                raw,
+                windowEpoch,
+                failedConfigGen,
+                failedCodec.rawValue
+            ) == 0
+        }
+        return nn_controller_request_keyframe(raw, windowEpoch, false) == 0
+    }
+
     public func disconnect() {
-        if let raw {
-            nn_controller_disconnect(raw)
-            self.raw = nil
+        let old = lock.withLock {
+            let current = handle
+            handle = nil
+            return current
         }
-        if let u = unmanagedSelf {
-            u.release()
-            unmanagedSelf = nil
-        }
+        withExtendedLifetime(old) {}
     }
 
     deinit {

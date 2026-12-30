@@ -290,6 +290,8 @@ struct SharedPrefs {
     target_fps: u32,
     max_bitrate_mbps: u32,
     show_remote_cursor: bool,
+    prefer_444: bool,
+    prefer_hdr: bool,
     stats_overlay_mode: WinStatsOverlayMode,
     auto_check_updates: bool,
     lang_pref: WinLangPref,
@@ -326,33 +328,39 @@ impl SharedPrefs {
         match self.target_fps {
             30 => 0,
             120 => 2,
+            144 => 3,
             _ => 1,
         }
     }
 
     fn bitrate_index(&self) -> usize {
         match self.max_bitrate_mbps {
-            10 => 1,
-            20 => 2,
-            35 => 3,
-            50 => 4,
+            20 => 1,
+            50 => 2,
+            100 => 3,
+            200 => 4,
+            500 => 5,
             _ => 0,
         }
     }
     fn policy_index(&self) -> usize {
         match self.policy {
-            WinPolicyKind::PublicP2P => 0,
-            WinPolicyKind::LanAndTailnet => 1,
-            WinPolicyKind::TailnetOnly => 2,
-            WinPolicyKind::AllowSelfHostedWan => 3,
+            WinPolicyKind::Auto => 0,
+            WinPolicyKind::PublicP2P => 1,
+            WinPolicyKind::LanOnly => 2,
+            WinPolicyKind::TailnetOnly => 3,
+            WinPolicyKind::LanAndTailnet => 4,
+            WinPolicyKind::AllowSelfHostedWan => 5,
         }
     }
 
     fn policy_label_key(&self) -> &'static str {
         match self.policy {
+            WinPolicyKind::Auto => "policy.auto",
             WinPolicyKind::PublicP2P => "policy.public_p2p",
-            WinPolicyKind::LanAndTailnet => "policy.lan_tailnet",
+            WinPolicyKind::LanOnly => "policy.lan_only",
             WinPolicyKind::TailnetOnly => "policy.tailnet",
+            WinPolicyKind::LanAndTailnet => "policy.lan_tailnet",
             WinPolicyKind::AllowSelfHostedWan => "policy.wan",
         }
     }
@@ -651,7 +659,7 @@ where
     F: Fn(UiCommand) + Send + Sync + 'static,
 {
     let initial_udp_port = initial_snapshot.host_udp_port;
-    let initial_policy = initial_snapshot.policy.unwrap_or(WinPolicyKind::PublicP2P);
+    let initial_policy = initial_snapshot.policy.unwrap_or(WinPolicyKind::Auto);
     let initial_relay = initial_snapshot.relay_url.clone();
     let initial_clipboard = initial_snapshot.clipboard_sync;
     let initial_audio = initial_snapshot.audio_enabled;
@@ -667,6 +675,8 @@ where
     };
     let initial_bitrate = initial_snapshot.max_bitrate_mbps;
     let initial_show_cursor = initial_snapshot.show_remote_cursor;
+    let initial_prefer_444 = initial_snapshot.prefer_444;
+    let initial_prefer_hdr = initial_snapshot.prefer_hdr;
     let initial_hud_mode = initial_snapshot.stats_overlay_mode;
     let initial_auto_check_updates = initial_snapshot.auto_check_updates;
     let hwnd_raw = Arc::new(Mutex::new(0usize));
@@ -723,6 +733,8 @@ where
             target_fps: initial_fps,
             max_bitrate_mbps: initial_bitrate,
             show_remote_cursor: initial_show_cursor,
+            prefer_444: initial_prefer_444,
+            prefer_hdr: initial_prefer_hdr,
             stats_overlay_mode: initial_hud_mode,
             auto_check_updates: initial_auto_check_updates,
             lang_pref,
@@ -756,7 +768,7 @@ where
             metrics: Metrics::default(),
             mode,
             lang,
-            custom_policy: initial_policy != WinPolicyKind::PublicP2P,
+            custom_policy: initial_policy != WinPolicyKind::Auto,
             palette,
             back_buffer: style::BackBuffer::default(),
             wordmark: style::BrandWordmarkCache::default(),
@@ -864,10 +876,12 @@ unsafe fn is_checked(hwnd: HWND) -> bool {
 
 unsafe fn selected_policy(combo: HWND) -> WinPolicyKind {
     match SendMessageW(combo, CB_GETCURSEL, Some(WPARAM(0)), Some(LPARAM(0))).0 {
-        1 => WinPolicyKind::LanAndTailnet,
-        2 => WinPolicyKind::TailnetOnly,
-        3 => WinPolicyKind::AllowSelfHostedWan,
-        _ => WinPolicyKind::PublicP2P,
+        1 => WinPolicyKind::PublicP2P,
+        2 => WinPolicyKind::LanOnly,
+        3 => WinPolicyKind::TailnetOnly,
+        4 => WinPolicyKind::LanAndTailnet,
+        5 => WinPolicyKind::AllowSelfHostedWan,
+        _ => WinPolicyKind::Auto,
     }
 }
 
@@ -934,9 +948,11 @@ unsafe fn apply_language_to_settings(hwnd: HWND, w: &SettingsWidgets, prefs: &Sh
     refill_combo(
         w.policy_combo,
         &[
+            i18n::t(lang, "policy.auto"),
             i18n::t(lang, "policy.public_p2p"),
-            i18n::t(lang, "policy.lan_tailnet"),
+            i18n::t(lang, "policy.lan_only"),
             i18n::t(lang, "policy.tailnet"),
+            i18n::t(lang, "policy.lan_tailnet"),
             i18n::t(lang, "policy.wan"),
         ],
         prefs.policy_index(),
@@ -959,7 +975,17 @@ unsafe fn apply_language_to_settings(hwnd: HWND, w: &SettingsWidgets, prefs: &Sh
         prefs.lang_pref.to_index(),
     );
     set_text(w.autologin_check, i18n::t(lang, "top.autologin"));
-    set_text(w.uac_svc_btn, i18n::t(lang, "top.uac_svc"));
+    set_text(
+        w.uac_svc_btn,
+        i18n::t(
+            lang,
+            if autostart::is_process_elevated() {
+                "top.uac_svc_ready"
+            } else {
+                "top.uac_svc"
+            },
+        ),
+    );
     set_text(w.res_mode_lbl, i18n::t(lang, "set.res_lbl"));
     refill_combo(
         w.res_mode_combo,
@@ -988,10 +1014,11 @@ unsafe fn apply_language_to_settings(hwnd: HWND, w: &SettingsWidgets, prefs: &Sh
         w.bitrate_combo,
         &[
             i18n::t(lang, "set.br.auto"),
-            "10 Mbps",
             "20 Mbps",
-            "35 Mbps",
             "50 Mbps",
+            "100 Mbps",
+            "200 Mbps",
+            "500 Mbps",
         ],
         prefs.bitrate_index(),
     );
@@ -1340,6 +1367,21 @@ unsafe fn refresh_selection(w: &ControlWidgets, connected: bool) {
 unsafe fn apply_snapshot_to_settings(w: &SettingsWidgets, snap: &UiSnapshot, lang: WinLang) {
     set_text(w.host_id_edit, &snap.host_endpoint_id);
     set_enabled(w.port_edit, !snap.host_running);
+    let net_text = if !snap.channel_summary.is_empty() {
+        format!(
+            "{}\r\n{}\r\n\r\n{}",
+            i18n::t(lang, "channel.header"),
+            snap.channel_summary,
+            i18n::t(lang, "settings.network_hint")
+        )
+    } else {
+        format!(
+            "{}\r\n\r\n{}",
+            i18n::t(lang, "channel.empty"),
+            i18n::t(lang, "settings.network_hint")
+        )
+    };
+    set_text(w.network_hint, &net_text);
     let upd_label = if snap.update_status.update_available {
         format!(
             "{} v{}",
@@ -1557,7 +1599,7 @@ unsafe fn refresh_main(hwnd: HWND, state: &mut ControlWndState, force: bool) {
         .unwrap_or_else(|e| e.into_inner())
         .clone();
     let mode = HomeMode::from_snapshot(&snap);
-    let custom = prefs.policy != WinPolicyKind::PublicP2P;
+    let custom = prefs.policy != WinPolicyKind::Auto;
     let layout = force || state.mode != mode || custom != state.custom_policy;
     if force {
         apply_language_to_main(hwnd, w, &prefs);
@@ -1747,8 +1789,16 @@ unsafe extern "system" fn settings_wnd_proc(
                     }
                     ID_SET_POLICY_COMBO if notify == CBN_SELCHANGE as usize => {
                         let pol = selected_policy(w.policy_combo);
-                        state.prefs.lock().unwrap_or_else(|e| e.into_inner()).policy = pol;
+                        let relay = {
+                            let mut g = state.prefs.lock().unwrap_or_else(|e| e.into_inner());
+                            g.policy = pol;
+                            g.relay_url.clone()
+                        };
                         layout_settings(hwnd, state);
+                        (state.on_command)(UiCommand::SwitchPolicy {
+                            policy: pol,
+                            relay_url: relay,
+                        });
                         let _ = PostMessageW(
                             Some(state.main_hwnd),
                             WM_NN_REFRESH_UI,
@@ -1897,22 +1947,29 @@ unsafe extern "system" fn settings_wnd_proc(
                         let fps = match fps_idx {
                             0 => 30,
                             2 => 120,
+                            3 => 144,
                             _ => 60,
                         };
                         let bitrate = match br_idx {
-                            1 => 10,
-                            2 => 20,
-                            3 => 35,
-                            4 => 50,
+                            1 => 20,
+                            2 => 50,
+                            3 => 100,
+                            4 => 200,
+                            5 => 500,
                             _ => 0,
                         };
-                        let (restore, show_cur) = {
+                        let (restore, show_cur, prefer_444, prefer_hdr) = {
                             let mut g = state.prefs.lock().unwrap_or_else(|e| e.into_inner());
                             g.resolution_mode = res_mode;
                             g.view_scale_mode = view_mode;
                             g.target_fps = fps;
                             g.max_bitrate_mbps = bitrate;
-                            (g.restore_display_on_disconnect, g.show_remote_cursor)
+                            (
+                                g.restore_display_on_disconnect,
+                                g.show_remote_cursor,
+                                g.prefer_444,
+                                g.prefer_hdr,
+                            )
                         };
                         (state.on_command)(UiCommand::SetSessionDisplayPrefs {
                             resolution_mode: res_mode,
@@ -1921,6 +1978,8 @@ unsafe extern "system" fn settings_wnd_proc(
                             target_fps: fps,
                             max_bitrate_mbps: bitrate,
                             show_remote_cursor: show_cur,
+                            prefer_444,
+                            prefer_hdr,
                         });
                     }
                     ID_SET_RESTORE_DISP_CHECK | ID_SET_CURSOR => {
@@ -1938,6 +1997,8 @@ unsafe extern "system" fn settings_wnd_proc(
                             target_fps: p.target_fps,
                             max_bitrate_mbps: p.max_bitrate_mbps,
                             show_remote_cursor: p.show_remote_cursor,
+                            prefer_444: p.prefer_444,
+                            prefer_hdr: p.prefer_hdr,
                         });
                     }
                     ID_SET_HUD_MODE_COMBO if notify == CBN_SELCHANGE as usize => {

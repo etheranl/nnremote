@@ -19,7 +19,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/etheranl/nnremote/releases/latest"><img src="https://img.shields.io/badge/Release-v0.1.1-38BDF8?style=flat-square" alt="Latest Release" /></a>
+  <a href="https://github.com/etheranl/nnremote/releases/latest"><img src="https://img.shields.io/badge/Release-v0.2.0-38BDF8?style=flat-square" alt="Latest Release" /></a>
   <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Changelog-Keep%20a%20Changelog-34D399?style=flat-square" alt="Changelog" /></a>
   <img src="https://img.shields.io/badge/Platforms-macOS%20%7C%20Win%20%7C%20iOS%20%7C%20Android%20%7C%20Web-6366F1?style=flat-square" alt="5 Platforms" />
   <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-94A3B8?style=flat-square" alt="License" /></a>
@@ -82,7 +82,7 @@ Most remote desktop apps force an annoying trade-off: commercial tools lock 4K /
 | **Spotty Wi-Fi Repair** | **✅ SIMD 0-RTT FEC** | 🟡 Rate drop | ✅ Proprietary | 🟡 Basic LAN |
 | **Live DPI &amp; Resolution Match** | **✅ Auto-restore** | 🟡 Basic | ✅ Paid / Partial | 🟡 Manual |
 | **No-Account QR Pair** | **✅ One-time QR** | 🟡 ID + Pass | ❌ Account | 🟡 4-digit PIN |
-| **Native Download Size** | [Download sizes](https://github.com/etheranl/nnremote/releases/tag/v0.1.1) | 🟡 ~30 MB (Flutter) | 🟡 ~113 MB | 🟡 ~75 MB (Qt) |
+| **Native Download Size** | [Download sizes](https://github.com/etheranl/nnremote/releases/tag/v0.2.0) | 🟡 ~30 MB (Flutter) | 🟡 ~113 MB | 🟡 ~75 MB (Qt) |
 | **Browser (No Install)** | **✅ WebRTC** | 🟡 Extra setup | ❌ App only | ❌ App only |
 
 > **Inspired by the best of TailRemote &amp; UURemote**: NNRemote pairs TailRemote's zero-copy hardware speed philosophy with single-app native windows, Parsec-style NAT hole-punching &amp; display controls, SIMD 0-RTT RS-FEC, and all 5 native platforms.
@@ -148,23 +148,23 @@ Every number below is measured directly from our release build — no marketing 
 
 ## Download (Prebuilt Installers)
 
-Find the [release notes](CHANGELOG.md) and [all v0.1.1 downloads](https://github.com/etheranl/nnremote/releases/tag/v0.1.1).
+Find the [release notes](CHANGELOG.md) and [all v0.2.0 downloads](https://github.com/etheranl/nnremote/releases/tag/v0.2.0).
 
 | Platform | Download Package | Requirements |
 | --- | --- | --- |
-| **macOS (Apple Silicon)** | [`NNRemote-v0.1.1-macos-arm64.dmg`](https://github.com/etheranl/nnremote/releases/download/v0.1.1/NNRemote-v0.1.1-macos-arm64.dmg) / [`.zip`](https://github.com/etheranl/nnremote/releases/download/v0.1.1/NNRemote-v0.1.1-macos-arm64.zip) | Apple Silicon, macOS 14+ |
-| **Windows (Installer)** | [`NNRemote-v0.1.1-windows-x64-setup.exe`](https://github.com/etheranl/nnremote/releases/download/v0.1.1/NNRemote-v0.1.1-windows-x64-setup.exe) | Windows 10 2004+ / 11 (x64), optional UAC service |
-| **Windows (Portable)** | [`NNRemote-v0.1.1-windows-x64.exe`](https://github.com/etheranl/nnremote/releases/download/v0.1.1/NNRemote-v0.1.1-windows-x64.exe) / [`.zip`](https://github.com/etheranl/nnremote/releases/download/v0.1.1/NNRemote-v0.1.1-windows-x64.zip) | Zero-install single binary |
-| **Android** | [`NNRemote-v0.1.1-android-universal.apk`](https://github.com/etheranl/nnremote/releases/download/v0.1.1/NNRemote-v0.1.1-android-universal.apk) | Android 8.0+ (`arm64-v8a` &amp; `x86_64`) |
-| **Web / Linux &amp; macOS** | [`nn-web-v0.1.1-linux-x64.tar.gz`](https://github.com/etheranl/nnremote/releases/download/v0.1.1/nn-web-v0.1.1-linux-x64.tar.gz) / [`macos-arm64`](https://github.com/etheranl/nnremote/releases/download/v0.1.1/nn-web-v0.1.1-macos-arm64.tar.gz) | Browser Viewer WebRTC gateway |
-| **CLI Tool** | [`nn-cli-v0.1.1-linux-x64.tar.gz`](https://github.com/etheranl/nnremote/releases/download/v0.1.1/nn-cli-v0.1.1-linux-x64.tar.gz) / [`macos-arm64`](https://github.com/etheranl/nnremote/releases/download/v0.1.1/nn-cli-v0.1.1-macos-arm64.tar.gz) | Benchmarks, diagnostics &amp; headless testing |
-| **iOS Core SDK** | [`NNRemote-v0.1.1-ios-core-arm64.tar.gz`](https://github.com/etheranl/nnremote/releases/download/v0.1.1/NNRemote-v0.1.1-ios-core-arm64.tar.gz) | iOS 17+ · SDK only, build the app from source |
-| **Checksums** | [`SHA256SUMS.txt`](https://github.com/etheranl/nnremote/releases/download/v0.1.1/SHA256SUMS.txt) | Verify with `sha256sum -c SHA256SUMS.txt` |
+| **macOS (Apple Silicon)** | [`NNRemote-v0.2.0-macos-arm64.dmg`](https://github.com/etheranl/nnremote/releases/download/v0.2.0/NNRemote-v0.2.0-macos-arm64.dmg) / [`.zip`](https://github.com/etheranl/nnremote/releases/download/v0.2.0/NNRemote-v0.2.0-macos-arm64.zip) | Apple Silicon, macOS 14+ |
+| **Windows (Installer)** | [`NNRemote-v0.2.0-windows-x64-setup.exe`](https://github.com/etheranl/nnremote/releases/download/v0.2.0/NNRemote-v0.2.0-windows-x64-setup.exe) | Windows 10 2004+ / 11 (x64), optional UAC service |
+| **Windows (Portable)** | [`NNRemote-v0.2.0-windows-x64.exe`](https://github.com/etheranl/nnremote/releases/download/v0.2.0/NNRemote-v0.2.0-windows-x64.exe) / [`.zip`](https://github.com/etheranl/nnremote/releases/download/v0.2.0/NNRemote-v0.2.0-windows-x64.zip) | Zero-install single binary |
+| **Android** | [`NNRemote-v0.2.0-android-universal.apk`](https://github.com/etheranl/nnremote/releases/download/v0.2.0/NNRemote-v0.2.0-android-universal.apk) | Android 8.0+ (`arm64-v8a` &amp; `x86_64`) |
+| **Web / Linux &amp; macOS** | [`nn-web-v0.2.0-linux-x64.tar.gz`](https://github.com/etheranl/nnremote/releases/download/v0.2.0/nn-web-v0.2.0-linux-x64.tar.gz) / [`macos-arm64`](https://github.com/etheranl/nnremote/releases/download/v0.2.0/nn-web-v0.2.0-macos-arm64.tar.gz) | Browser Viewer WebRTC gateway |
+| **CLI Tool** | [`nn-cli-v0.2.0-linux-x64.tar.gz`](https://github.com/etheranl/nnremote/releases/download/v0.2.0/nn-cli-v0.2.0-linux-x64.tar.gz) / [`macos-arm64`](https://github.com/etheranl/nnremote/releases/download/v0.2.0/nn-cli-v0.2.0-macos-arm64.tar.gz) | Benchmarks, diagnostics &amp; headless testing |
+| **iOS Core SDK** | [`NNRemote-v0.2.0-ios-core-arm64.tar.gz`](https://github.com/etheranl/nnremote/releases/download/v0.2.0/NNRemote-v0.2.0-ios-core-arm64.tar.gz) | iOS 17+ · SDK only, build the app from source |
+| **Checksums** | [`SHA256SUMS.txt`](https://github.com/etheranl/nnremote/releases/download/v0.2.0/SHA256SUMS.txt) | Verify with `sha256sum -c SHA256SUMS.txt` |
 
 **Windows** shows the installed version and commit in **Settings → Updates**.
 
 > [!IMPORTANT]
-> **Android v0.1.0** used a temporary signing key. Note your settings and make sure you can pair again. Uninstall the old app, install v0.1.1 and pair again. Uninstalling clears local data.
+> **Android v0.1.0** used a temporary signing key. Note your settings and make sure you can pair again. Uninstall the old app, install v0.2.0 and pair again. Uninstalling clears local data.
 
 > Before pushing a release tag, update the app versions and follow the [signing guide](docs/PUBLIC_RELEASE_SIGNING.md). GitHub Actions builds the packages, generates `SHA256SUMS.txt` and publishes the release.
 

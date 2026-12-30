@@ -13,17 +13,14 @@ use iroh::{EndpointAddr, EndpointId};
 use jni::objects::{GlobalRef, JByteArray, JClass, JObject, JString, JValue};
 use jni::sys::{jboolean, jbyte, jfloat, jint, jlong, jlongArray, jstring, JNI_FALSE, JNI_TRUE};
 use jni::{JNIEnv, JavaVM};
-use nn_core::media::{
-    read_video_frame, read_video_segment_header, EncodedAccessUnit, FrameKind,
-    NegotiatedVideoProfile, VideoCodec, VideoReceiverHub,
-};
+use nn_core::media::{EncodedAccessUnit, FrameKind, NegotiatedVideoProfile, VideoCodec};
 use nn_core::proto::{
     read_control_msg, read_stream_kind, CodecCapabilities, ControlMsg, InputAction, StreamKind,
 };
 use nn_core::{
-    handle_host_connection, keymap, run_fec_datagram_receiver, ControllerSession, DeviceIdentity,
-    FastInputSender, HostHooks, HostState, NetworkPolicy, NnEndpoint, PairingTicket,
-    PermissionMask, ShareScope, SystemCursorShape, TrustStore,
+    handle_host_connection, keymap, ControllerSession, DeviceIdentity, FastInputSender, HostHooks,
+    HostState, NetworkPolicy, NnEndpoint, PairingTicket, PermissionMask, ShareScope,
+    SystemCursorShape, TrustStore,
 };
 use tokio::runtime::Runtime;
 use tokio::sync::Mutex;
@@ -46,7 +43,7 @@ struct JniHost {
     endpoint: Option<NnEndpoint>,
     endpoint_id: String,
     state: Arc<Mutex<HostState>>,
-    video_tx: tokio::sync::broadcast::Sender<Arc<EncodedAccessUnit>>,
+    video_tx: nn_core::VideoPublisher,
     accept_task: JoinHandle<()>,
     segment_seq: AtomicU64,
     frame_seq: AtomicU64,
@@ -82,6 +79,8 @@ fn parse_policy(code: jint, relay_url: Option<String>) -> NetworkPolicy {
         }
         4 => NetworkPolicy::LoopbackOnly,
         5 => NetworkPolicy::PublicP2P,
+        6 => NetworkPolicy::Auto,
+        7 => NetworkPolicy::LanOnly,
         _ => NetworkPolicy::LanAndTailnet,
     }
 }
@@ -92,6 +91,15 @@ struct JniHostHooks {
 }
 
 impl HostHooks for JniHostHooks {
+    fn prepare_capture(&self, spec: &nn_core::CaptureSpec) -> nn_core::Result<()> {
+        if !matches!(spec.scope, ShareScope::Display { display_id: 0 }) {
+            return Err(nn_core::NnError::Unauthorized(
+                "该主机仅支持主屏共享".into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn on_subscribe(
         &self,
         window_epoch: u64,
@@ -215,21 +223,56 @@ impl HostHooks for JniHostHooks {
 
 fn spawn_controller_rx_task(
     rt: &Arc<Runtime>,
-    conn: iroh::endpoint::Connection,
+    session: &Arc<Mutex<ControllerSession>>,
     vm: JavaVM,
     callback: GlobalRef,
 ) -> JoinHandle<()> {
+    let vm_uni = Arc::new(vm);
+    let cb_uni = Arc::new(callback);
+    let vm = vm_uni.clone();
+    let cb = cb_uni.clone();
+    let guard = session
+        .try_lock()
+        .expect("receiver created before controller is published");
+    let conn = guard.conn.clone();
+    let receiver = guard.video_receiver(move |au| {
+        if let Ok(mut env) = vm.attach_current_thread() {
+            if let Ok(jbytes) = env.byte_array_from_slice(&au.payload) {
+                let obj = JObject::from(jbytes);
+                return env
+                    .call_method(
+                        cb.as_obj(),
+                        "onVideoFrame",
+                        "(JJIZIIII[B)V",
+                        &[
+                            JValue::Long(au.window_epoch as jlong),
+                            JValue::Long(au.pts_us as jlong),
+                            JValue::Int(au.codec as jint),
+                            JValue::Bool(if au.kind == FrameKind::IdrWithConfig {
+                                JNI_TRUE
+                            } else {
+                                JNI_FALSE
+                            }),
+                            JValue::Int(au.coded_width as jint),
+                            JValue::Int(au.coded_height as jint),
+                            JValue::Int(au.visible_width as jint),
+                            JValue::Int(au.visible_height as jint),
+                            JValue::Object(&obj),
+                        ],
+                    )
+                    .is_ok();
+            }
+        }
+        false
+    });
+    drop(guard);
+    let rx_session = Arc::downgrade(session);
     rt.spawn(async move {
-        let hub = Arc::new(Mutex::new(VideoReceiverHub::default()));
-        let vm = Arc::new(vm);
-        let cb = Arc::new(callback);
         let conn_uni = conn.clone();
-        let hub_uni = Arc::clone(&hub);
-        let vm_uni = Arc::clone(&vm);
-        let cb_uni = Arc::clone(&cb);
+        let hub_uni = receiver.clone();
         let uni_loop = async move {
             while let Ok(mut uni) = conn_uni.accept_uni().await {
-                let h = Arc::clone(&hub_uni);
+                let h = hub_uni.clone();
                 let vm_c = Arc::clone(&vm_uni);
                 let cb_c = Arc::clone(&cb_uni);
                 tokio::spawn(async move {
@@ -237,40 +280,7 @@ fn spawn_controller_rx_task(
                         return;
                     };
                     match kind {
-                        StreamKind::VideoSegment => {
-                            let Ok(seg_hdr) = read_video_segment_header(&mut uni).await else {
-                                return;
-                            };
-                            while let Ok(Some(au)) = read_video_frame(&mut uni, &seg_hdr).await {
-                                if h.lock().await.accept_for_decode(&au) {
-                                    if let Ok(mut env) = vm_c.attach_current_thread() {
-                                        if let Ok(jbytes) = env.byte_array_from_slice(&au.payload) {
-                                            let obj = JObject::from(jbytes);
-                                            let _ = env.call_method(
-                                                cb_c.as_obj(),
-                                                "onVideoFrame",
-                                                "(JJIZIIII[B)V",
-                                                &[
-                                                    JValue::Long(au.window_epoch as jlong),
-                                                    JValue::Long(au.pts_us as jlong),
-                                                    JValue::Int(au.codec as jint),
-                                                    JValue::Bool(if au.kind == FrameKind::IdrWithConfig {
-                                                        JNI_TRUE
-                                                    } else {
-                                                        JNI_FALSE
-                                                    }),
-                                                    JValue::Int(au.coded_width as jint),
-                                                    JValue::Int(au.coded_height as jint),
-                                                    JValue::Int(au.visible_width as jint),
-                                                    JValue::Int(au.visible_height as jint),
-                                                    JValue::Object(&obj),
-                                                ],
-                                            );
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                        StreamKind::VideoSegment => h.receive_stream(&mut uni).await,
                         StreamKind::Control => {
                             while let Ok(msg) = read_control_msg(&mut uni).await {
                                 match msg {
@@ -323,33 +333,7 @@ fn spawn_controller_rx_task(
             }
         };
 
-        let fec_loop = run_fec_datagram_receiver(conn, hub, move |au| {
-            if let Ok(mut env) = vm.attach_current_thread() {
-                if let Ok(jbytes) = env.byte_array_from_slice(&au.payload) {
-                    let obj = JObject::from(jbytes);
-                    let _ = env.call_method(
-                        cb.as_obj(),
-                        "onVideoFrame",
-                        "(JJIZIIII[B)V",
-                        &[
-                            JValue::Long(au.window_epoch as jlong),
-                            JValue::Long(au.pts_us as jlong),
-                            JValue::Int(au.codec as jint),
-                            JValue::Bool(if au.kind == FrameKind::IdrWithConfig {
-                                JNI_TRUE
-                            } else {
-                                JNI_FALSE
-                            }),
-                            JValue::Int(au.coded_width as jint),
-                            JValue::Int(au.coded_height as jint),
-                            JValue::Int(au.visible_width as jint),
-                            JValue::Int(au.visible_height as jint),
-                            JValue::Object(&obj),
-                        ],
-                    );
-                }
-            }
-        });
+        let fec_loop = receiver.run(conn, rx_session);
 
         tokio::select! {
             _ = uni_loop => {}
@@ -483,12 +467,12 @@ pub extern "system" fn Java_dev_nnremote_android_NNCoreJni_nativeControllerConne
             let _enter = rt.enter();
             session.create_fast_input_sender()
         };
-        let conn = session.conn.clone();
-        let rx_task = spawn_controller_rx_task(&rt, conn, vm, cb_ref);
+        let session = Arc::new(Mutex::new(session));
+        let rx_task = spawn_controller_rx_task(&rt, &session, vm, cb_ref);
         Box::into_raw(Box::new(JniController {
             rt,
             endpoint: Some(ep),
-            session: Arc::new(Mutex::new(session)),
+            session,
             fast_input,
             rx_task,
         })) as jlong
@@ -566,12 +550,12 @@ pub extern "system" fn Java_dev_nnremote_android_NNCoreJni_nativeControllerConne
             let _enter = rt.enter();
             session.create_fast_input_sender()
         };
-        let conn = session.conn.clone();
-        let rx_task = spawn_controller_rx_task(&rt, conn, vm, cb_ref);
+        let session = Arc::new(Mutex::new(session));
+        let rx_task = spawn_controller_rx_task(&rt, &session, vm, cb_ref);
         Box::into_raw(Box::new(JniController {
             rt,
             endpoint: Some(ep),
-            session: Arc::new(Mutex::new(session)),
+            session,
             fast_input,
             rx_task,
         })) as jlong
@@ -854,6 +838,7 @@ pub extern "system" fn Java_dev_nnremote_android_NNCoreJni_nativeHostStart(
             max_width: 3840,
             max_height: 2160,
             max_fps: 60,
+            ..Default::default()
         };
         hs.hooks = Some(Arc::new(JniHostHooks {
             vm,
@@ -1177,6 +1162,7 @@ pub extern "system" fn Java_dev_nnremote_android_NNCoreJni_nativeControllerSetSt
             max_fps: max_fps.max(0) as u32,
             max_bitrate_mbps: max_bitrate_mbps.max(0) as u32,
             show_remote_cursor: show_remote_cursor != JNI_FALSE,
+            ..Default::default()
         };
         if c.rt
             .block_on(async { c.session.lock().await.set_stream_preferences(prefs).await })

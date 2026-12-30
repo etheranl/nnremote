@@ -5,18 +5,37 @@ use std::ffi::c_void;
 use std::mem::size_of;
 
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
-use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
+use windows::Win32::Graphics::Dwm::{
+    DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
+};
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, EnumWindows, GetWindow, GetWindowDisplayAffinity, GetWindowLongW,
-    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
-    IsWindowVisible, SetForegroundWindow, SetWindowPos, ShowWindow, GWL_EXSTYLE, GW_OWNER,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SW_RESTORE, WDA_EXCLUDEFROMCAPTURE,
+    BringWindowToTop, EnumWindows, GetForegroundWindow, GetWindow, GetWindowDisplayAffinity,
+    GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+    IsIconic, IsWindowVisible, SetForegroundWindow, SetWindowPos, ShowWindow, GWL_EXSTYLE,
+    GW_OWNER, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SW_RESTORE, WDA_EXCLUDEFROMCAPTURE,
     WDA_MONITOR, WS_EX_TOOLWINDOW,
 };
 use windows_core::BOOL;
 
 use crate::types::{WinInsets, WinRect, WinWindowInfo};
+
+/// Revalidate the identity immediately before reacquiring or addressing an HWND.
+pub fn matches_capture_window(hwnd_raw: u64, expected_pid: u32) -> bool {
+    let hwnd = HWND(hwnd_raw as usize as *mut c_void);
+    let mut pid = 0;
+    let mut affinity = 0;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid)) != 0
+            && pid == expected_pid
+            && pid != 0
+            && IsWindowVisible(hwnd).as_bool()
+            && !IsIconic(hwnd).as_bool()
+            && !(GetWindowDisplayAffinity(hwnd, &mut affinity).is_ok()
+                && (affinity == WDA_EXCLUDEFROMCAPTURE.0 || affinity == WDA_MONITOR.0))
+    }
+}
 
 struct EnumCtx {
     self_pid: u32,
@@ -82,7 +101,9 @@ unsafe extern "system" fn enum_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
     if written <= 0 {
         return BOOL(1);
     }
-    let title = String::from_utf16_lossy(&buf[..written as usize]).trim().to_string();
+    let title = String::from_utf16_lossy(&buf[..written as usize])
+        .trim()
+        .to_string();
     if title.is_empty() {
         return BOOL(1);
     }
@@ -180,7 +201,8 @@ pub fn get_window_content_rect(hwnd_raw: u64) -> Option<WinRect> {
     }
 }
 
-/// 焦点跟随激活目标窗口（严格遵循 v2 §3.5 交互边界，不做无焦点静默点按）。
+/// 焦点跟随激活目标窗口（严格遵循 v2 §3.5 交互边界，不做无焦点静默点按；
+/// 当 Host 处于后台时通过短暂 `AttachThreadInput` 绕过 Windows 前台焦点锁，确保单窗口点击可靠置顶）。
 pub fn focus_window(hwnd_raw: u64) {
     let hwnd = HWND(hwnd_raw as usize as *mut c_void);
     if hwnd.0.is_null() {
@@ -190,8 +212,35 @@ pub fn focus_window(hwnd_raw: u64) {
         if IsIconic(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_RESTORE);
         }
+        let fg = GetForegroundWindow();
+        if fg == hwnd {
+            return;
+        }
+        let _ = BringWindowToTop(hwnd);
+        if SetForegroundWindow(hwnd).as_bool() || GetForegroundWindow() == hwnd {
+            return;
+        }
+        let cur_tid = GetCurrentThreadId();
+        let fg_tid = if !fg.0.is_null() {
+            GetWindowThreadProcessId(fg, None)
+        } else {
+            0
+        };
+        let target_tid = GetWindowThreadProcessId(hwnd, None);
+        let attached_fg =
+            fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+        let attached_target = target_tid != 0
+            && target_tid != cur_tid
+            && target_tid != fg_tid
+            && AttachThreadInput(cur_tid, target_tid, true).as_bool();
         let _ = BringWindowToTop(hwnd);
         let _ = SetForegroundWindow(hwnd);
+        if attached_target {
+            let _ = AttachThreadInput(cur_tid, target_tid, false);
+        }
+        if attached_fg {
+            let _ = AttachThreadInput(cur_tid, fg_tid, false);
+        }
     }
 }
 

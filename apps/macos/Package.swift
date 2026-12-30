@@ -26,7 +26,10 @@ let package = Package(
             linkerSettings: [
                 .unsafeFlags([
                     "-L", "../../target/\(nnCoreProfile)",
-                    "-lnn_core"
+                    "-lnn_core",
+                    // Keep just the two weak telemetry imports optional with a pre-pacing archive.
+                    "-Xlinker", "-U", "-Xlinker", "_nn_controller_video_status_v1",
+                    "-Xlinker", "-U", "-Xlinker", "_nn_video_trace_point"
                 ]),
                 .linkedFramework("ScreenCaptureKit"),
                 .linkedFramework("VideoToolbox"),

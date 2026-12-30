@@ -12,3 +12,5 @@
 *.pem
 *.key
 .nnremote-dev/
+__pycache__/
+*.pyc

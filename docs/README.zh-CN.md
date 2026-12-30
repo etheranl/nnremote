@@ -19,7 +19,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/etheranl/nnremote/releases/latest"><img src="https://img.shields.io/badge/%E6%9C%80%E6%96%B0%E7%89%88%E6%9C%AC-v0.1.1-38BDF8?style=flat-square" alt="最新版本" /></a>
+  <a href="https://github.com/etheranl/nnremote/releases/latest"><img src="https://img.shields.io/badge/%E6%9C%80%E6%96%B0%E7%89%88%E6%9C%AC-v0.2.0-38BDF8?style=flat-square" alt="最新版本" /></a>
   <a href="../CHANGELOG.md"><img src="https://img.shields.io/badge/%E6%9B%B4%E6%96%B0%E6%97%A5%E5%BF%97-CHANGELOG-34D399?style=flat-square" alt="更新日志" /></a>
   <img src="https://img.shields.io/badge/%E5%85%A8%E4%BA%94%E7%AB%AF-macOS%20%7C%20Win%20%7C%20iOS%20%7C%20Android%20%7C%20Web-6366F1?style=flat-square" alt="全五端支持" />
   <a href="../LICENSE-MIT"><img src="https://img.shields.io/badge/%E5%BC%80%E6%BA%90%E5%8D%8F%E8%AE%AE-MIT%20%2F%20Apache--2.0-94A3B8?style=flat-square" alt="开源协议" /></a>
@@ -82,7 +82,7 @@ macOS 原生毛玻璃双栏界面（Windows 同步采用原生轻量控件）—
 | **弱网抗丢包（0-RTT）** | **✅ SIMD RS-FEC** | 🟡 降帧降码率 | ✅ 商业协议 | 🟡 偏重局域网 |
 | **远程缩放与分辨率匹配** | **✅ 断连自动还原** | 🟡 基础支持 | ✅ 会员/部分 | 🟡 手动配置 |
 | **免账号扫码配对** | **✅ 一次性二维码** | 🟡 设备码+密码 | ❌ 需登录账号 | 🟡 4 位 PIN |
-| **下载安装包体量** | [查看实际包大小](https://github.com/etheranl/nnremote/releases/tag/v0.1.1) | 🟡 约 30 MB (Flutter) | 🟡 约 113 MB | 🟡 约 75 MB (Qt) |
+| **下载安装包体量** | [查看实际包大小](https://github.com/etheranl/nnremote/releases/tag/v0.2.0) | 🟡 约 30 MB (Flutter) | 🟡 约 113 MB | 🟡 约 75 MB (Qt) |
 | **浏览器免安装直连** | **✅ 标准 WebRTC** | 🟡 需额外配置 | ❌ 需装客户端 | ❌ 需装客户端 |
 
 > **博采 TailRemote 与 UU 远程之长**：NNRemote 继承了 TailRemote 的零拷贝低延迟硬编硬解路线，并补齐了单应用独立窗口、Parsec 风格公网打洞与显示控制、SIMD 弱网 0-RTT RS-FEC 纠错以及全五端原生客户端。
@@ -148,23 +148,23 @@ macOS 原生毛玻璃双栏界面（Windows 同步采用原生轻量控件）—
 
 ## 下载安装包（开箱即用）
 
-查看 [v0.1.1 全部下载](https://github.com/etheranl/nnremote/releases/tag/v0.1.1) 和 [版本说明](../CHANGELOG.md)。
+查看 [v0.2.0 全部下载](https://github.com/etheranl/nnremote/releases/tag/v0.2.0) 和 [版本说明](../CHANGELOG.md)。
 
 | 平台 | 安装包文件 | 系统要求 |
 | --- | --- | --- |
-| **macOS（Apple Silicon）** | [`NNRemote-v0.1.1-macos-arm64.dmg`](https://github.com/etheranl/nnremote/releases/download/v0.1.1/NNRemote-v0.1.1-macos-arm64.dmg) / [`.zip`](https://github.com/etheranl/nnremote/releases/download/v0.1.1/NNRemote-v0.1.1-macos-arm64.zip) | Apple Silicon，macOS 14+ |
-| **Windows（正式安装器）** | [`NNRemote-v0.1.1-windows-x64-setup.exe`](https://github.com/etheranl/nnremote/releases/download/v0.1.1/NNRemote-v0.1.1-windows-x64-setup.exe) | Windows 10 2004+ / 11 (x64)，支持安装锁屏/UAC 服务 |
-| **Windows（便携单文件）** | [`NNRemote-v0.1.1-windows-x64.exe`](https://github.com/etheranl/nnremote/releases/download/v0.1.1/NNRemote-v0.1.1-windows-x64.exe) / [`.zip`](https://github.com/etheranl/nnremote/releases/download/v0.1.1/NNRemote-v0.1.1-windows-x64.zip) | 绿色免安装，双击即用 |
-| **Android** | [`NNRemote-v0.1.1-android-universal.apk`](https://github.com/etheranl/nnremote/releases/download/v0.1.1/NNRemote-v0.1.1-android-universal.apk) | Android 8.0+（含 `arm64-v8a` / `x86_64`） |
-| **Web 网关（Linux / macOS）** | [`nn-web-v0.1.1-linux-x64.tar.gz`](https://github.com/etheranl/nnremote/releases/download/v0.1.1/nn-web-v0.1.1-linux-x64.tar.gz) / [`macos-arm64`](https://github.com/etheranl/nnremote/releases/download/v0.1.1/nn-web-v0.1.1-macos-arm64.tar.gz) | 浏览器免安装 WebRTC 网关 |
-| **CLI 命令行工具** | [`nn-cli-v0.1.1-linux-x64.tar.gz`](https://github.com/etheranl/nnremote/releases/download/v0.1.1/nn-cli-v0.1.1-linux-x64.tar.gz) / [`macos-arm64`](https://github.com/etheranl/nnremote/releases/download/v0.1.1/nn-cli-v0.1.1-macos-arm64.tar.gz) | 性能压测、NAT 诊断与无头测试 |
-| **iOS 核心 SDK** | [`NNRemote-v0.1.1-ios-core-arm64.tar.gz`](https://github.com/etheranl/nnremote/releases/download/v0.1.1/NNRemote-v0.1.1-ios-core-arm64.tar.gz) | iOS 17+ · 核心库，App 需从源码构建 |
-| **校验文件** | [`SHA256SUMS.txt`](https://github.com/etheranl/nnremote/releases/download/v0.1.1/SHA256SUMS.txt) | `sha256sum -c SHA256SUMS.txt` |
+| **macOS（Apple Silicon）** | [`NNRemote-v0.2.0-macos-arm64.dmg`](https://github.com/etheranl/nnremote/releases/download/v0.2.0/NNRemote-v0.2.0-macos-arm64.dmg) / [`.zip`](https://github.com/etheranl/nnremote/releases/download/v0.2.0/NNRemote-v0.2.0-macos-arm64.zip) | Apple Silicon，macOS 14+ |
+| **Windows（正式安装器）** | [`NNRemote-v0.2.0-windows-x64-setup.exe`](https://github.com/etheranl/nnremote/releases/download/v0.2.0/NNRemote-v0.2.0-windows-x64-setup.exe) | Windows 10 2004+ / 11 (x64)，支持安装锁屏/UAC 服务 |
+| **Windows（便携单文件）** | [`NNRemote-v0.2.0-windows-x64.exe`](https://github.com/etheranl/nnremote/releases/download/v0.2.0/NNRemote-v0.2.0-windows-x64.exe) / [`.zip`](https://github.com/etheranl/nnremote/releases/download/v0.2.0/NNRemote-v0.2.0-windows-x64.zip) | 绿色免安装，双击即用 |
+| **Android** | [`NNRemote-v0.2.0-android-universal.apk`](https://github.com/etheranl/nnremote/releases/download/v0.2.0/NNRemote-v0.2.0-android-universal.apk) | Android 8.0+（含 `arm64-v8a` / `x86_64`） |
+| **Web 网关（Linux / macOS）** | [`nn-web-v0.2.0-linux-x64.tar.gz`](https://github.com/etheranl/nnremote/releases/download/v0.2.0/nn-web-v0.2.0-linux-x64.tar.gz) / [`macos-arm64`](https://github.com/etheranl/nnremote/releases/download/v0.2.0/nn-web-v0.2.0-macos-arm64.tar.gz) | 浏览器免安装 WebRTC 网关 |
+| **CLI 命令行工具** | [`nn-cli-v0.2.0-linux-x64.tar.gz`](https://github.com/etheranl/nnremote/releases/download/v0.2.0/nn-cli-v0.2.0-linux-x64.tar.gz) / [`macos-arm64`](https://github.com/etheranl/nnremote/releases/download/v0.2.0/nn-cli-v0.2.0-macos-arm64.tar.gz) | 性能压测、NAT 诊断与无头测试 |
+| **iOS 核心 SDK** | [`NNRemote-v0.2.0-ios-core-arm64.tar.gz`](https://github.com/etheranl/nnremote/releases/download/v0.2.0/NNRemote-v0.2.0-ios-core-arm64.tar.gz) | iOS 17+ · 核心库，App 需从源码构建 |
+| **校验文件** | [`SHA256SUMS.txt`](https://github.com/etheranl/nnremote/releases/download/v0.2.0/SHA256SUMS.txt) | `sha256sum -c SHA256SUMS.txt` |
 
 **Windows** 可在「设置 → 更新」确认当前运行的版本号和提交编号。
 
 > [!IMPORTANT]
-> **Android v0.1.0** 使用临时签名，无法覆盖安装新版。卸载会清除本地数据，请先记下设置，确认能重新配对，再卸载旧版、安装 v0.1.1 并重新配对。
+> **Android v0.1.0** 使用临时签名，无法覆盖安装新版。卸载会清除本地数据，请先记下设置，确认能重新配对，再卸载旧版、安装 v0.2.0 并重新配对。
 
 > 发版前请同步各端版本号，按[签名指南](PUBLIC_RELEASE_SIGNING.md)配置签名。推送对应版本标签后，GitHub Actions 会构建各端发布包、生成 `SHA256SUMS.txt` 并发布。
 

@@ -1,11 +1,11 @@
 ; NNRemote Formal Windows x64 Setup Installer (NSIS 3.x)
-; Usage: makensis /DAPP_VERSION=0.1.1 /DSTAGE_DIR=win-stage /DOUT_FILE=NNRemote-v0.1.1-windows-x64-setup.exe NNRemote.nsi
+; Usage: makensis /DAPP_VERSION=0.2.0 /DSTAGE_DIR=win-stage /DOUT_FILE=NNRemote-v0.2.0-windows-x64-setup.exe NNRemote.nsi
 
 !include "MUI2.nsh"
 !include "x64.nsh"
 
 !ifndef APP_VERSION
-  !define APP_VERSION "0.1.1"
+  !define APP_VERSION "0.2.0"
 !endif
 !ifndef STAGE_DIR
   !define STAGE_DIR "..\..\..\win-stage"
@@ -26,6 +26,7 @@ SetCompressor /SOLID lzma
 !define MUI_UNICON "..\..\..\assets\logo\nnremote.ico"
 !define MUI_ABORTWARNING
 !define MUI_FINISHPAGE_RUN "$INSTDIR\NNRemote.exe"
+!define MUI_FINISHPAGE_RUN_PARAMETERS "--launch-service"
 !define MUI_FINISHPAGE_RUN_TEXT "Launch NNRemote now"
 
 !insertmacro MUI_PAGE_WELCOME
@@ -59,6 +60,10 @@ Section "NNRemote Core App (Required)" SecCore
   CreateShortcut "$SMPROGRAMS\NNRemote\Uninstall NNRemote.lnk" "$INSTDIR\Uninstall.exe"
   CreateShortcut "$DESKTOP\NNRemote.lnk" "$INSTDIR\NNRemote.exe" "" "$INSTDIR\NNRemote.exe" 0
 
+  ; Allow inbound LAN/Tailscale direct UDP/TCP for installed NNRemote (clears stale Block rules too)
+  nsExec::ExecToLog 'netsh advfirewall firewall delete rule name=all program="$INSTDIR\NNRemote.exe"'
+  nsExec::ExecToLog 'netsh advfirewall firewall add rule name="NNRemote" dir=in action=allow program="$INSTDIR\NNRemote.exe" enable=yes profile=private,domain'
+
   ; Add / Remove Programs Registry Entry
   WriteRegStr HKLM "Software\NNRemote" "InstallDir" "$INSTDIR"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\NNRemote" "DisplayName" "NNRemote"
@@ -70,12 +75,13 @@ Section "NNRemote Core App (Required)" SecCore
   WriteRegDWORD HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\NNRemote" "NoRepair" 1
 SectionEnd
 
-Section "Unattended Host Service (Lock Screen & UAC Support)" SecService
+Section "Elevated Host Service (Control Admin Windows & Firewall Ready)" SecService
   nsExec::ExecToLog '"$INSTDIR\NNRemote.exe" --install-service'
 SectionEnd
 
 Section "Uninstall"
   nsExec::ExecToLog '"$INSTDIR\NNRemote.exe" --uninstall-service'
+  nsExec::ExecToLog 'netsh advfirewall firewall delete rule name=all program="$INSTDIR\NNRemote.exe"'
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "NNRemote"
 
   Delete "$DESKTOP\NNRemote.lnk"

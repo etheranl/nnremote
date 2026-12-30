@@ -205,6 +205,90 @@ impl TrustStore {
         self.known_remote_hosts.get(&host_id.to_string())
     }
 
+    /// 连接成功或发现对端新直连地址后，刷新已保存主机的最新直连端口/地址与中继地址。
+    /// - 新观测到的有效直连地址置于最前，并替换相同 IP 的旧端口；
+    /// - 若观测到被控端新的私网/Tailscale 监听端口，同步刷新同主机已记录的其他私网/Tailscale IP 的旧端口；
+    /// - 返回 `true` 表示记录发生实际变更，调用方可按需落盘。
+    pub fn refresh_known_host_addrs(
+        &mut self,
+        host_id: EndpointId,
+        observed_direct: &[SocketAddr],
+        observed_relays: &[String],
+    ) -> bool {
+        let Some(rec) = self.known_remote_hosts.get_mut(&host_id.to_string()) else {
+            return false;
+        };
+
+        let is_usable_direct = |sock: &SocketAddr| {
+            let ip = sock.ip();
+            let is_link_local = match ip {
+                std::net::IpAddr::V4(v4) => v4.is_link_local(),
+                std::net::IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) == 0xfe80,
+            };
+            sock.port() > 0 && !ip.is_unspecified() && !ip.is_multicast() && !is_link_local
+        };
+
+        let mut merged_direct: Vec<SocketAddr> = Vec::with_capacity(6);
+        let mut latest_private_port: Option<u16> = None;
+
+        for sock in observed_direct.iter().copied().filter(is_usable_direct) {
+            if latest_private_port.is_none()
+                && (crate::policy::is_tailscale_ip(sock.ip())
+                    || crate::policy::is_lan_private_ip(sock.ip()))
+            {
+                latest_private_port = Some(sock.port());
+            }
+            if !merged_direct.contains(&sock) {
+                merged_direct.push(sock);
+            }
+        }
+
+        for &old in &rec.direct_addrs {
+            if !is_usable_direct(&old) {
+                continue;
+            }
+            if merged_direct.iter().any(|m| m.ip() == old.ip()) {
+                continue;
+            }
+            let candidate = if let Some(port) = latest_private_port.filter(|_| {
+                crate::policy::is_tailscale_ip(old.ip())
+                    || crate::policy::is_lan_private_ip(old.ip())
+            }) {
+                SocketAddr::new(old.ip(), port)
+            } else {
+                old
+            };
+            if !merged_direct.contains(&candidate) {
+                merged_direct.push(candidate);
+            }
+        }
+        if merged_direct.is_empty() {
+            merged_direct = rec.direct_addrs.clone();
+        }
+        merged_direct.truncate(6);
+
+        let mut merged_relays: Vec<String> = Vec::with_capacity(4);
+        for r in observed_relays {
+            let trimmed = r.trim();
+            if !trimmed.is_empty() && !merged_relays.iter().any(|x| x == trimmed) {
+                merged_relays.push(trimmed.to_string());
+            }
+        }
+        for r in &rec.relay_urls {
+            if !merged_relays.iter().any(|x| x == r) {
+                merged_relays.push(r.clone());
+            }
+        }
+        merged_relays.truncate(4);
+
+        if merged_direct == rec.direct_addrs && merged_relays == rec.relay_urls {
+            return false;
+        }
+        rec.direct_addrs = merged_direct;
+        rec.relay_urls = merged_relays;
+        true
+    }
+
     /// 授予远端控制端入站权限（独立于出站表）。
     pub fn grant_inbound_controller(
         &mut self,
@@ -644,5 +728,45 @@ mod tests {
         assert!(reg
             .redeem(&new_id, &exporter, &host.endpoint_id(), &ctrl.endpoint_id(), &new_proof, now)
             .is_ok());
+    }
+
+    #[test]
+    fn refresh_known_host_addrs_replaces_stale_ports_and_propagates_private_port() {
+        let host = DeviceIdentity::generate().endpoint_id();
+        let mut store = TrustStore::default();
+        store.upsert_known_host(
+            host,
+            "Host win",
+            vec![
+                "100.64.10.20:58301".parse().unwrap(),
+                "192.168.10.20:58301".parse().unwrap(),
+                "198.51.100.10:59989".parse().unwrap(),
+            ],
+            vec!["https://use1-1.relay.n0.iroh.link./".into()],
+        );
+
+        let changed = store.refresh_known_host_addrs(
+            host,
+            &["100.64.10.20:56106".parse().unwrap()],
+            &[],
+        );
+        assert!(changed);
+        let rec = store.get_known_host(&host).unwrap();
+        assert_eq!(
+            rec.direct_addrs,
+            vec![
+                "100.64.10.20:56106".parse().unwrap(),
+                "192.168.10.20:56106".parse().unwrap(),
+                "198.51.100.10:59989".parse().unwrap(),
+            ]
+        );
+        assert_eq!(rec.relay_urls, vec!["https://use1-1.relay.n0.iroh.link./"]);
+
+        // 相同地址再次刷新应幂等返回 false
+        assert!(!store.refresh_known_host_addrs(
+            host,
+            &["100.64.10.20:56106".parse().unwrap()],
+            &[],
+        ));
     }
 }

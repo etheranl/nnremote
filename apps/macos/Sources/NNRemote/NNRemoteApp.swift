@@ -90,16 +90,65 @@ enum NNResolutionMode: String, CaseIterable, Identifiable {
     }
 }
 
+/// 每次订阅独占一个解码器，核心层的单路消费线程同步交接压缩帧。
+final class WindowPlayback: @unchecked Sendable {
+    let timeline: VideoTimeline
+    private let decoder = VideoToolboxDecoder(onDecodedFrame: { _, _ in })
+    private let renderer: MetalVideoRenderer
+    private let onGeometryEpoch: (@Sendable (UInt64) -> Void)?
+    private let submitLock = NSLock()
+
+    init(
+        _ bridge: NNControllerBridge,
+        epoch: UInt64,
+        renderer: MetalVideoRenderer,
+        onGeometryEpoch: (@Sendable (UInt64) -> Void)? = nil
+    ) {
+        self.renderer = renderer
+        self.onGeometryEpoch = onGeometryEpoch
+        timeline = VideoTimeline(connection: bridge.connectionID, window: epoch)
+        renderer.bind(timeline)
+    }
+
+    func consume(_ frame: NNReceivedVideoFrame) {
+        submitLock.withLock {
+            let reset = timeline.needsNewDecoder
+            guard timeline.received(frame) else { return }
+            onGeometryEpoch?(frame.geometryEpoch)
+            if reset { decoder.invalidate() }
+            decoder.decode(frame) { [weak self] id, buffer, ms in
+                guard let self else { return }
+                guard let buffer else {
+                    self.timeline.lost(id)
+                    return
+                }
+                guard self.timeline.decoded(id, milliseconds: ms) else { return }
+                self.renderer.submit(buffer, id: id, timeline: self.timeline)
+            }
+        }
+    }
+
+    func stop() {
+        timeline.invalidate()
+        DispatchQueue.global(qos: .userInitiated).async { [self] in
+            submitLock.withLock { decoder.invalidate() }
+        }
+    }
+}
+
 /// 单个远端应用窗口/显示器对应的独立原生 `NSWindow` 控制器（支持断线重连后热换绑新 `windowEpoch`、拖放传文件、Parsec 风格实时性能看板与标题栏分辨率/缩放/画面适配快捷切换）。
 @MainActor
-final class RemoteWindowController: NSWindowController, NSWindowDelegate {
+final class RemoteWindowController: NSWindowController, NSWindowDelegate, NSToolbarDelegate {
+    private static let toolbarControlsID = NSToolbarItem.Identifier("dev.nnremote.remote.controls")
+
     let videoView: MetalVideoView
     let scopeKind: NNShareScopeKind
     let targetId: UInt64
-    let decoder: VideoToolboxDecoder
-    let metricsTracker = StreamMetricsTracker()
+    private(set) var playback: WindowPlayback
     let statsModel = RemoteWindowStatsModel()
     private weak var bridge: NNControllerBridge?
+    private let i18n: NNI18n
+    private var connectionPolicy: NNNetworkPolicy
     private(set) var windowEpoch: UInt64
     private let onClosed: (UInt64) -> Void
     private var onSelectDisplayScale: ((UInt32) -> Void)?
@@ -108,16 +157,15 @@ final class RemoteWindowController: NSWindowController, NSWindowDelegate {
     private var onSelectViewScaleMode: ((NNViewScaleMode) -> Void)?
     private var onCycleOverlayMode: (() -> Void)?
     private var onHideOverlay: (() -> Void)?
+    private var onToggleHdr: (() -> Void)?
+    private var onToggle444: (() -> Void)?
+    private var onTogglePathPopover: ((RemoteWindowController, NSView) -> Void)?
 
     private var overlayHostingView: PassThroughOverlayHostingView<ParsecStatsOverlayView>?
     private var statsTimer: Timer?
-    private var toolbarAccessory: NSTitlebarAccessoryViewController?
-    private var resPopup: NSPopUpButton?
-    private var scalePopup: NSPopUpButton?
-    private var viewModePopup: NSPopUpButton?
-    private var hudButton: NSButton?
-    private var resActions: [() -> Void] = []
-    private var scaleChoices: [UInt32] = []
+    private var sampling = false
+    private let titlebarToolbarView = RemoteTitlebarToolbarView(frame: .zero)
+    private var pathPopover: NSPopover?
     private var resizeWorkItem: DispatchWorkItem?
     private var resizeReqId: UInt64 = 0
 
@@ -132,6 +180,7 @@ final class RemoteWindowController: NSWindowController, NSWindowDelegate {
         initialOverlayMode: NNStatsOverlayMode = .compact,
         initialOverlayPosition: NNStatsOverlayPosition = .topCenter,
         initialOverlayOpacity: Double = 0.80,
+        connectionPolicy: NNNetworkPolicy = .auto,
         i18n: NNI18n,
         bridge: NNControllerBridge,
         onFilesDropped: @escaping ([URL]) -> Void,
@@ -141,11 +190,16 @@ final class RemoteWindowController: NSWindowController, NSWindowDelegate {
         onSelectViewScaleMode: ((NNViewScaleMode) -> Void)? = nil,
         onCycleOverlayMode: (() -> Void)? = nil,
         onHideOverlay: (() -> Void)? = nil,
+        onToggleHdr: (() -> Void)? = nil,
+        onToggle444: (() -> Void)? = nil,
+        onTogglePathPopover: ((RemoteWindowController, NSView) -> Void)? = nil,
         onClosed: @escaping (UInt64) -> Void
     ) {
         self.scopeKind = scopeKind
         self.targetId = targetId
         self.bridge = bridge
+        self.i18n = i18n
+        self.connectionPolicy = connectionPolicy
         self.windowEpoch = windowEpoch
         self.onSelectDisplayScale = onSelectDisplayScale
         self.onSelectDisplayMode = onSelectDisplayMode
@@ -153,6 +207,9 @@ final class RemoteWindowController: NSWindowController, NSWindowDelegate {
         self.onSelectViewScaleMode = onSelectViewScaleMode
         self.onCycleOverlayMode = onCycleOverlayMode
         self.onHideOverlay = onHideOverlay
+        self.onToggleHdr = onToggleHdr
+        self.onToggle444 = onToggle444
+        self.onTogglePathPopover = onTogglePathPopover
         self.onClosed = onClosed
         let rect = NSRect(origin: .zero, size: initialSize)
         let view = MetalVideoView(frame: rect)
@@ -167,16 +224,12 @@ final class RemoteWindowController: NSWindowController, NSWindowDelegate {
         self.statsModel.position = initialOverlayPosition
         self.statsModel.opacity = initialOverlayOpacity
 
-        let tracker = self.metricsTracker
-        self.decoder = VideoToolboxDecoder(
-            onDecodedFrame: { [weak view] pb, _ in
-                view?.submitPixelBuffer(pb)
-            },
-            onNeedsKeyFrame: { [weak bridge] in
-                bridge?.requestKeyFrame(windowEpoch: windowEpoch, dueToCongestion: false)
-            },
-            onDecodeTimingMs: { ms in
-                tracker.recordDecodedFrame(decodeMs: ms)
+        self.playback = WindowPlayback(
+            bridge,
+            epoch: windowEpoch,
+            renderer: view.renderer,
+            onGeometryEpoch: { [weak view] epoch in
+                view?.updateGeometryEpoch(epoch)
             }
         )
 
@@ -204,11 +257,48 @@ final class RemoteWindowController: NSWindowController, NSWindowDelegate {
             defer: false
         )
         win.title = title
+        win.toolbarStyle = .unifiedCompact
         win.contentView = container
         win.acceptsMouseMovedEvents = true
         win.center()
         super.init(window: win)
         win.delegate = self
+
+        let toolbar = NSToolbar(identifier: "dev.nnremote.remote.toolbar")
+        toolbar.delegate = self
+        toolbar.displayMode = .iconOnly
+        toolbar.allowsUserCustomization = false
+        toolbar.showsBaselineSeparator = true
+        win.toolbar = toolbar
+
+        titlebarToolbarView.onTogglePathPopover = { [weak self] anchor in
+            guard let self else { return }
+            self.onTogglePathPopover?(self, anchor)
+        }
+        titlebarToolbarView.onSelectDisplayMode = { [weak self] w, h, hz in
+            self?.onSelectDisplayMode?(w, h, hz)
+        }
+        titlebarToolbarView.onMatchClientResolution = { [weak self] in
+            self?.onMatchClientResolution?()
+        }
+        titlebarToolbarView.onSelectDisplayScale = { [weak self] pct in
+            self?.onSelectDisplayScale?(pct)
+        }
+        titlebarToolbarView.onSelectViewScaleMode = { [weak self] mode in
+            self?.videoView.viewScaleMode = mode
+            self?.onSelectViewScaleMode?(mode)
+        }
+        titlebarToolbarView.onToggleHdr = { [weak self] in
+            self?.onToggleHdr?()
+        }
+        titlebarToolbarView.onToggle444 = { [weak self] in
+            self?.onToggle444?()
+        }
+        titlebarToolbarView.onCycleOverlayMode = { [weak self] in
+            self?.onCycleOverlayMode?()
+        }
+
+        win.makeFirstResponder(view)
 
         view.onInputEvent = { [weak self] ev in
             self?.bridge?.sendInput(ev)
@@ -218,9 +308,7 @@ final class RemoteWindowController: NSWindowController, NSWindowDelegate {
         self.statsTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                let media = self.metricsTracker.sample()
-                let telemetry = self.bridge?.telemetry()
-                self.statsModel.update(telemetry: telemetry, media: media)
+                self.sampleVideo()
             }
         }
     }
@@ -233,8 +321,29 @@ final class RemoteWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func updateHudButtonAppearance(mode: NNStatsOverlayMode) {
-        guard let btn = hudButton else { return }
-        btn.contentTintColor = (mode == .off) ? .secondaryLabelColor : .controlAccentColor
+        titlebarToolbarView.updateOverlayMode(mode)
+    }
+
+    // MARK: - NSToolbarDelegate
+
+    func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        [.flexibleSpace, Self.toolbarControlsID]
+    }
+
+    func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        [.flexibleSpace, Self.toolbarControlsID]
+    }
+
+    func toolbar(
+        _ toolbar: NSToolbar,
+        itemForItemIdentifier itemIdentifier: NSToolbarItem.Identifier,
+        willBeInsertedIntoToolbar flag: Bool
+    ) -> NSToolbarItem? {
+        guard itemIdentifier == Self.toolbarControlsID else { return nil }
+        let item = NSToolbarItem(itemIdentifier: itemIdentifier)
+        item.view = titlebarToolbarView
+        item.isBordered = false
+        return item
     }
 
     required init?(coder: NSCoder) {
@@ -247,179 +356,145 @@ final class RemoteWindowController: NSWindowController, NSWindowDelegate {
         self.windowEpoch = windowEpoch
         self.videoView.windowEpoch = windowEpoch
         self.videoView.geometryEpoch = geometryEpoch
-        bridge.requestKeyFrame(windowEpoch: windowEpoch, dueToCongestion: false)
+        playback.stop()
+        statsModel.videoStatus = nil
+        playback = WindowPlayback(
+            bridge,
+            epoch: windowEpoch,
+            renderer: videoView.renderer,
+            onGeometryEpoch: { [weak view = self.videoView] epoch in
+                view?.updateGeometryEpoch(epoch)
+            }
+        )
+        window?.makeFirstResponder(videoView)
     }
 
-    func enqueueVideoFrame(_ frame: NNReceivedVideoFrame) {
-        decoder.decode(annexB: frame.data, codec: frame.codec, ptsUs: frame.ptsUs)
+    override func showWindow(_ sender: Any?) {
+        super.showWindow(sender)
+        window?.makeFirstResponder(videoView)
     }
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        window?.makeFirstResponder(videoView)
+    }
+
+    func detachVideo() {
+        playback.stop()
+        videoView.renderer.bind(nil)
+        statsModel.videoStatus = nil
+        bridge = nil
+    }
+
+    private func sampleVideo() {
+        let timeline = playback.timeline
+        guard let bridge else {
+            statsModel.update(telemetry: nil, media: timeline.sample())
+            return
+        }
+        guard !sampling else { return }
+        sampling = true
+        let epoch = windowEpoch
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let status = bridge.videoStatus(windowEpoch: epoch)
+            let telemetry = bridge.telemetry()
+            let paths = bridge.paths()
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.sampling = false
+                guard self.bridge === bridge, self.playback.timeline === timeline else { return }
+                if let status {
+                    self.videoView.geometryEpoch = status.geometry
+                    self.videoView.renderer.updateStreamColor(
+                        isHdr: status.colorSpace == "hdr10_pq",
+                        sdrWhiteNits: status.sdrWhiteNits
+                    )
+                    self.titlebarToolbarView.updateNegotiatedStatus(
+                        colorSpace: status.colorSpace,
+                        chroma: status.chroma
+                    )
+                    if let seg = status.brokenThrough, timeline.reset(through: seg) {
+                        self.videoView.renderer.clear(through: seg, timeline: timeline)
+                    }
+                }
+                self.titlebarToolbarView.updateConnectionPath(
+                    policy: self.connectionPolicy,
+                    paths: paths,
+                    i18n: self.i18n
+                )
+                self.statsModel.videoStatus = status
+                self.statsModel.update(telemetry: telemetry, media: timeline.sample())
+                self.recoverVideoIfNeeded()
+            }
+        }
+    }
+
+    func updateConnectionPath(policy: NNNetworkPolicy, paths: [NNPathSnapshot]) {
+        self.connectionPolicy = policy
+        titlebarToolbarView.updateConnectionPath(policy: policy, paths: paths, i18n: i18n)
+    }
+
+    func togglePathPopover<Content: View>(anchor: NSView, @ViewBuilder content: () -> Content) {
+        if let existing = pathPopover, existing.isShown {
+            existing.performClose(nil)
+            return
+        }
+        let popover = NSPopover()
+        popover.behavior = .transient
+        popover.animates = true
+        popover.contentViewController = NSHostingController(rootView: content())
+        popover.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .maxY)
+        pathPopover = popover
+    }
+
+    func recoverVideoIfNeeded() {
+        let timeline = playback.timeline
+        guard let bridge else { return }
+        let epoch = windowEpoch
+        // RD-056: 同一活跃配置代连续 2 个 IDR 异步硬解失败时，走 VIEW 权限排除降级上报
+        if let report = timeline.takeDecodeFailureReport() {
+            DispatchQueue.global(qos: .userInitiated).async {
+                bridge.reportDecodeFailure(
+                    windowEpoch: epoch,
+                    failedConfigGen: report.configGen,
+                    failedCodec: report.codec
+                )
+            }
+            return
+        }
+        guard timeline.takeKeyframeRequest() else { return }
+        DispatchQueue.global(qos: .userInitiated).async {
+            bridge.requestKeyFrame(windowEpoch: epoch)
+        }
+    }
+
+    func windowDidMiniaturize(_ notification: Notification) { videoView.updateDrawable() }
+    func windowDidDeminiaturize(_ notification: Notification) { videoView.updateDrawable() }
 
     func requestKeyFrame() {
         bridge?.requestKeyFrame(windowEpoch: windowEpoch, dueToCongestion: false)
     }
 
-    /// 刷新远端桌面窗口原生标题栏右侧控件：分辨率（Windows/macOS）、Windows 缩放倍率与画面适配（Fit/Fill/1:1）。
+    /// 刷新远端桌面窗口原生 macOS 统一工具栏（分辨率 / DPI 缩放 / 画面适配 / HDR / 4:4:4 / HUD）。
     func updateDisplayToolbar(
         modes: NNDisplayModesInfo?,
         scale: NNDisplayScaleInfo?,
         viewScaleMode: NNViewScaleMode,
+        preferHdr: Bool = false,
+        prefer444: Bool = false,
         i18n: NNI18n,
         disabled: Bool = false
     ) {
         videoView.viewScaleMode = viewScaleMode
-        guard let win = window else { return }
-
-        if toolbarAccessory == nil {
-            let makePopup: (Selector) -> NSPopUpButton = { sel in
-                let p = NSPopUpButton(frame: NSRect(x: 0, y: 3, width: 90, height: 20), pullsDown: false)
-                p.controlSize = .small
-                p.font = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
-                p.bezelStyle = .recessed
-                p.target = self
-                p.action = sel
-                return p
-            }
-            let rPop = makePopup(#selector(resPopupDidChange(_:)))
-            let sPop = makePopup(#selector(scalePopupDidChange(_:)))
-            let vPop = makePopup(#selector(viewModePopupDidChange(_:)))
-            let hBtn = NSButton(frame: NSRect(x: 0, y: 3, width: 28, height: 20))
-            hBtn.bezelStyle = .recessed
-            hBtn.controlSize = .small
-            hBtn.image = NSImage(systemSymbolName: "speedometer", accessibilityDescription: "HUD")
-            hBtn.imagePosition = .imageOnly
-            hBtn.target = self
-            hBtn.action = #selector(hudButtonClicked(_:))
-            let container = NSView(frame: NSRect(x: 0, y: 0, width: 340, height: 26))
-            container.addSubview(rPop)
-            container.addSubview(sPop)
-            container.addSubview(vPop)
-            container.addSubview(hBtn)
-
-            let acc = NSTitlebarAccessoryViewController()
-            acc.layoutAttribute = .trailing
-            acc.view = container
-            win.addTitlebarAccessoryViewController(acc)
-            self.toolbarAccessory = acc
-            self.resPopup = rPop
-            self.scalePopup = sPop
-            self.viewModePopup = vPop
-            self.hudButton = hBtn
-        }
-
-        guard let rPop = resPopup, let sPop = scalePopup, let vPop = viewModePopup, let hBtn = hudButton,
-              let container = toolbarAccessory?.view else { return }
-
-        var curX: CGFloat = 4
-
-        // 1. 分辨率下拉（Host 支持时显示）
-        if let modes, modes.supported, !modes.modes.isEmpty {
-            rPop.isHidden = false
-            rPop.removeAllItems()
-            resActions = []
-
-            let currentTitle = "\(modes.current_width)×\(modes.current_height)"
-            rPop.addItem(withTitle: currentTitle)
-            resActions.append({})
-
-            rPop.menu?.addItem(.separator())
-            resActions.append({})
-
-            rPop.addItem(withTitle: i18n.t("ctrl.res_match_client"))
-            resActions.append { [weak self] in self?.onMatchClientResolution?() }
-
-            if modes.native_width > 0 && modes.native_height > 0 {
-                rPop.addItem(withTitle: "\(i18n.t("ctrl.res_restore")) (\(modes.native_width)×\(modes.native_height))")
-                resActions.append { [weak self] in self?.onSelectDisplayMode?(0, 0, 0) }
-            }
-
-            rPop.menu?.addItem(.separator())
-            resActions.append({})
-
-            for m in modes.modes.prefix(16) {
-                let hz = m.refresh_hz > 0 ? " @\(m.refresh_hz)Hz" : ""
-                let mark = (m.width == modes.current_width && m.height == modes.current_height) ? " ✓" : ""
-                rPop.addItem(withTitle: "\(m.width)×\(m.height)\(hz)\(mark)")
-                let w = m.width, h = m.height, r = m.refresh_hz
-                resActions.append { [weak self] in self?.onSelectDisplayMode?(w, h, r) }
-            }
-            rPop.selectItem(at: 0)
-            rPop.isEnabled = !disabled
-            rPop.sizeToFit()
-            let rw = max(92, rPop.frame.width + 4)
-            rPop.frame = NSRect(x: curX, y: 3, width: rw, height: 20)
-            curX += rw + 6
-        } else {
-            rPop.isHidden = true
-            resActions = []
-        }
-
-        // 2. Windows DPI 缩放下拉（仅连接 Windows 时显示）
-        if let scale, scale.supported, !scale.supported_scales_pct.isEmpty {
-            sPop.isHidden = false
-            scaleChoices = scale.supported_scales_pct
-            sPop.removeAllItems()
-            let prefix = i18n.t("ctrl.scale")
-            let recLabel = i18n.t("ctrl.scale_rec")
-            for pct in scale.supported_scales_pct {
-                let suffix = pct == scale.recommended_scale_pct ? " (\(recLabel))" : ""
-                sPop.addItem(withTitle: "\(prefix) \(pct)%\(suffix)")
-            }
-            if let selIdx = scale.supported_scales_pct.firstIndex(of: scale.current_scale_pct) {
-                sPop.selectItem(at: selIdx)
-            }
-            sPop.isEnabled = !disabled
-            sPop.sizeToFit()
-            let sw = max(86, sPop.frame.width + 4)
-            sPop.frame = NSRect(x: curX, y: 3, width: sw, height: 20)
-            curX += sw + 6
-        } else {
-            sPop.isHidden = true
-            scaleChoices = []
-        }
-
-        // 3. 画面适配（等比适应 / 铺满 / 1:1）
-        vPop.isHidden = false
-        vPop.removeAllItems()
-        vPop.addItem(withTitle: i18n.t("view.fit"))
-        vPop.addItem(withTitle: i18n.t("view.fill"))
-        vPop.addItem(withTitle: i18n.t("view.original"))
-        vPop.selectItem(at: viewScaleMode.rawValue)
-        vPop.sizeToFit()
-        let vw = max(64, vPop.frame.width + 4)
-        vPop.frame = NSRect(x: curX, y: 3, width: vw, height: 20)
-        curX += vw + 6
-
-        // 4. Parsec 风格性能看板切换按钮（点击在 紧凑 / 详细 / 隐藏 间循环）
-        hBtn.toolTip = i18n.t("hud.btn_tooltip")
-        hBtn.frame = NSRect(x: curX, y: 3, width: 28, height: 20)
-        updateHudButtonAppearance(mode: statsModel.mode)
-        curX += 28 + 8
-
-        container.frame = NSRect(x: 0, y: 0, width: curX, height: 26)
-    }
-
-    @objc private func hudButtonClicked(_ sender: NSButton) {
-        onCycleOverlayMode?()
-    }
-
-    @objc private func resPopupDidChange(_ sender: NSPopUpButton) {
-        let idx = sender.indexOfSelectedItem
-        guard idx > 0, idx < resActions.count else { return }
-        resActions[idx]()
-        sender.selectItem(at: 0)
-    }
-
-    @objc private func scalePopupDidChange(_ sender: NSPopUpButton) {
-        let idx = sender.indexOfSelectedItem
-        guard idx >= 0, idx < scaleChoices.count else { return }
-        onSelectDisplayScale?(scaleChoices[idx])
-    }
-
-    @objc private func viewModePopupDidChange(_ sender: NSPopUpButton) {
-        if let mode = NNViewScaleMode(rawValue: sender.indexOfSelectedItem) {
-            videoView.viewScaleMode = mode
-            onSelectViewScaleMode?(mode)
-        }
+        titlebarToolbarView.update(
+            modes: modes,
+            scale: scale,
+            viewScaleMode: viewScaleMode,
+            preferHdr: preferHdr,
+            prefer444: prefer444,
+            overlayMode: statsModel.mode,
+            i18n: i18n,
+            disabled: disabled
+        )
     }
 
     func windowDidResize(_ notification: Notification) {
@@ -443,9 +518,11 @@ final class RemoteWindowController: NSWindowController, NSWindowDelegate {
     func windowWillClose(_ notification: Notification) {
         statsTimer?.invalidate()
         statsTimer = nil
-        decoder.invalidate()
-        bridge?.unsubscribe(windowEpoch: windowEpoch)
+        resizeWorkItem?.cancel()
+        let old = bridge
+        detachVideo()
         onClosed(windowEpoch)
+        old?.unsubscribe(windowEpoch: windowEpoch)
     }
 }
 
@@ -485,6 +562,8 @@ final class AppModel: ObservableObject, NNHostDelegate {
         static let targetFps = "dev.nnremote.target_fps"
         static let maxBitrateMbps = "dev.nnremote.max_bitrate_mbps"
         static let showRemoteCursor = "dev.nnremote.show_remote_cursor"
+        static let prefer444 = "dev.nnremote.prefer_444"
+        static let preferHdr = "dev.nnremote.prefer_hdr"
         static let showHostControlBanner = "dev.nnremote.host.show_control_banner"
         static let statsOverlayMode = "dev.nnremote.hud.mode"
         static let statsOverlayPosition = "dev.nnremote.hud.position"
@@ -505,7 +584,7 @@ final class AppModel: ObservableObject, NNHostDelegate {
         var id: String { rawValue }
     }
 
-    @Published var policy: NNNetworkPolicy = .publicP2P {
+    @Published var policy: NNNetworkPolicy = .auto {
         didSet { UserDefaults.standard.set(Int(policy.rawValue), forKey: PrefKeys.policy) }
     }
     @Published var relayUrl: String = "" {
@@ -541,10 +620,25 @@ final class AppModel: ObservableObject, NNHostDelegate {
             pushStreamPreferencesIfConnected()
         }
     }
+    private var suppressPrefPush = false
     @Published var showRemoteCursor: Bool = false {
         didSet {
             UserDefaults.standard.set(showRemoteCursor, forKey: PrefKeys.showRemoteCursor)
-            pushStreamPreferencesIfConnected()
+            if !suppressPrefPush { pushStreamPreferencesIfConnected(prevPrefer444: prefer444, prevPreferHdr: preferHdr) }
+        }
+    }
+    @Published var prefer444: Bool = false {
+        didSet {
+            UserDefaults.standard.set(prefer444, forKey: PrefKeys.prefer444)
+            syncDisplayToolbarToOpenWindows()
+            if !suppressPrefPush { pushStreamPreferencesIfConnected(prevPrefer444: oldValue, prevPreferHdr: preferHdr) }
+        }
+    }
+    @Published var preferHdr: Bool = false {
+        didSet {
+            UserDefaults.standard.set(preferHdr, forKey: PrefKeys.preferHdr)
+            syncDisplayToolbarToOpenWindows()
+            if !suppressPrefPush { pushStreamPreferencesIfConnected(prevPrefer444: prefer444, prevPreferHdr: oldValue) }
         }
     }
     @Published var showHostControlBanner: Bool = true {
@@ -595,6 +689,7 @@ final class AppModel: ObservableObject, NNHostDelegate {
         didSet {
             UserDefaults.standard.set(audioEnabled, forKey: PrefKeys.audio)
             audioPlayer.setMuted(!audioEnabled)
+            hostStateLock.withLock { hostAudioEnabledMirror = audioEnabled }
         }
     }
     @Published var autoStartHost: Bool = false {
@@ -633,10 +728,24 @@ final class AppModel: ObservableObject, NNHostDelegate {
     @Published var clipboardTicketCandidate: String?
     @Published var knownHosts: [NNKnownHostRecord] = []
     @Published var controllerConnected: Bool = false
+    @Published var controllerHasInputLease: Bool = false
     @Published var isConnecting: Bool = false
     @Published var connectError: String?
     @Published var isReconnecting: Bool = false
     @Published var connectionPathBadge: String = ""
+    @Published var activeConnectionPaths: [NNPathSnapshot] = []
+    @Published var activeConnectionPolicy: NNNetworkPolicy = .auto
+    @Published var channelHistoryByKind: [NNConnectionTransportKind: NNPathSnapshot] = [:]
+    @Published var latestControllerRxBps: UInt64 = 0
+    @Published var latestControllerTxBps: UInt64 = 0
+    @Published var isSwitchingPolicy: Bool = false
+    @Published var switchingTargetPolicy: NNNetworkPolicy? = nil
+    @Published var policySwitchError: String? = nil
+    @Published var isProbingChannels: Bool = false
+    @Published var channelProbeReport: NNChannelProbeReport? = nil
+    @Published var autoPinnedTransportPolicy: NNNetworkPolicy? = nil
+    private var lastAutoTrapProbeAt: Date? = nil
+    private var telemetryTickCount: Int = 0
     @Published var remoteWindows: [NNRemoteWindowInfo] = []
     @Published var remoteDisplayScale: NNDisplayScaleInfo?
     @Published var remoteDisplayModes: NNDisplayModesInfo?
@@ -653,30 +762,38 @@ final class AppModel: ObservableObject, NNHostDelegate {
 
     private let runtime: NNRuntime? = NNRuntime()
     private var hostBridge: NNHostBridge?
-    private let captureManager = MultiCaptureManager()
+    nonisolated private let captureManager = MultiCaptureManager()
     private let displayManager = MacDisplayManager()
     private let hostController = MacHostController()
     private let hostClipboard = MacClipboardSync()
-    private var lastHostWindowSnapshot: [NNRemoteWindowInfo] = []
+    private var lastHostWindowSnapshot: [NNRemoteWindowInfo] = [] {
+        didSet { hostStateLock.withLock { hostWindowsMirror = lastHostWindowSnapshot } }
+    }
     private var hostTargetFps: Int = 60
     private var hostShowRemoteCursor: Bool = false
     private var activeHostSubscriptions: [UInt64: (NNShareScopeKind, UInt64, NNVideoCodec)] = [:]
+    private var lastHostDisplayColorStates: [UInt64: NNTargetDisplayState] = [:]
+    nonisolated private let hostStateLock = NSLock()
+    nonisolated(unsafe) private var hostBridgeMirror: NNHostBridge?
+    nonisolated(unsafe) private var hostWindowsMirror: [NNRemoteWindowInfo] = []
+    nonisolated(unsafe) private var hostAudioEnabledMirror: Bool = true
+    nonisolated(unsafe) private var hostV2Active: Bool = false
 
     private var controllerBridge: NNControllerBridge?
+    private var pendingPreferences: Task<Void, Never>?
+    private let preferenceQueue = DispatchQueue(label: "dev.nnremote.stream-preferences", qos: .userInitiated)
     private let ctrlClipboard = MacClipboardSync()
     private let audioPlayer = MacAudioPlayer()
     private var openRemoteWindows: [UInt64: RemoteWindowController] = [:]
-    /// 脱离主线程的视频解码快路径：受锁保护的解码器镜像表 + 专属 `.userInteractive` 串行解码队列，
-    /// 彻底避免视频帧经过 SwiftUI 主线程 RunLoop 排队造成 UI 卡顿与解码抖动。
+    /// 按订阅同步交给解码线程，不经过主线程或额外的无界队列。
     nonisolated private let videoWindowLock = NSLock()
-    nonisolated(unsafe) private var videoDecoderFastMap: [UInt64: (VideoToolboxDecoder, StreamMetricsTracker)] = [:]
-    nonisolated private let videoDecodeQueue = DispatchQueue(label: "dev.nnremote.video.decode", qos: .userInteractive)
+    nonisolated(unsafe) private var videoDecoderFastMap: [UInt64: WindowPlayback] = [:]
     private let hostBannerController = HostSessionBannerController()
     private var hostSessionTimer: Timer?
     private var updaterCancellable: AnyCancellable?
     private var telemetryTimer: Timer?
     private var ticketCountdownTimer: Timer?
-    private var activePersistedHostId: String?
+    private(set) var activePersistedHostId: String?
     private var reconnectTask: Task<Void, Never>?
     private var connectGeneration: Int = 0
 
@@ -702,14 +819,19 @@ final class AppModel: ObservableObject, NNHostDelegate {
             self.viewScaleMode = parsedView
         }
         let savedFps = ud.integer(forKey: PrefKeys.targetFps)
-        if savedFps >= 15 && savedFps <= 120 {
+        if savedFps >= 15 && savedFps <= 144 {
             self.targetFps = UInt32(savedFps)
         }
         let savedBr = ud.integer(forKey: PrefKeys.maxBitrateMbps)
-        if savedBr >= 0 && savedBr <= 80 {
+        if savedBr >= 0 && savedBr <= 500 {
             self.maxBitrateMbps = UInt32(savedBr)
         }
+        self.suppressPrefPush = true
         self.showRemoteCursor = ud.bool(forKey: PrefKeys.showRemoteCursor)
+        // 默认关闭 HDR 与 4:4:4（用户可在会话工具栏或设置页一键实时开启）
+        self.prefer444 = false
+        self.preferHdr = false
+        self.suppressPrefPush = false
         if ud.object(forKey: PrefKeys.showHostControlBanner) != nil {
             self.showHostControlBanner = ud.bool(forKey: PrefKeys.showHostControlBanner)
         }
@@ -791,8 +913,29 @@ final class AppModel: ObservableObject, NNHostDelegate {
             return
         }
         stopHost()
-        let hevcOk = VideoToolboxEncoder.probeHardwareSupport(codec: .hevc8BitMain)
+        let hevcOk = VideoToolboxEncoder.probeHardwareEncode(codec: .hevc8BitMain, colorSpace: .sdrBt709)
+        let main10HdrOk = hevcOk && VideoToolboxEncoder.probeHardwareEncode(codec: .hevc10BitMain10, colorSpace: .hdr10PqBt2020)
+        let c444_8Ok = hevcOk && VideoToolboxEncoder.probeHardwareEncode(codec: .hevc8Bit444, colorSpace: .sdrBt709)
+        let c444_10HdrOk = hevcOk && VideoToolboxEncoder.probeHardwareEncode(codec: .hevc10Bit444, colorSpace: .hdr10PqBt2020)
+        let hostCaps = NNCodecCapabilities(
+            h264_8bit: true,
+            hevc_8bit_main: hevcOk,
+            hevc_10bit_main10: main10HdrOk,
+            max_width: 3840,
+            max_height: 2160,
+            max_fps: 144,
+            hevc_8bit_444: c444_8Ok,
+            hevc_10bit_444: c444_10HdrOk,
+            hdr10_pq: main10HdrOk || c444_10HdrOk,
+            max_bitrate_mbps: 500,
+            max_fps_444: (c444_8Ok || c444_10HdrOk) ? 144 : 0,
+            max_fps_hdr10: (main10HdrOk || c444_10HdrOk) ? 144 : 0
+        )
         let parsedUdpPort = UInt16(hostUdpPortText.trimmingCharacters(in: .whitespaces)) ?? 0
+        hostStateLock.withLock {
+            hostAudioEnabledMirror = audioEnabled
+            hostV2Active = true
+        }
         guard let bridge = NNHostBridge(
             runtime: runtime,
             dataDir: appSupportDir("host"),
@@ -800,12 +943,16 @@ final class AppModel: ObservableObject, NNHostDelegate {
             relayUrl: relayUrl.isEmpty ? nil : relayUrl,
             supportHevc8Bit: hevcOk,
             udpPort: parsedUdpPort,
+            capabilities: hostCaps,
+            confirmedV2: true,
             delegate: self
         ) else {
+            hostStateLock.withLock { hostV2Active = false }
             statusLog = i18n.t("status.host_failed")
             return
         }
         self.hostBridge = bridge
+        hostStateLock.withLock { hostBridgeMirror = bridge }
         self.hostEndpointId = bridge.endpointId
         self.issueFreshTicket(on: bridge)
         self.hostRunning = true
@@ -813,7 +960,7 @@ final class AppModel: ObservableObject, NNHostDelegate {
         self.diagUpdatedAt = Date()
         self.refreshAuthorizedControllers()
         let boundPort = hostNatDiag?.local_udp_port ?? parsedUdpPort
-        self.statusLog = "\(i18n.t("status.host_started")) (HEVC=\(hevcOk ? "ON" : "H.264"), UDP :\(String(boundPort)))"
+        self.statusLog = "\(i18n.t("status.host_started")) (HEVC=\(hevcOk ? "ON" : "H.264") HDR=\(main10HdrOk ? "ON" : "OFF") 444=\(c444_8Ok ? "ON" : "OFF"), UDP :\(String(boundPort)))"
 
         if clipboardSyncEnabled {
             hostClipboard.start { [weak bridge] text in
@@ -825,6 +972,7 @@ final class AppModel: ObservableObject, NNHostDelegate {
         hostSessionTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.refreshActiveHostSessions()
+                self?.pollHostDisplayHdrChanges()
             }
         }
         refreshActiveHostSessions()
@@ -1049,6 +1197,11 @@ final class AppModel: ObservableObject, NNHostDelegate {
         hostClipboard.stop()
         captureManager.stopAll()
         activeHostSubscriptions.removeAll()
+        lastHostDisplayColorStates.removeAll()
+        hostStateLock.withLock {
+            hostBridgeMirror = nil
+            hostV2Active = false
+        }
         displayManager.restoreAllDisplays()
         hostBridge?.stop()
         hostBridge = nil
@@ -1056,6 +1209,42 @@ final class AppModel: ObservableObject, NNHostDelegate {
         hostNatDiag = nil
         currentTicket = ""
         authorizedControllers = []
+    }
+
+    private func pollHostDisplayHdrChanges() {
+        guard let bridge = hostBridge, !activeHostSubscriptions.isEmpty else { return }
+        var checkedTargets = Set<UInt64>()
+        for (_, sub) in activeHostSubscriptions where sub.0 == .display {
+            let targetId = sub.1
+            guard checkedTargets.insert(targetId).inserted else { continue }
+            let dispId = Self.resolveDisplayId(forTargetId: targetId)
+            let state = ScreenCapturer.queryDisplayHdrState(displayId: dispId)
+            if lastHostDisplayColorStates[targetId] != state {
+                lastHostDisplayColorStates[targetId] = state
+                bridge.notifyDisplayColorChange(scopeKind: .display, targetId: targetId, state: state)
+            }
+        }
+    }
+
+    private func currentControllerCapabilities() -> NNCodecCapabilities {
+        let hevcOk = VideoToolboxDecoder.supportsHardwareHEVC
+        let main10Ok = hevcOk && VideoToolboxDecoder.probeHardwareDecode(codec: .hevc10BitMain10)
+        let c444_8Ok = hevcOk && VideoToolboxDecoder.probeHardwareDecode(codec: .hevc8Bit444)
+        let c444_10Ok = hevcOk && VideoToolboxDecoder.probeHardwareDecode(codec: .hevc10Bit444)
+        return NNCodecCapabilities(
+            h264_8bit: true,
+            hevc_8bit_main: hevcOk,
+            hevc_10bit_main10: main10Ok,
+            max_width: 3840,
+            max_height: 2160,
+            max_fps: 144,
+            hevc_8bit_444: c444_8Ok,
+            hevc_10bit_444: c444_10Ok,
+            hdr10_pq: main10Ok || c444_10Ok,
+            max_bitrate_mbps: 500,
+            max_fps_444: (c444_8Ok || c444_10Ok) ? 144 : 0,
+            max_fps_hdr10: (main10Ok || c444_10Ok) ? 144 : 0
+        )
     }
 
     func connectWithTicket() {
@@ -1072,7 +1261,8 @@ final class AppModel: ObservableObject, NNHostDelegate {
         let pol = policy
         let relay = relayUrl.isEmpty ? nil : relayUrl
         let label = Host.current().localizedName ?? "macOS-NNRemote"
-        let hevcOk = VideoToolboxEncoder.probeHardwareSupport(codec: .hevc8BitMain)
+        let hevcOk = VideoToolboxDecoder.supportsHardwareHEVC
+        let caps = currentControllerCapabilities()
         let beforeHosts = Set(knownHosts.map { $0.host_id })
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -1084,6 +1274,7 @@ final class AppModel: ObservableObject, NNHostDelegate {
                 ticket: trimmed,
                 clientLabel: label,
                 supportHevc8Bit: hevcOk,
+                capabilities: caps,
                 onVideoFrame: { [weak self] frame in
                     self?.dispatchIncomingVideoFrame(frame)
                 },
@@ -1116,7 +1307,7 @@ final class AppModel: ObservableObject, NNHostDelegate {
                 self.refreshKnownHosts()
                 let newlyPaired = self.knownHosts.first(where: { !beforeHosts.contains($0.host_id) })?.host_id ?? self.knownHosts.first?.host_id
                 self.activePersistedHostId = newlyPaired
-                self.onControllerConnected(bridge)
+                self.onControllerConnected(bridge, connectedPolicy: pol)
             }
         }
     }
@@ -1134,7 +1325,8 @@ final class AppModel: ObservableObject, NNHostDelegate {
         let pol = policy
         let relay = relayUrl.isEmpty ? nil : relayUrl
         let label = Host.current().localizedName ?? "macOS-NNRemote"
-        let hevcOk = VideoToolboxEncoder.probeHardwareSupport(codec: .hevc8BitMain)
+        let hevcOk = VideoToolboxDecoder.supportsHardwareHEVC
+        let caps = currentControllerCapabilities()
         let hostId = host.host_id
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -1146,6 +1338,7 @@ final class AppModel: ObservableObject, NNHostDelegate {
                 persistedHostId: hostId,
                 clientLabel: label,
                 supportHevc8Bit: hevcOk,
+                capabilities: caps,
                 onVideoFrame: { [weak self] frame in
                     self?.dispatchIncomingVideoFrame(frame)
                 },
@@ -1175,14 +1368,15 @@ final class AppModel: ObservableObject, NNHostDelegate {
                     self.statusLog = self.i18n.t("status.reconnect_failed")
                     return
                 }
-                self.onControllerConnected(bridge)
+                self.onControllerConnected(bridge, connectedPolicy: pol)
             }
         }
     }
 
     private func dialPersistedBridge(hostId: String) -> NNControllerBridge? {
         guard let runtime else { return nil }
-        let hevcOk = VideoToolboxEncoder.probeHardwareSupport(codec: .hevc8BitMain)
+        let hevcOk = VideoToolboxDecoder.supportsHardwareHEVC
+        let caps = currentControllerCapabilities()
         return NNControllerBridge(
             runtime: runtime,
             dataDir: appSupportDir("controller"),
@@ -1191,6 +1385,7 @@ final class AppModel: ObservableObject, NNHostDelegate {
             persistedHostId: hostId,
             clientLabel: Host.current().localizedName ?? "macOS-NNRemote",
             supportHevc8Bit: hevcOk,
+            capabilities: caps,
             onVideoFrame: { [weak self] frame in
                 self?.dispatchIncomingVideoFrame(frame)
             },
@@ -1212,10 +1407,12 @@ final class AppModel: ObservableObject, NNHostDelegate {
     }
 
     private func registerRemoteWindow(_ wc: RemoteWindowController, forEpoch epoch: UInt64) {
+        wc.statsModel.selectedFps = targetFps
         openRemoteWindows[epoch] = wc
         videoWindowLock.lock()
-        videoDecoderFastMap[epoch] = (wc.decoder, wc.metricsTracker)
+        videoDecoderFastMap[epoch] = wc.playback
         videoWindowLock.unlock()
+        wc.recoverVideoIfNeeded()
     }
 
     private func unregisterRemoteWindow(forEpoch epoch: UInt64) {
@@ -1236,23 +1433,32 @@ final class AppModel: ObservableObject, NNHostDelegate {
         videoWindowLock.lock()
         let entry = videoDecoderFastMap[frame.windowEpoch]
         videoWindowLock.unlock()
-        guard let (decoder, tracker) = entry else { return }
-        tracker.recordIncomingFrame(
-            bytes: frame.data.count,
-            codec: frame.codec,
-            width: frame.visibleWidth,
-            height: frame.visibleHeight
-        )
-        videoDecodeQueue.async {
-            decoder.decode(annexB: frame.data, codec: frame.codec, ptsUs: frame.ptsUs)
-        }
+        entry?.consume(frame)
     }
 
-    private func onControllerConnected(_ bridge: NNControllerBridge) {
+    private func onControllerConnected(_ bridge: NNControllerBridge, connectedPolicy: NNNetworkPolicy? = nil) {
         self.controllerBridge = bridge
         self.controllerConnected = true
         self.isReconnecting = false
-        _ = bridge.acquireInputLease(ttlMs: 30_000)
+        self.activeConnectionPolicy = connectedPolicy ?? self.policy
+        let hasLease = bridge.acquireInputLease(ttlMs: 30_000)
+        self.controllerHasInputLease = hasLease
+        if hasLease {
+            let ok = bridge.setStreamPreferences(NNStreamPreferences(
+                maxFps: targetFps,
+                maxBitrateMbps: maxBitrateMbps,
+                showRemoteCursor: showRemoteCursor,
+                prefer444: prefer444,
+                preferHdr: preferHdr
+            ))
+            if !ok && (prefer444 || preferHdr) {
+                suppressPrefPush = true
+                prefer444 = false
+                preferHdr = false
+                suppressPrefPush = false
+                syncDisplayToolbarToOpenWindows()
+            }
+        }
 
         let player = self.audioPlayer
         bridge.setAudioHandler { _, sampleRate, channels, ptr, count in
@@ -1266,9 +1472,11 @@ final class AppModel: ObservableObject, NNHostDelegate {
         }
 
         self.remoteWindows = bridge.listWindows()
-        self.updatePathTelemetry()
-        self.applyInitialDisplayAndStreamPreferences(on: bridge)
-        self.statusLog = "\(i18n.t("status.connected")) (\(remoteWindows.count))"
+        self.updatePathTelemetry(renewLease: false)
+        self.applyInitialDisplayPreferences(on: bridge, hasLease: hasLease)
+        self.statusLog = hasLease
+            ? "\(i18n.t("status.connected")) (\(remoteWindows.count))"
+            : "\(i18n.t("status.connected")) · \(i18n.t("status.no_input_lease"))"
 
         if clipboardSyncEnabled {
             ctrlClipboard.start { [weak bridge] text in
@@ -1276,39 +1484,286 @@ final class AppModel: ObservableObject, NNHostDelegate {
             }
         }
         telemetryTimer?.invalidate()
-        telemetryTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+        telemetryTickCount = 0
+        telemetryTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
             Task { @MainActor in
-                self?.updatePathTelemetry()
+                guard let self else { return }
+                self.telemetryTickCount += 1
+                self.updatePathTelemetry(renewLease: self.telemetryTickCount % 4 == 0)
             }
         }
     }
 
-    private func updatePathTelemetry() {
+    private func updatePathTelemetry(renewLease: Bool = true) {
         guard let bridge = controllerBridge else {
             connectionPathBadge = ""
             return
         }
-        if !bridge.isAlive || !bridge.acquireInputLease(ttlMs: 30_000) {
+        // 只读端无法获取输入租约，仍应保持视频订阅。
+        if !bridge.isAlive {
             handleUnexpectedDisconnect()
             return
         }
+        if renewLease {
+            let acquired = bridge.acquireInputLease(ttlMs: 30_000)
+            if acquired != controllerHasInputLease {
+                controllerHasInputLease = acquired
+                if !acquired {
+                    statusLog = i18n.t("status.no_input_lease")
+                }
+            }
+        }
         let paths = bridge.paths()
+        let tel = bridge.telemetry()
+        latestControllerRxBps = tel?.rx_bps ?? 0
+        latestControllerTxBps = tel?.tx_bps ?? 0
+        activeConnectionPaths = paths
+        for p in paths {
+            let kind = NNConnectionTransportKind.classify(isRelay: p.is_relay, remoteAddr: p.remote_addr)
+            if let existing = channelHistoryByKind[kind] {
+                // 优先保留当前选中路径或更低延迟的实测记录
+                if p.is_selected || (!existing.is_selected && (!p.is_probed_candidate || p.rtt_ms < existing.rtt_ms)) {
+                    channelHistoryByKind[kind] = p
+                }
+            } else {
+                channelHistoryByKind[kind] = p
+            }
+        }
         if let sel = paths.first(where: { $0.is_selected }) ?? paths.first {
-            let kind = sel.is_relay ? "Relay" : "P2P"
-            connectionPathBadge = "\(kind) · \(String(format: "%.1f", sel.rtt_ms)) ms · \(sel.remote_addr)"
+            let kind = NNConnectionTransportKind.classify(isRelay: sel.is_relay, remoteAddr: sel.remote_addr)
+            let cleanAddr = NNConnectionTransportKind.cleanRemoteAddr(sel.remote_addr)
+            let rttText = String(format: "%.1f ms", sel.rtt_ms)
+            let liveRx = max(sel.rx_bps, latestControllerRxBps)
+            let speedSuffix = liveRx > 0 ? " · ↓\(formatBitrateBps(liveRx))" : ""
+            if activeConnectionPolicy == .auto {
+                connectionPathBadge = "\(i18n.t("path.auto_selected")) · \(i18n.transportName(kind)) · \(rttText)\(speedSuffix) · \(cleanAddr)"
+            } else {
+                connectionPathBadge = "\(i18n.transportName(kind)) · \(rttText)\(speedSuffix) · \(cleanAddr)"
+            }
+        } else {
+            connectionPathBadge = ""
+        }
+        for (_, wc) in openRemoteWindows {
+            wc.updateConnectionPath(policy: activeConnectionPolicy, paths: paths)
         }
         controllerNatDiag = bridge.networkDiagnostics()
+
+        // 自动模式运行时保护：若当前选中通道被 Host BBRv3 实测确认为「低延迟但低带宽」窄管子（且非空闲桌面），
+        // 自动触发后台分通道短测速（60s 冷却防抖），找到带宽充裕通道后无缝 Make-Before-Break 切换。
+        if activeConnectionPolicy == .auto,
+           !isProbingChannels,
+           !isSwitchingPolicy,
+           let sel = paths.first(where: { $0.is_selected }) ?? paths.first,
+           sel.is_low_bandwidth_trap {
+            let cooldownOk = lastAutoTrapProbeAt.map { Date().timeIntervalSince($0) >= 60.0 } ?? true
+            if cooldownOk {
+                lastAutoTrapProbeAt = Date()
+                probeAllChannels(autoSwitchIfInAutoMode: true)
+            }
+        }
+    }
+
+    /// 顺序主动探测所有可用通道（LAN / Tailscale / 公网 P2P / 自建中继）的真实带宽与空载/满载延迟。
+    /// 测速走独立短连只读流，绝不中断当前画面或抢占键鼠租约；在「自动」模式下发现更优高带宽通道时自动热切换。
+    func probeAllChannels(autoSwitchIfInAutoMode: Bool = true) {
+        if isProbingChannels { return }
+        guard let runtime else { return }
+        guard let hostId = activePersistedHostId ?? knownHosts.first?.host_id else { return }
+
+        isProbingChannels = true
+        policySwitchError = nil
+        let dataDir = appSupportDir("controller")
+        let relay = relayUrl.isEmpty ? nil : relayUrl
+        let label = Host.current().localizedName ?? "macOS-NNRemote"
+        let highSpec = targetFps > 60 || prefer444 || preferHdr
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let report = runtime.probeChannels(
+                dataDir: dataDir,
+                hostId: hostId,
+                relayUrl: relay,
+                clientLabel: label,
+                highSpecTarget: highSpec
+            )
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.isProbingChannels = false
+                guard let report else { return }
+                self.channelProbeReport = report
+
+                // 自动模式下：若当前活跃路径是中继或低延迟窄带宽陷阱，且测速发现带宽显著更高的推荐通道，自动热切
+                if autoSwitchIfInAutoMode,
+                   self.controllerConnected,
+                   self.activeConnectionPolicy == .auto,
+                   let recRaw = report.recommended_policy_id,
+                   let recPolicy = NNNetworkPolicy(rawValue: recRaw),
+                   let winner = report.channels.first(where: { $0.policy_id == recRaw && $0.reachable }) {
+                    let curPath = self.activeConnectionPaths.first(where: { $0.is_selected }) ?? self.activeConnectionPaths.first
+                    let curKind = curPath.map { NNConnectionTransportKind.classify(isRelay: $0.is_relay, remoteAddr: $0.remote_addr) }
+                    let winnerMatchesCurrent: Bool = {
+                        guard let curKind else { return false }
+                        switch winner.channel_kind {
+                        case "lan": return curKind == .lanDirect
+                        case "tailscale": return curKind == .tailscaleDirect
+                        case "ipv6": return curKind == .ipv6Direct
+                        case "p2p": return curKind == .p2pDirect
+                        case "relay": return curKind == .relay
+                        default: return false
+                        }
+                    }()
+                    let currentIsWeak = (curPath?.is_relay == true)
+                        || (curPath?.is_low_bandwidth_trap == true)
+                        || report.channels.contains(where: { ch in
+                            ch.reachable && ch.is_low_bandwidth_trap && {
+                                switch (ch.channel_kind, curKind) {
+                                case ("lan", .lanDirect), ("tailscale", .tailscaleDirect), ("ipv6", .ipv6Direct), ("p2p", .p2pDirect):
+                                    return true
+                                default:
+                                    return false
+                                }
+                            }()
+                        })
+                    let winnerMuchFaster = winner.measured_bandwidth_bps >= 50_000_000 && !winner.is_low_bandwidth_trap
+                    if !winnerMatchesCurrent && (currentIsWeak || winnerMuchFaster) {
+                        self.switchConnectionPolicy(recPolicy, keepAutoIntent: true)
+                    }
+                }
+            }
+        }
+    }
+
+    /// 在主界面、远端窗口工具栏或设置面板中即时切换连接方式：
+    /// - 未连接时立即生效并持久化；
+    /// - 已连接时采用 Make-Before-Break 热切换：先用新策略建立新会话，成功后无缝重绑已打开的远端窗口；
+    ///   若目标通道不可达则自动回滚策略，保持原连接不中断。
+    /// - `keepAutoIntent == true` 时用于「自动」模式按实测带宽锁定最优底层通道（界面仍保持「自动」选项）。
+    func switchConnectionPolicy(_ newPolicy: NNNetworkPolicy, keepAutoIntent: Bool = false) {
+        policySwitchError = nil
+        let displayPolicy: NNNetworkPolicy = keepAutoIntent ? .auto : newPolicy
+        if !controllerConnected {
+            policy = displayPolicy
+            autoPinnedTransportPolicy = keepAutoIntent ? newPolicy : nil
+            return
+        }
+        if isSwitchingPolicy { return }
+        if !keepAutoIntent && newPolicy == activeConnectionPolicy && policy == newPolicy && autoPinnedTransportPolicy == nil {
+            return
+        }
+        guard let runtime, let hostId = activePersistedHostId else {
+            policy = displayPolicy
+            return
+        }
+
+        let previousPolicy = policy
+        let previousPinned = autoPinnedTransportPolicy
+        policy = displayPolicy
+        autoPinnedTransportPolicy = keepAutoIntent ? newPolicy : nil
+        isSwitchingPolicy = true
+        switchingTargetPolicy = displayPolicy
+        connectGeneration += 1
+        let gen = connectGeneration
+
+        let dataDir = appSupportDir("controller")
+        let relay = relayUrl.isEmpty ? nil : relayUrl
+        let label = Host.current().localizedName ?? "macOS-NNRemote"
+        let hevcOk = VideoToolboxDecoder.supportsHardwareHEVC
+        let caps = currentControllerCapabilities()
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let newBridge = NNControllerBridge(
+                runtime: runtime,
+                dataDir: dataDir,
+                policy: newPolicy,
+                relayUrl: relay,
+                persistedHostId: hostId,
+                clientLabel: label,
+                supportHevc8Bit: hevcOk,
+                capabilities: caps,
+                onVideoFrame: { [weak self] frame in
+                    self?.dispatchIncomingVideoFrame(frame)
+                },
+                onClipboardText: { [weak self] text in
+                    DispatchQueue.main.async {
+                        guard let self, self.clipboardSyncEnabled else { return }
+                        self.ctrlClipboard.applyRemoteText(text)
+                    }
+                },
+                onCursorShape: { [weak self] shape, visible, inVideo in
+                    DispatchQueue.main.async {
+                        guard let self else { return }
+                        for (_, wc) in self.openRemoteWindows {
+                            wc.videoView.applyHardwareCursor(shape, visible: visible, capturedInVideo: inVideo)
+                        }
+                    }
+                }
+            )
+            DispatchQueue.main.async {
+                guard let self else {
+                    newBridge?.disconnect()
+                    return
+                }
+                guard self.connectGeneration == gen else {
+                    newBridge?.disconnect()
+                    return
+                }
+                self.isSwitchingPolicy = false
+                self.switchingTargetPolicy = nil
+                guard let newBridge else {
+                    self.policy = previousPolicy
+                    self.autoPinnedTransportPolicy = previousPinned
+                    self.policySwitchError = "\(self.i18n.t("channel.switch_failed"))（\(self.i18n.policyName(newPolicy))）"
+                    return
+                }
+                let existingControllers = Array(self.openRemoteWindows.values)
+                for wc in existingControllers {
+                    wc.detachVideo()
+                }
+                self.clearRemoteWindowRegistry()
+                self.telemetryTimer?.invalidate()
+                self.telemetryTimer = nil
+                self.ctrlClipboard.stop()
+                self.audioPlayer.stop()
+                self.pendingPreferences?.cancel()
+                self.pendingPreferences = nil
+                let oldBridge = self.controllerBridge
+                self.controllerBridge = nil
+                oldBridge?.disconnect()
+
+                self.onControllerConnected(newBridge, connectedPolicy: displayPolicy)
+                let prefCodec: NNVideoCodec? = self.preferH264Only ? .h264_8Bit : nil
+                for wc in existingControllers {
+                    if let sub = newBridge.subscribe(scopeKind: wc.scopeKind, targetId: wc.targetId, preferredCodec: prefCodec) {
+                        wc.rebind(bridge: newBridge, windowEpoch: sub.windowEpoch, geometryEpoch: sub.geometryEpoch)
+                        wc.updateConnectionPath(policy: displayPolicy, paths: self.activeConnectionPaths)
+                        self.registerRemoteWindow(wc, forEpoch: sub.windowEpoch)
+                    }
+                }
+            }
+        }
     }
 
     private func handleUnexpectedDisconnect() {
+        for wc in openRemoteWindows.values { wc.detachVideo() }
+        videoWindowLock.withLock { videoDecoderFastMap.removeAll() }
         telemetryTimer?.invalidate()
         telemetryTimer = nil
         ctrlClipboard.stop()
         audioPlayer.stop()
+        pendingPreferences?.cancel()
+        pendingPreferences = nil
         controllerBridge?.disconnect()
         controllerBridge = nil
         controllerConnected = false
+        controllerHasInputLease = false
         connectionPathBadge = ""
+        activeConnectionPaths = []
+        channelHistoryByKind = [:]
+        latestControllerRxBps = 0
+        latestControllerTxBps = 0
+        isSwitchingPolicy = false
+        switchingTargetPolicy = nil
+        policySwitchError = nil
+        autoPinnedTransportPolicy = nil
         controllerNatDiag = nil
         remoteDisplayScale = nil
         remoteDisplayModes = nil
@@ -1357,35 +1812,50 @@ final class AppModel: ObservableObject, NNHostDelegate {
         refreshRemoteDisplayInfo()
     }
 
-    private func pushStreamPreferencesIfConnected() {
+    private func pushStreamPreferencesIfConnected(prevPrefer444: Bool? = nil, prevPreferHdr: Bool? = nil) {
         guard let bridge = controllerBridge else { return }
+        let fallback444 = prevPrefer444 ?? prefer444
+        let fallbackHdr = prevPreferHdr ?? preferHdr
         let prefs = NNStreamPreferences(
             maxFps: targetFps,
             maxBitrateMbps: maxBitrateMbps,
-            showRemoteCursor: showRemoteCursor
+            showRemoteCursor: showRemoteCursor,
+            prefer444: prefer444,
+            preferHdr: preferHdr
         )
-        DispatchQueue.global(qos: .userInitiated).async { [weak bridge] in
-            bridge?.setStreamPreferences(prefs)
+        for wc in openRemoteWindows.values { wc.statsModel.selectedFps = targetFps }
+        pendingPreferences?.cancel()
+        pendingPreferences = Task { @MainActor [weak self, weak bridge] in
+            do { try await Task.sleep(nanoseconds: 150_000_000) } catch { return }
+            guard let self, let bridge, self.controllerBridge === bridge else { return }
+            self.preferenceQueue.async { [weak self, weak bridge] in
+                let accepted = bridge?.setStreamPreferences(prefs) ?? false
+                if !accepted && (prefs.prefer444 || prefs.preferHdr) {
+                    DispatchQueue.main.async {
+                        guard let self, self.controllerBridge === bridge else { return }
+                        self.suppressPrefPush = true
+                        self.prefer444 = fallback444
+                        self.preferHdr = fallbackHdr
+                        self.suppressPrefPush = false
+                        self.syncDisplayToolbarToOpenWindows()
+                        self.statusLog = "对端暂不支持所选 HDR 或 4:4:4 模式，已自动回退"
+                    }
+                }
+            }
         }
     }
 
-    private func applyInitialDisplayAndStreamPreferences(on bridge: NNControllerBridge) {
+    private func applyInitialDisplayPreferences(on bridge: NNControllerBridge, hasLease: Bool) {
         let idx = UInt32(max(0, selectedDisplayIndex))
         let resMode = resolutionMode
         let restore = restoreDisplayOnDisconnect
         let fps = targetFps
-        let prefs = NNStreamPreferences(
-            maxFps: targetFps,
-            maxBitrateMbps: maxBitrateMbps,
-            showRemoteCursor: showRemoteCursor
-        )
         let clientSize = MacDisplayManager.primaryClientResolution()
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self, weak bridge] in
             guard let bridge else { return }
-            _ = bridge.setStreamPreferences(prefs)
             var modes = bridge.getDisplayModes(displayIndex: idx)
-            if modes?.supported == true {
+            if hasLease && modes?.supported == true {
                 let targetWH: (UInt32, UInt32)?
                 switch resMode {
                 case .keepHost: targetWH = nil
@@ -1519,6 +1989,8 @@ final class AppModel: ObservableObject, NNHostDelegate {
                 modes: remoteDisplayModes,
                 scale: remoteDisplayScale,
                 viewScaleMode: viewScaleMode,
+                preferHdr: preferHdr,
+                prefer444: prefer444,
                 i18n: i18n,
                 disabled: isApplyingScale
             )
@@ -1530,6 +2002,10 @@ final class AppModel: ObservableObject, NNHostDelegate {
         guard let bridge = controllerBridge,
               let sub = bridge.subscribe(scopeKind: .singleWindow, targetId: info.window_id, preferredCodec: prefCodec) else {
             statusLog = "订阅远端窗口失败"
+            return
+        }
+        if let existing = openRemoteWindows[sub.windowEpoch] {
+            existing.showWindow(nil)
             return
         }
         let size = NSSize(
@@ -1547,6 +2023,7 @@ final class AppModel: ObservableObject, NNHostDelegate {
             initialOverlayMode: statsOverlayMode,
             initialOverlayPosition: statsOverlayPosition,
             initialOverlayOpacity: statsOverlayOpacity,
+            connectionPolicy: activeConnectionPolicy,
             i18n: i18n,
             bridge: bridge,
             onFilesDropped: { [weak self] urls in
@@ -1570,6 +2047,18 @@ final class AppModel: ObservableObject, NNHostDelegate {
             onHideOverlay: { [weak self] in
                 self?.hideStatsOverlay()
             },
+            onToggleHdr: { [weak self] in
+                self?.preferHdr.toggle()
+            },
+            onToggle444: { [weak self] in
+                self?.prefer444.toggle()
+            },
+            onTogglePathPopover: { [weak self] controller, anchor in
+                guard let self else { return }
+                controller.togglePathPopover(anchor: anchor) {
+                    ConnectionChannelControlView(model: self, i18n: self.i18n, embedded: false)
+                }
+            },
             onClosed: { [weak self] epoch in
                 self?.unregisterRemoteWindow(forEpoch: epoch)
             }
@@ -1578,9 +2067,12 @@ final class AppModel: ObservableObject, NNHostDelegate {
             modes: remoteDisplayModes,
             scale: remoteDisplayScale,
             viewScaleMode: viewScaleMode,
+            preferHdr: preferHdr,
+            prefer444: prefer444,
             i18n: i18n,
             disabled: isApplyingScale
         )
+        wc.updateConnectionPath(policy: activeConnectionPolicy, paths: activeConnectionPaths)
         registerRemoteWindow(wc, forEpoch: sub.windowEpoch)
         wc.showWindow(nil)
         statusLog = "Window opened (\(sub.codec), active=\(openRemoteWindows.count))"
@@ -1592,6 +2084,10 @@ final class AppModel: ObservableObject, NNHostDelegate {
         guard let bridge = controllerBridge,
               let sub = bridge.subscribe(scopeKind: .display, targetId: UInt64(max(0, idx)), preferredCodec: prefCodec) else {
             statusLog = "订阅整屏桌面失败"
+            return
+        }
+        if let existing = openRemoteWindows[sub.windowEpoch] {
+            existing.showWindow(nil)
             return
         }
         let suffix = idx > 0 ? " #\(idx + 1)" : ""
@@ -1606,6 +2102,7 @@ final class AppModel: ObservableObject, NNHostDelegate {
             initialOverlayMode: statsOverlayMode,
             initialOverlayPosition: statsOverlayPosition,
             initialOverlayOpacity: statsOverlayOpacity,
+            connectionPolicy: activeConnectionPolicy,
             i18n: i18n,
             bridge: bridge,
             onFilesDropped: { [weak self] urls in
@@ -1629,6 +2126,18 @@ final class AppModel: ObservableObject, NNHostDelegate {
             onHideOverlay: { [weak self] in
                 self?.hideStatsOverlay()
             },
+            onToggleHdr: { [weak self] in
+                self?.preferHdr.toggle()
+            },
+            onToggle444: { [weak self] in
+                self?.prefer444.toggle()
+            },
+            onTogglePathPopover: { [weak self] controller, anchor in
+                guard let self else { return }
+                controller.togglePathPopover(anchor: anchor) {
+                    ConnectionChannelControlView(model: self, i18n: self.i18n, embedded: false)
+                }
+            },
             onClosed: { [weak self] epoch in
                 self?.unregisterRemoteWindow(forEpoch: epoch)
             }
@@ -1637,9 +2146,12 @@ final class AppModel: ObservableObject, NNHostDelegate {
             modes: remoteDisplayModes,
             scale: remoteDisplayScale,
             viewScaleMode: viewScaleMode,
+            preferHdr: preferHdr,
+            prefer444: prefer444,
             i18n: i18n,
             disabled: isApplyingScale
         )
+        wc.updateConnectionPath(policy: activeConnectionPolicy, paths: activeConnectionPaths)
         registerRemoteWindow(wc, forEpoch: sub.windowEpoch)
         wc.showWindow(nil)
         statusLog = "Display opened (\(sub.codec))"
@@ -1699,18 +2211,194 @@ final class AppModel: ObservableObject, NNHostDelegate {
             wc.close()
         }
         clearRemoteWindowRegistry()
+        pendingPreferences?.cancel()
+        pendingPreferences = nil
         controllerBridge?.disconnect()
         controllerBridge = nil
         controllerConnected = false
+        controllerHasInputLease = false
         controllerNatDiag = nil
         connectionPathBadge = ""
+        activeConnectionPaths = []
+        channelHistoryByKind = [:]
+        latestControllerRxBps = 0
+        latestControllerTxBps = 0
+        isSwitchingPolicy = false
+        switchingTargetPolicy = nil
+        policySwitchError = nil
+        autoPinnedTransportPolicy = nil
         remoteWindows = []
         remoteDisplayScale = nil
         remoteDisplayModes = nil
         isApplyingScale = false
     }
 
-    // MARK: - NNHostDelegate
+    // MARK: - NNHostDelegate (C-ABI v2 确认式采集 + 兼容 v1)
+
+    nonisolated private static func resolveDisplayId(forTargetId targetId: UInt64) -> UInt32 {
+        var displayCount: UInt32 = 0
+        CGGetActiveDisplayList(0, nil, &displayCount)
+        var displays = [CGDirectDisplayID](repeating: 0, count: Int(max(1, displayCount)))
+        if displayCount > 0 {
+            CGGetActiveDisplayList(displayCount, &displays, &displayCount)
+            displays = Array(displays.prefix(Int(displayCount)))
+        }
+        if let idx = Int(exactly: targetId), displays.indices.contains(idx) {
+            return displays[idx]
+        }
+        if let direct = displays.first(where: { UInt64($0) == targetId }) {
+            return direct
+        }
+        return CGMainDisplayID()
+    }
+
+    nonisolated func hostPrepareCapture(_ spec: NNHostCaptureSpec) -> Bool {
+        let (bridgeOpt, windowsSnap, audioOn) = hostStateLock.withLock {
+            (hostBridgeMirror, hostWindowsMirror, hostAudioEnabledMirror)
+        }
+        guard let bridge = bridgeOpt else { return false }
+
+        let resolvedTargetId: UInt64
+        switch spec.scopeKind {
+        case .singleWindow:
+            guard windowsSnap.contains(where: {
+                $0.window_id == spec.targetId && !$0.minimized && !$0.protected_content
+            }) else { return false }
+            resolvedTargetId = spec.targetId
+        case .display:
+            resolvedTargetId = UInt64(Self.resolveDisplayId(forTargetId: spec.targetId))
+        case .authorizedApp:
+            return false
+        }
+
+        let fps = max(15, min(144, Int(spec.maxFps == 0 ? 60 : spec.maxFps)))
+        let initialBitrate = spec.maxBitrateMbps > 0
+            ? min(Int(spec.maxBitrateMbps) * 1_000_000, 120_000_000)
+            : (fps > 60 ? 45_000_000 : 18_000_000)
+
+        let onPacket: (EncodedFramePacket) -> Void = { pkt in
+            bridge.pushVideoFrame(
+                windowEpoch: spec.captureId,
+                geometryEpoch: 1,
+                codecConfigGen: 1,
+                segmentId: pkt.segmentId,
+                frameSeq: pkt.frameSeq,
+                ptsUs: pkt.ptsUs,
+                codec: pkt.codec,
+                kind: pkt.kind,
+                codedWidth: pkt.codedWidth,
+                codedHeight: pkt.codedHeight,
+                visibleWidth: pkt.visibleWidth,
+                visibleHeight: pkt.visibleHeight,
+                payload: pkt.annexBData
+            )
+        }
+        let onAudio: (UInt64, UInt32, UInt8, [Int16]) -> Void = { ptsUs, sampleRate, channels, samples in
+            bridge.pushAudioPcm(ptsUs: ptsUs, sampleRate: sampleRate, channels: channels, samples: samples)
+        }
+
+        let sem = DispatchSemaphore(value: 0)
+        var ok = false
+        let mgr = self.captureManager
+        Task.detached(priority: .userInitiated) {
+            do {
+                try await mgr.prepareCapture(
+                    captureId: spec.captureId,
+                    scopeKind: spec.scopeKind,
+                    targetId: resolvedTargetId,
+                    codec: spec.codec,
+                    colorSpace: spec.colorSpace,
+                    fps: fps,
+                    initialBitrateBps: initialBitrate,
+                    hideCursorInVideo: !spec.showRemoteCursor,
+                    captureAudio: audioOn,
+                    timeout: .milliseconds(2500),
+                    onPacket: onPacket,
+                    onAudioPcm: onAudio,
+                    onStopped: { _ in }
+                )
+                ok = true
+            } catch {
+                NSLog("[NNRemote] Mac Host prepareCapture(%llu) failed: %@", spec.captureId, error.localizedDescription)
+                ok = false
+            }
+            sem.signal()
+        }
+        if sem.wait(timeout: .now() + .milliseconds(2700)) == .timedOut {
+            mgr.cancelPreparedCapture(captureId: spec.captureId)
+            return false
+        }
+        return ok
+    }
+
+    nonisolated func hostCancelPreparedCapture(captureId: UInt64) {
+        captureManager.cancelPreparedCapture(captureId: captureId)
+    }
+
+    nonisolated func hostActivateCapture(_ spec: NNHostCaptureSpec) {
+        let activated = captureManager.activatePreparedCapture(captureId: spec.captureId)
+        if !activated {
+            hostDidReceiveSubscribe(
+                windowEpoch: spec.captureId,
+                scopeKind: spec.scopeKind,
+                targetId: spec.targetId,
+                codec: spec.codec
+            )
+            return
+        }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.refreshAuthorizedControllers()
+            self.refreshActiveHostSessions()
+            if spec.scopeKind == .singleWindow {
+                if let winInfo = self.lastHostWindowSnapshot.first(where: { $0.window_id == spec.targetId }) {
+                    let rect = CGRect(
+                        x: Int(winInfo.logical_rect.x),
+                        y: Int(winInfo.logical_rect.y),
+                        width: Int(winInfo.logical_rect.width),
+                        height: Int(winInfo.logical_rect.height)
+                    )
+                    self.hostController.registerTarget(
+                        windowEpoch: spec.captureId,
+                        frame: rect,
+                        pid: pid_t(winInfo.app_pid)
+                    )
+                }
+            } else if spec.scopeKind == .display {
+                let dispId = Self.resolveDisplayId(forTargetId: spec.targetId)
+                let key = NSDeviceDescriptionKey("NSScreenNumber")
+                if let screen = NSScreen.screens.first(where: {
+                    ($0.deviceDescription[key] as? NSNumber)?.uint32Value == dispId
+                }) {
+                    self.hostController.registerTarget(windowEpoch: spec.captureId, frame: screen.frame, pid: nil)
+                }
+                self.lastHostDisplayColorStates[spec.targetId] = ScreenCapturer.queryDisplayHdrState(displayId: dispId)
+            }
+            self.activeHostSubscriptions[spec.captureId] = (spec.scopeKind, spec.targetId, spec.codec)
+            let csLabel = spec.colorSpace == .hdr10PqBt2020 ? "HDR10" : "SDR"
+            self.statusLog = "Streaming #\(spec.captureId) (\(spec.codec), \(csLabel), \(spec.maxFps)fps)"
+        }
+    }
+
+    nonisolated func hostDidUpdateTargetBitrate(captureId: UInt64, bitrateBps: UInt32, fecRedundancyPct: UInt8) {
+        captureManager.updateBitrate(windowEpoch: captureId, bitrateBps: Int(bitrateBps))
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let mbps = String(format: "%.1f", Double(bitrateBps) / 1_000_000.0)
+            self.statusLog = "ABR #\(captureId) \(mbps) Mbps · FEC \(fecRedundancyPct)%"
+        }
+    }
+
+    nonisolated func hostQueryDisplayState(scopeKind: NNShareScopeKind, targetId: UInt64) -> NNTargetDisplayState {
+        let dispId: UInt32
+        switch scopeKind {
+        case .display:
+            dispId = Self.resolveDisplayId(forTargetId: targetId)
+        case .singleWindow, .authorizedApp:
+            dispId = CGMainDisplayID()
+        }
+        return ScreenCapturer.queryDisplayHdrState(displayId: dispId)
+    }
 
     nonisolated func hostDidReceiveSubscribe(windowEpoch: UInt64, scopeKind: NNShareScopeKind, targetId: UInt64, codec: NNVideoCodec) {
         Task { @MainActor [weak self] in
@@ -1719,8 +2407,10 @@ final class AppModel: ObservableObject, NNHostDelegate {
             self.refreshActiveHostSessions()
 
             var resolvedTargetId = targetId
-            if scopeKind == .singleWindow,
-               let winInfo = self.lastHostWindowSnapshot.first(where: { $0.window_id == targetId }) {
+            if scopeKind == .singleWindow {
+                guard let winInfo = self.lastHostWindowSnapshot.first(where: {
+                    $0.window_id == targetId && !$0.minimized && !$0.protected_content
+                }) else { return }
                 let rect = CGRect(
                     x: Int(winInfo.logical_rect.x),
                     y: Int(winInfo.logical_rect.y),
@@ -1733,19 +2423,15 @@ final class AppModel: ObservableObject, NNHostDelegate {
                     pid: pid_t(winInfo.app_pid)
                 )
             } else {
-                // targetId 可以是显示索引（0, 1, 2...）或直接是 CGDirectDisplayID
+                guard scopeKind == .display, let idx = Int(exactly: targetId) else { return }
                 let screens = NSScreen.screens
-                let idx = Int(targetId)
-                let chosenScreen: NSScreen?
-                if idx >= 0 && idx < screens.count {
-                    chosenScreen = screens[idx]
-                    if let num = chosenScreen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber {
-                        resolvedTargetId = UInt64(num.uint32Value)
-                    }
-                } else {
-                    chosenScreen = NSScreen.main
-                }
-                let screenRect = chosenScreen?.frame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
+                let key = NSDeviceDescriptionKey("NSScreenNumber")
+                let screen = screens.indices.contains(idx) ? screens[idx] : screens.first(where: {
+                    ($0.deviceDescription[key] as? NSNumber)?.uint64Value == targetId
+                })
+                guard let screen, let number = screen.deviceDescription[key] as? NSNumber else { return }
+                resolvedTargetId = UInt64(number.uint32Value)
+                let screenRect = screen.frame
                 self.hostController.registerTarget(windowEpoch: windowEpoch, frame: screenRect, pid: nil)
             }
 
@@ -1877,9 +2563,13 @@ final class AppModel: ObservableObject, NNHostDelegate {
     }
 
     nonisolated func hostDidUpdateStreamPreferences(_ prefs: NNStreamPreferences) {
+        if hostStateLock.withLock({ hostV2Active }) {
+            // v2 确认式 Host 由 nn-core 编排 prepareCapture -> activateCapture -> unsubscribe，无需重复强重启
+            return
+        }
         Task { @MainActor [weak self] in
             guard let self else { return }
-            let nextFps = max(15, min(120, Int(prefs.maxFps == 0 ? 60 : prefs.maxFps)))
+            let nextFps = max(15, min(144, Int(prefs.maxFps == 0 ? 60 : prefs.maxFps)))
             let changed = (nextFps != self.hostTargetFps) || (prefs.showRemoteCursor != self.hostShowRemoteCursor)
             self.hostTargetFps = nextFps
             self.hostShowRemoteCursor = prefs.showRemoteCursor
@@ -2166,6 +2856,8 @@ struct ContentView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.openWindow) private var openWindow
     @FocusState private var isTicketFieldFocused: Bool
+    @State private var showToolbarChannelPopover = false
+    @State private var showCardChannelPopover = false
     private var i18n: NNI18n { model.i18n }
 
     private var needsPermission: Bool {
@@ -2225,6 +2917,28 @@ struct ContentView: View {
             }
 
             ToolbarItemGroup(placement: .primaryAction) {
+                Button {
+                    showToolbarChannelPopover.toggle()
+                } label: {
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(mainToolbarPathDotColor)
+                            .frame(width: 6.5, height: 6.5)
+                        Text(mainToolbarConnectionTitle)
+                            .font(.system(size: 12, weight: .medium))
+                            .monospacedDigit()
+                            .lineLimit(1)
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 8.5, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 6)
+                }
+                .popover(isPresented: $showToolbarChannelPopover, arrowEdge: .bottom) {
+                    ConnectionChannelControlView(model: model, i18n: i18n, embedded: false)
+                }
+                .help(i18n.t("channel.section.metrics"))
+
                 if model.lastReceivedFile != nil {
                     Button {
                         model.revealDownloadsFolder()
@@ -2278,6 +2992,32 @@ struct ContentView: View {
         )) {
             UpdateSheetView(updater: model.updater, i18n: i18n)
         }
+    }
+
+    private var mainToolbarPathDotColor: Color {
+        guard model.controllerConnected,
+              let sel = model.activeConnectionPaths.first(where: { $0.is_selected }) ?? model.activeConnectionPaths.first else {
+            return Color.secondary.opacity(0.65)
+        }
+        if sel.rtt_ms >= 80.0 { return .red }
+        if sel.is_relay || sel.rtt_ms >= 35.0 { return .orange }
+        return .green
+    }
+
+    private var mainToolbarConnectionTitle: String {
+        if model.isSwitchingPolicy {
+            return i18n.t("channel.switching")
+        }
+        if model.controllerConnected,
+           let sel = model.activeConnectionPaths.first(where: { $0.is_selected }) ?? model.activeConnectionPaths.first {
+            let kind = NNConnectionTransportKind.classify(isRelay: sel.is_relay, remoteAddr: sel.remote_addr)
+            let rtt = String(format: "%.1fms", sel.rtt_ms)
+            if model.activeConnectionPolicy == .auto {
+                return "\(i18n.t("path.auto_short")) · \(i18n.transportName(kind)) \(rtt)"
+            }
+            return "\(i18n.transportName(kind)) \(rtt)"
+        }
+        return i18n.policyName(model.policy)
     }
 
     private var toolbarUpdateBadgeText: String {
@@ -2670,7 +3410,7 @@ struct ContentView: View {
                                 .padding(.vertical, 1.5)
                                 .background((sess.read_only ? Color.blue : Color.green).opacity(0.14), in: Capsule())
                         }
-                        Text("\(sess.is_relay ? "Relay" : "P2P") \(String(format: "%.1fms", sess.rtt_ms)) · ↑ \(formatBitrateBps(sess.tx_bps)) · \(formatDurationSecs(elapsed))")
+                        Text("\(NNConnectionTransportKind.classify(isRelay: sess.is_relay, remoteAddr: sess.remote_addr).shortLabel) \(String(format: "%.1fms", sess.rtt_ms)) · ↑ \(formatBitrateBps(sess.tx_bps)) · \(formatDurationSecs(elapsed))")
                             .font(.system(size: 10.5, design: .monospaced))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
@@ -2977,21 +3717,26 @@ struct ContentView: View {
             if !model.connectionPathBadge.isEmpty {
                 let isRelay = model.controllerNatDiag?.active_path_kind == "relay"
                 Button {
-                    model.openSettings(tab: .network, source: .controller)
+                    showCardChannelPopover.toggle()
                 } label: {
                     HStack(spacing: 7) {
                         Circle()
-                            .fill(isRelay ? Color.accentColor : Color.green)
+                            .fill(isRelay ? Color.orange : Color.green)
                             .frame(width: 6.5, height: 6.5)
                         Text(model.connectionPathBadge)
-                            .font(.system(size: 11.5, design: .monospaced))
+                            .font(.system(size: 11.5, weight: .medium))
+                            .monospacedDigit()
                             .foregroundStyle(.primary)
                             .lineLimit(1)
                             .truncationMode(.middle)
                         Spacer()
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 9.5, weight: .semibold))
-                            .foregroundStyle(.secondary)
+                        HStack(spacing: 3) {
+                            Text(i18n.t("channel.btn.switch"))
+                                .font(.system(size: 11, weight: .medium))
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 8.5, weight: .semibold))
+                        }
+                        .foregroundStyle(Color.accentColor)
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6.5)
@@ -3002,6 +3747,9 @@ struct ContentView: View {
                     )
                 }
                 .buttonStyle(.plain)
+                .popover(isPresented: $showCardChannelPopover, arrowEdge: .bottom) {
+                    ConnectionChannelControlView(model: model, i18n: i18n, embedded: false)
+                }
             }
 
             if let cDiag = model.controllerNatDiag, cDiag.active_path_kind == "relay" {
@@ -3334,7 +4082,7 @@ struct SettingsWindowView: View {
 
                 Spacer()
 
-                let curVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.1"
+                let curVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.2.0"
                 Text("NNRemote v\(curVer)")
                     .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(.tertiary)
@@ -3466,22 +4214,7 @@ struct SettingsWindowView: View {
         VStack(alignment: .leading, spacing: 14) {
             settingsGroup {
                 VStack(alignment: .leading, spacing: 9) {
-                    HStack {
-                        Text(i18n.t("policy.label"))
-                            .font(.system(size: 13, weight: .medium))
-                        Spacer()
-                        Picker(i18n.t("policy.label"), selection: $model.policy) {
-                            ForEach(NNNetworkPolicy.allCases) { p in
-                                Text(i18n.policyName(p)).tag(p)
-                            }
-                        }
-                        .labelsHidden()
-                        .frame(maxWidth: 260)
-                    }
-                    Text(i18n.policyDesc(model.policy))
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.secondary)
-                        .lineSpacing(1.5)
+                    ConnectionChannelControlView(model: model, i18n: i18n, embedded: true)
 
                     if model.policy == .allowSelfHostedWan {
                         groupDivider
@@ -3541,6 +4274,17 @@ struct SettingsWindowView: View {
 
                     if let diag = activeDiag {
                         VStack(alignment: .leading, spacing: 6) {
+                            if model.controllerConnected,
+                               let sel = model.activeConnectionPaths.first(where: { $0.is_selected }) ?? model.activeConnectionPaths.first {
+                                let kind = NNConnectionTransportKind.classify(isRelay: sel.is_relay, remoteAddr: sel.remote_addr)
+                                let cleanAddr = NNConnectionTransportKind.cleanRemoteAddr(sel.remote_addr)
+                                let prefix = model.activeConnectionPolicy == .auto ? "\(i18n.t("path.auto_short")) · " : ""
+                                diagRow(
+                                    i18n.t("diag.row.path"),
+                                    "\(prefix)\(i18n.transportName(kind)) · \(String(format: "%.1f ms", sel.rtt_ms)) (\(cleanAddr))",
+                                    monospaced: false
+                                )
+                            }
                             diagRow(i18n.t("diag.row.status"), i18n.natDiagText(diag.diag_code), monospaced: false)
                             diagRow(i18n.t("diag.row.udp"), ":\(String(diag.local_udp_port))  (UPnP/NAT-PMP: \(diag.portmapper_enabled ? "ON" : "OFF"))", monospaced: true)
                             diagRow("IPv4 / IPv6", "\(diag.udp_v4 ? "OK" : "—") / \(diag.udp_v6 ? "OK" : "—")", monospaced: true)
@@ -3626,13 +4370,14 @@ struct SettingsWindowView: View {
                         .font(.system(size: 13, weight: .medium))
                     Spacer()
                     Picker(i18n.t("media.fps"), selection: $model.targetFps) {
-                        Text("30 FPS").tag(UInt32(30))
-                        Text("60 FPS").tag(UInt32(60))
-                        Text("120 FPS").tag(UInt32(120))
+                        Text("30").tag(UInt32(30))
+                        Text("60").tag(UInt32(60))
+                        Text("120").tag(UInt32(120))
+                        Text("144").tag(UInt32(144))
                     }
                     .pickerStyle(.segmented)
                     .labelsHidden()
-                    .frame(width: 220)
+                    .frame(width: 240)
                 }
                 groupDivider
                 HStack {
@@ -3641,14 +4386,19 @@ struct SettingsWindowView: View {
                     Spacer()
                     Picker(i18n.t("media.bitrate"), selection: $model.maxBitrateMbps) {
                         Text(i18n.t("media.bitrate.auto")).tag(UInt32(0))
-                        Text("10 Mbps").tag(UInt32(10))
                         Text("20 Mbps").tag(UInt32(20))
-                        Text("35 Mbps").tag(UInt32(35))
                         Text("50 Mbps").tag(UInt32(50))
+                        Text("100 Mbps").tag(UInt32(100))
+                        Text("200 Mbps").tag(UInt32(200))
+                        Text("500 Mbps").tag(UInt32(500))
                     }
                     .labelsHidden()
                     .frame(width: 190)
                 }
+                groupDivider
+                settingsToggleRow("HDR 10-bit (BT.2020 PQ)", isOn: $model.preferHdr)
+                groupDivider
+                settingsToggleRow("4:4:4 真彩无损色度", isOn: $model.prefer444)
                 groupDivider
                 settingsToggleRow(i18n.t("media.remote_cursor"), isOn: $model.showRemoteCursor)
                 groupDivider
@@ -4229,5 +4979,585 @@ private struct SettingsAutoUpdateSection: View {
             }
             .controlSize(.small)
         }
+    }
+}
+
+// MARK: - 连接方式切换与通道实时速度 / 延迟 / 最大带宽对比面板
+
+private func formatBandwidthCeiling(_ bps: UInt64) -> String {
+    if bps >= 1_000_000_000 {
+        return String(format: "%.1f Gbps", Double(bps) / 1_000_000_000.0)
+    } else if bps >= 1_000_000 {
+        let m = Double(bps) / 1_000_000.0
+        return m >= 100 || abs(m - m.rounded()) < 0.05
+            ? String(format: "%.0f Mbps", m)
+            : String(format: "%.1f Mbps", m)
+    } else if bps >= 1_000 {
+        return String(format: "%.0f Kbps", Double(bps) / 1_000.0)
+    } else {
+        return "—"
+    }
+}
+
+/// 复用于：远端桌面标题栏 Popover、主窗口顶部工具栏 Popover、主窗口已连接状态条 Popover、设置 → 网络页。
+struct ConnectionChannelControlView: View {
+    @ObservedObject var model: AppModel
+    @ObservedObject var i18n: NNI18n
+    let embedded: Bool
+    @Environment(\.colorScheme) private var colorScheme
+
+    private enum ChannelBucket: Int, CaseIterable, Identifiable {
+        case lan
+        case tailscale
+        case publicP2P
+        case relay
+        var id: Int { rawValue }
+    }
+
+    private struct ChannelRowItem: Identifiable {
+        let id: Int
+        let title: String
+        let statusBadge: String
+        let dotColor: Color
+        let isActive: Bool
+        let isDisabled: Bool
+        let isLowBwTrap: Bool
+        let speedText: String
+        let latencyText: String
+        let latencySubtext: String?
+        let latencyColor: Color
+        let maxBwText: String
+        let maxBwMeasured: Bool
+        let addrHint: String?
+    }
+
+    private var hairlineColor: Color {
+        colorScheme == .dark ? Color.white.opacity(0.10) : Color.black.opacity(0.08)
+    }
+
+    private var subtleFill: Color {
+        colorScheme == .dark ? Color.white.opacity(0.05) : Color.black.opacity(0.035)
+    }
+
+    private var visiblePolicies: [NNNetworkPolicy] {
+        if embedded {
+            return NNNetworkPolicy.allCases
+        }
+        // 快捷 Popover 优先展示 6 档常用策略（仅当用户已选 Loopback 时一并展示）
+        var list: [NNNetworkPolicy] = [.auto, .publicP2P, .lanOnly, .tailnetOnly, .lanAndTailnet, .allowSelfHostedWan]
+        if model.policy == .loopbackOnly || model.activeConnectionPolicy == .loopbackOnly {
+            list.append(.loopbackOnly)
+        }
+        return list
+    }
+
+    private func isBucketAllowed(_ bucket: ChannelBucket, under pol: NNNetworkPolicy) -> Bool {
+        switch pol {
+        case .auto: return true
+        case .publicP2P: return bucket == .publicP2P || bucket == .relay
+        case .lanOnly: return bucket == .lan
+        case .tailnetOnly: return bucket == .tailscale
+        case .lanAndTailnet: return bucket == .lan || bucket == .tailscale
+        case .allowSelfHostedWan: return true
+        case .loopbackOnly: return false
+        }
+    }
+
+    private func matchingSnapshot(for bucket: ChannelBucket) -> (NNPathSnapshot, NNConnectionTransportKind, Bool)? {
+        let kinds: [NNConnectionTransportKind]
+        switch bucket {
+        case .lan: kinds = [.lanDirect]
+        case .tailscale: kinds = [.tailscaleDirect]
+        case .publicP2P: kinds = [.ipv6Direct, .p2pDirect]
+        case .relay: kinds = [.relay]
+        }
+
+        // 1. 优先匹配当前活跃会话的 live / probed 路径
+        let liveMatches = model.activeConnectionPaths.compactMap { p -> (NNPathSnapshot, NNConnectionTransportKind)? in
+            let k = NNConnectionTransportKind.classify(isRelay: p.is_relay, remoteAddr: p.remote_addr)
+            return kinds.contains(k) ? (p, k) : nil
+        }
+        if let selected = liveMatches.first(where: { $0.0.is_selected }) {
+            return (selected.0, selected.1, true)
+        }
+        if let bestLive = liveMatches.min(by: { $0.0.rtt_ms < $1.0.rtt_ms }) {
+            return (bestLive.0, bestLive.1, true)
+        }
+
+        // 2. 其次匹配同会话历史切换过的实测记录（标注为非当前 live）
+        let cachedMatches = kinds.compactMap { k -> (NNPathSnapshot, NNConnectionTransportKind)? in
+            guard let snap = model.channelHistoryByKind[k] else { return nil }
+            return (snap, k)
+        }
+        if let bestCached = cachedMatches.min(by: { $0.0.rtt_ms < $1.0.rtt_ms }) {
+            return (bestCached.0, bestCached.1, false)
+        }
+        return nil
+    }
+
+    private func matchingProbeResult(for bucket: ChannelBucket) -> NNChannelProbeResult? {
+        guard let report = model.channelProbeReport else { return nil }
+        switch bucket {
+        case .lan:
+            return report.channels.first(where: { $0.channel_kind == "lan" || $0.policy_id == NNNetworkPolicy.lanOnly.rawValue })
+        case .tailscale:
+            return report.channels.first(where: { $0.channel_kind == "tailscale" || $0.policy_id == NNNetworkPolicy.tailnetOnly.rawValue })
+        case .publicP2P:
+            return report.channels.first(where: { ($0.channel_kind == "ipv6" || $0.channel_kind == "p2p") && !$0.is_relay })
+                ?? report.channels.first(where: { $0.policy_id == NNNetworkPolicy.publicP2P.rawValue && !$0.is_relay })
+        case .relay:
+            return report.channels.first(where: { $0.is_relay || $0.channel_kind == "relay" })
+        }
+    }
+
+    private var channelRows: [ChannelRowItem] {
+        let effectivePolicy = model.controllerConnected ? model.activeConnectionPolicy : model.policy
+        return ChannelBucket.allCases.map { bucket in
+            let allowed = isBucketAllowed(bucket, under: effectivePolicy)
+            let defaultCap: UInt64 = (bucket == .relay) ? 12_000_000 : 500_000_000
+            let defaultTitle: String
+            switch bucket {
+            case .lan: defaultTitle = i18n.t("path.lan")
+            case .tailscale: defaultTitle = i18n.t("path.tailscale")
+            case .publicP2P: defaultTitle = i18n.t("path.p2p")
+            case .relay: defaultTitle = i18n.t("path.relay")
+            }
+            let probed = matchingProbeResult(for: bucket)
+
+            if let (snap, kind, isLive) = matchingSnapshot(for: bucket) {
+                let title = (bucket == .publicP2P && kind == .ipv6Direct) ? i18n.t("path.ipv6") : defaultTitle
+                let isSelected = isLive && snap.is_selected
+                let isTrap = snap.is_low_bandwidth_trap || (probed?.reachable == true && probed?.is_low_bandwidth_trap == true)
+                let badge: String
+                let dotColor: Color
+                if isSelected {
+                    badge = (effectivePolicy == .auto) ? i18n.t("path.auto_selected") : i18n.t("channel.state.active")
+                    if isTrap || snap.is_relay || snap.rtt_ms >= 35.0 {
+                        dotColor = snap.rtt_ms >= 80.0 ? .red : .orange
+                    } else {
+                        dotColor = .green
+                    }
+                } else if !allowed {
+                    badge = i18n.t("channel.state.blocked")
+                    dotColor = Color.secondary.opacity(0.45)
+                } else if isTrap {
+                    badge = i18n.t("channel.trap_badge")
+                    dotColor = .orange
+                } else if isLive && snap.is_probed_candidate {
+                    badge = i18n.t("channel.state.probed")
+                    dotColor = .blue
+                } else if isLive {
+                    badge = i18n.t("channel.state.standby")
+                    dotColor = .blue
+                } else {
+                    badge = i18n.t("channel.state.probed")
+                    dotColor = Color.secondary.opacity(0.7)
+                }
+
+                let liveRx = isSelected ? max(snap.rx_bps, model.latestControllerRxBps) : snap.rx_bps
+                let liveTx = isSelected ? max(snap.tx_bps, model.latestControllerTxBps) : snap.tx_bps
+                let speedText: String
+                if isSelected {
+                    if liveRx > 0 {
+                        speedText = "↓\(formatBitrateBps(liveRx))"
+                    } else if liveTx > 0 {
+                        speedText = "↑\(formatBitrateBps(liveTx))"
+                    } else {
+                        speedText = "0 bps"
+                    }
+                } else if snap.peak_bps > 0 {
+                    speedText = "峰值 \(formatBitrateBps(snap.peak_bps))"
+                } else if isLive {
+                    speedText = i18n.t("channel.state.standby")
+                } else {
+                    speedText = "—"
+                }
+
+                let rttVal = snap.rtt_ms > 0 ? snap.rtt_ms : (probed?.idle_rtt_ms ?? 0)
+                let latencyText = rttVal > 0 ? String(format: "%.1f ms", rttVal) : "—"
+                let bloatMs = max(snap.queue_delay_ms, (probed?.loaded_rtt_ms ?? 0) - (probed?.idle_rtt_ms ?? 0))
+                let latencySubtext: String? = bloatMs >= 10.0 ? String(format: "+%.0fms", bloatMs) : nil
+                let latencyColor: Color
+                if !allowed && !isSelected {
+                    latencyColor = .secondary
+                } else if rttVal <= 0 {
+                    latencyColor = .secondary
+                } else if rttVal < 25.0 {
+                    latencyColor = .green
+                } else if rttVal < 70.0 {
+                    latencyColor = .primary
+                } else if rttVal < 120.0 {
+                    latencyColor = .orange
+                } else {
+                    latencyColor = .red
+                }
+
+                // 优先采用真实测速或 Host BBRv3 实测最大带宽；未实测时如实标「上限」
+                let measuredBps: UInt64
+                if let pBps = probed?.measured_bandwidth_bps, pBps > 0 {
+                    measuredBps = min(pBps, probed?.protocol_cap_bps ?? defaultCap)
+                } else if snap.bandwidth_measured && snap.max_bandwidth_bps > 0 {
+                    measuredBps = snap.max_bandwidth_bps
+                } else {
+                    measuredBps = 0
+                }
+                let maxBwMeasured = measuredBps > 0
+                let capBps = snap.protocol_cap_bps > 0 ? snap.protocol_cap_bps : defaultCap
+                let maxBwText = maxBwMeasured
+                    ? "\(i18n.t("channel.bw.measured")) \(formatBandwidthCeiling(measuredBps))"
+                    : "\(i18n.t("channel.bw.cap")) \(formatBandwidthCeiling(capBps))"
+                let cleanAddr = NNConnectionTransportKind.cleanRemoteAddr(snap.remote_addr)
+
+                return ChannelRowItem(
+                    id: bucket.rawValue,
+                    title: title,
+                    statusBadge: badge,
+                    dotColor: dotColor,
+                    isActive: isSelected,
+                    isDisabled: !allowed && !isSelected,
+                    isLowBwTrap: isTrap,
+                    speedText: speedText,
+                    latencyText: latencyText,
+                    latencySubtext: latencySubtext,
+                    latencyColor: latencyColor,
+                    maxBwText: maxBwText,
+                    maxBwMeasured: maxBwMeasured,
+                    addrHint: cleanAddr
+                )
+            } else if let p = probed {
+                let title = (bucket == .publicP2P && p.channel_kind == "ipv6") ? i18n.t("path.ipv6") : defaultTitle
+                if p.reachable {
+                    let isTrap = p.is_low_bandwidth_trap
+                    let bloatMs = p.loaded_rtt_ms - p.idle_rtt_ms
+                    let measured = p.measured_bandwidth_bps > 0
+                    let cap = p.protocol_cap_bps > 0 ? p.protocol_cap_bps : defaultCap
+                    let bwText = measured
+                        ? "\(i18n.t("channel.bw.measured")) \(formatBandwidthCeiling(min(p.measured_bandwidth_bps, cap)))"
+                        : "\(i18n.t("channel.bw.cap")) \(formatBandwidthCeiling(cap))"
+                    return ChannelRowItem(
+                        id: bucket.rawValue,
+                        title: title,
+                        statusBadge: isTrap ? i18n.t("channel.trap_badge") : (allowed ? i18n.t("channel.state.probed") : i18n.t("channel.state.blocked")),
+                        dotColor: isTrap ? .orange : (allowed ? .blue : Color.secondary.opacity(0.45)),
+                        isActive: false,
+                        isDisabled: !allowed,
+                        isLowBwTrap: isTrap,
+                        speedText: allowed ? i18n.t("channel.state.standby") : "—",
+                        latencyText: p.idle_rtt_ms > 0 ? String(format: "%.1f ms", p.idle_rtt_ms) : "—",
+                        latencySubtext: bloatMs >= 10.0 ? String(format: "+%.0fms", bloatMs) : nil,
+                        latencyColor: p.idle_rtt_ms < 25.0 ? .green : (p.idle_rtt_ms < 70.0 ? .primary : .orange),
+                        maxBwText: bwText,
+                        maxBwMeasured: measured,
+                        addrHint: NNConnectionTransportKind.cleanRemoteAddr(p.remote_addr)
+                    )
+                } else {
+                    return ChannelRowItem(
+                        id: bucket.rawValue,
+                        title: title,
+                        statusBadge: allowed ? i18n.t("channel.unreachable") : i18n.t("channel.state.blocked"),
+                        dotColor: Color.secondary.opacity(0.35),
+                        isActive: false,
+                        isDisabled: true,
+                        isLowBwTrap: false,
+                        speedText: "—",
+                        latencyText: "—",
+                        latencySubtext: nil,
+                        latencyColor: .secondary,
+                        maxBwText: "—",
+                        maxBwMeasured: false,
+                        addrHint: p.note.isEmpty ? nil : p.note
+                    )
+                }
+            } else {
+                return ChannelRowItem(
+                    id: bucket.rawValue,
+                    title: defaultTitle,
+                    statusBadge: allowed ? i18n.t("channel.state.idle") : i18n.t("channel.state.blocked"),
+                    dotColor: Color.secondary.opacity(allowed ? 0.55 : 0.30),
+                    isActive: false,
+                    isDisabled: !allowed,
+                    isLowBwTrap: false,
+                    speedText: "—",
+                    latencyText: "—",
+                    latencySubtext: nil,
+                    latencyColor: .secondary,
+                    maxBwText: allowed ? "\(i18n.t("channel.bw.cap")) \(formatBandwidthCeiling(defaultCap))" : "—",
+                    maxBwMeasured: false,
+                    addrHint: nil
+                )
+            }
+        }
+    }
+
+    private var autoLandingSubtitle: String? {
+        guard model.controllerConnected,
+              model.activeConnectionPolicy == .auto,
+              let sel = model.activeConnectionPaths.first(where: { $0.is_selected }) ?? model.activeConnectionPaths.first else {
+            return nil
+        }
+        let kind = NNConnectionTransportKind.classify(isRelay: sel.is_relay, remoteAddr: sel.remote_addr)
+        let addr = NNConnectionTransportKind.cleanRemoteAddr(sel.remote_addr)
+        return "\(i18n.t("path.auto_selected"))：\(i18n.transportName(kind)) · \(String(format: "%.1f ms", sel.rtt_ms)) · \(addr)"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            // Section 1: 各通道实时速度 / 延迟 / 最大带宽对比表 + 一键主动测速
+            HStack(spacing: 8) {
+                Text(i18n.t("channel.section.metrics"))
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                if model.isSwitchingPolicy {
+                    HStack(spacing: 5) {
+                        ProgressView().controlSize(.mini)
+                        Text(i18n.t("channel.switching"))
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
+                } else {
+                    Button {
+                        model.probeAllChannels(autoSwitchIfInAutoMode: true)
+                    } label: {
+                        HStack(spacing: 4) {
+                            if model.isProbingChannels {
+                                ProgressView().controlSize(.mini)
+                            } else {
+                                Image(systemName: "speedometer")
+                                    .font(.system(size: 10.5, weight: .medium))
+                            }
+                            Text(model.isProbingChannels ? i18n.t("channel.probing") : i18n.t("channel.probe_btn"))
+                                .font(.system(size: 11, weight: .medium))
+                        }
+                        .padding(.horizontal, 7.5)
+                        .padding(.vertical, 3)
+                        .background(Color.accentColor.opacity(colorScheme == .dark ? 0.18 : 0.11), in: Capsule())
+                        .foregroundStyle(Color.accentColor)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(model.isProbingChannels || (model.activePersistedHostId == nil && model.knownHosts.isEmpty))
+                }
+            }
+
+            VStack(spacing: 0) {
+                // 表头
+                HStack(spacing: 6) {
+                    Text(i18n.t("channel.col.name"))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Text(i18n.t("channel.col.speed"))
+                        .frame(width: 78, alignment: .trailing)
+                    Text(i18n.t("channel.col.latency"))
+                        .frame(width: 60, alignment: .trailing)
+                    Text(i18n.t("channel.col.max_bw"))
+                        .frame(width: 92, alignment: .trailing)
+                }
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5.5)
+
+                Rectangle().fill(hairlineColor).frame(height: 0.5)
+
+                ForEach(Array(channelRows.enumerated()), id: \.element.id) { idx, row in
+                    channelRowView(row)
+                    if idx < channelRows.count - 1 {
+                        Rectangle().fill(hairlineColor).frame(height: 0.5).padding(.leading, 9)
+                    }
+                }
+            }
+            .background(subtleFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(hairlineColor, lineWidth: 0.5)
+            )
+
+            if let report = model.channelProbeReport, !report.recommendation_reason.isEmpty {
+                HStack(spacing: 6) {
+                    Image(systemName: "checkmark.seal.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.green)
+                    Text(report.recommendation_reason)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.primary.opacity(0.9))
+                        .lineLimit(2)
+                    Spacer(minLength: 4)
+                    if let recRaw = report.recommended_policy_id,
+                       let recPol = NNNetworkPolicy(rawValue: recRaw),
+                       model.controllerConnected,
+                       model.activeConnectionPolicy != recPol,
+                       model.autoPinnedTransportPolicy != recPol {
+                        Button(i18n.t("channel.apply_best")) {
+                            model.switchConnectionPolicy(recPol)
+                        }
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .buttonStyle(.plain)
+                        .foregroundStyle(Color.accentColor)
+                    }
+                }
+                .padding(.horizontal, 8.5)
+                .padding(.vertical, 5.5)
+                .background(Color.green.opacity(colorScheme == .dark ? 0.13 : 0.08), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            } else if !model.controllerConnected {
+                Text(i18n.t("channel.idle_hint"))
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+            }
+
+            if let err = model.policySwitchError {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.orange)
+                    Text(err)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5.5)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.orange.opacity(colorScheme == .dark ? 0.16 : 0.11), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            }
+
+            // Section 2: 交互式连接方式切换列表
+            Text(i18n.t("channel.section.switch"))
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .padding(.top, 2)
+
+            VStack(spacing: 2) {
+                ForEach(visiblePolicies) { pol in
+                    let isSelected = (model.controllerConnected ? model.activeConnectionPolicy : model.policy) == pol
+                    let isThisSwitching = model.isSwitchingPolicy && model.switchingTargetPolicy == pol
+                    Button {
+                        model.switchConnectionPolicy(pol)
+                    } label: {
+                        HStack(alignment: .center, spacing: 8) {
+                            ZStack {
+                                if isThisSwitching {
+                                    ProgressView().controlSize(.mini)
+                                } else if isSelected {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .font(.system(size: 13))
+                                        .foregroundStyle(Color.accentColor)
+                                } else {
+                                    Image(systemName: "circle")
+                                        .font(.system(size: 13))
+                                        .foregroundStyle(.tertiary)
+                                }
+                            }
+                            .frame(width: 16, height: 16)
+
+                            VStack(alignment: .leading, spacing: 1.5) {
+                                Text(i18n.policyName(pol))
+                                    .font(.system(size: 12, weight: isSelected ? .semibold : .medium))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                if pol == .auto, let landed = autoLandingSubtitle {
+                                    Text(landed)
+                                        .font(.system(size: 10.5, weight: .medium))
+                                        .foregroundStyle(Color.green)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                } else {
+                                    Text(i18n.policyDesc(pol))
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(embedded ? 2 : 1)
+                                }
+                            }
+                            Spacer(minLength: 4)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 6)
+                        .contentShape(Rectangle())
+                        .background(
+                            isSelected
+                                ? Color.accentColor.opacity(colorScheme == .dark ? 0.16 : 0.10)
+                                : Color.clear,
+                            in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(model.isSwitchingPolicy)
+                }
+            }
+        }
+        .padding(embedded ? 0 : 12)
+        .frame(width: embedded ? nil : 484)
+    }
+
+    @ViewBuilder
+    private func channelRowView(_ row: ChannelRowItem) -> some View {
+        let badgeFg: Color = row.isLowBwTrap ? .orange : (row.isActive ? .accentColor : .secondary)
+        let badgeBg: Color = badgeFg.opacity(row.isActive || row.isLowBwTrap ? 0.15 : 0.10)
+        let maxBwFg: Color = row.isLowBwTrap
+            ? .orange
+            : (row.maxBwMeasured ? .primary : (row.isDisabled ? .secondary.opacity(0.6) : .secondary))
+        let rowBg: Color = row.isActive
+            ? Color.accentColor.opacity(colorScheme == .dark ? 0.11 : 0.07)
+            : .clear
+
+        HStack(spacing: 6) {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(row.dotColor)
+                    .frame(width: 6.5, height: 6.5)
+                VStack(alignment: .leading, spacing: 1) {
+                    HStack(spacing: 4) {
+                        Text(row.title)
+                            .font(.system(size: 11.5, weight: row.isActive ? .semibold : .medium))
+                            .foregroundStyle(row.isDisabled ? Color.secondary : Color.primary)
+                            .lineLimit(1)
+                        Text(row.statusBadge)
+                            .font(.system(size: 9.5, weight: .medium))
+                            .foregroundStyle(badgeFg)
+                            .padding(.horizontal, 4.5)
+                            .padding(.vertical, 1)
+                            .background(badgeBg, in: Capsule())
+                    }
+                    if let addr = row.addrHint, !addr.isEmpty {
+                        Text(addr)
+                            .font(.system(size: 9.5, design: .monospaced))
+                            .foregroundStyle(.tertiary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            Text(row.speedText)
+                .font(.system(size: 11, weight: row.isActive ? .semibold : .regular, design: .monospaced))
+                .monospacedDigit()
+                .foregroundStyle(row.isActive ? Color.primary : Color.secondary)
+                .frame(width: 78, alignment: .trailing)
+                .lineLimit(1)
+
+            VStack(alignment: .trailing, spacing: 0.5) {
+                Text(row.latencyText)
+                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                    .monospacedDigit()
+                    .foregroundStyle(row.latencyColor)
+                    .lineLimit(1)
+                if let sub = row.latencySubtext {
+                    Text(sub)
+                        .font(.system(size: 9, design: .monospaced))
+                        .foregroundStyle(Color.orange)
+                        .lineLimit(1)
+                }
+            }
+            .frame(width: 60, alignment: .trailing)
+
+            Text(row.maxBwText)
+                .font(.system(size: 10.5, weight: row.maxBwMeasured ? .semibold : .regular, design: .monospaced))
+                .monospacedDigit()
+                .foregroundStyle(maxBwFg)
+                .frame(width: 92, alignment: .trailing)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 6)
+        .background(rowBg)
     }
 }

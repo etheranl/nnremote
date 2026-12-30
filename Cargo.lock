@@ -2284,7 +2284,7 @@ dependencies = [
 
 [[package]]
 name = "nn-cli"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -2298,13 +2298,14 @@ dependencies = [
 
 [[package]]
 name = "nn-core"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "blake3",
  "bytes",
  "if-addrs",
  "iroh",
+ "nn-video-trace",
  "noq-proto",
  "rand 0.9.5",
  "serde",
@@ -2316,7 +2317,7 @@ dependencies = [
 
 [[package]]
 name = "nn-jni"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "iroh",
@@ -2327,8 +2328,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "nn-video-trace"
+version = "0.2.0"
+
+[[package]]
 name = "nn-web"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -2347,7 +2352,7 @@ dependencies = [
 
 [[package]]
 name = "nn-win"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "iroh",
@@ -2360,9 +2365,10 @@ dependencies = [
 
 [[package]]
 name = "nn-win-platform"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "bytes",
+ "nn-video-trace",
  "qrcode",
  "serde",
  "serde_json",

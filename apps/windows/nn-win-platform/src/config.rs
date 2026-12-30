@@ -46,6 +46,10 @@ pub struct WinAppConfig {
     #[serde(default)]
     pub show_remote_cursor: bool,
     #[serde(default)]
+    pub prefer_444: bool,
+    #[serde(default)]
+    pub prefer_hdr: bool,
+    #[serde(default)]
     pub stats_overlay_mode: WinStatsOverlayMode,
     #[serde(default)]
     pub stats_overlay_position: WinStatsOverlayPosition,
@@ -68,7 +72,7 @@ pub struct WinAppConfig {
 impl Default for WinAppConfig {
     fn default() -> Self {
         Self {
-            policy: WinPolicyKind::PublicP2P,
+            policy: WinPolicyKind::Auto,
             relay_url: String::new(),
             host_udp_port: 0,
             clipboard_sync: true,
@@ -82,6 +86,8 @@ impl Default for WinAppConfig {
             target_fps: 60,
             max_bitrate_mbps: 0,
             show_remote_cursor: false,
+            prefer_444: false,
+            prefer_hdr: false,
             stats_overlay_mode: WinStatsOverlayMode::Compact,
             stats_overlay_position: WinStatsOverlayPosition::TopCenter,
             stats_overlay_opacity_pct: 80,
@@ -130,7 +136,7 @@ mod tests {
                 .as_nanos()
         ));
         let mut cfg = WinAppConfig::load_or_default(&dir);
-        assert_eq!(cfg.policy, WinPolicyKind::PublicP2P);
+        assert_eq!(cfg.policy, WinPolicyKind::Auto);
         assert!(cfg.audio_enabled);
         assert!(cfg.auto_reconnect);
         assert!(cfg.minimize_to_tray);

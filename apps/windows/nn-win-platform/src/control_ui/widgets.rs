@@ -633,7 +633,7 @@ pub(super) unsafe fn build_settings_layout(hwnd: HWND, prefs: &SharedPrefs) -> S
     }
     refill_combo(
         w.fps_combo,
-        &["30 fps", "60 fps", "120 fps"],
+        &["30 fps", "60 fps", "120 fps", "144 fps"],
         prefs.fps_index(),
     );
     apply_language_to_settings(hwnd, &w, prefs);
@@ -680,7 +680,7 @@ pub(super) unsafe fn layout_settings(hwnd: HWND, s: &mut SettingsWndState) {
     put(w.downloads, 0, (x, 345, 220, 36), f.body);
     let custom = prefs.policy == WinPolicyKind::AllowSelfHostedWan;
     put(w.policy_lbl, 1, (x, 90, width, 22), f.body);
-    put(w.policy_combo, 1, (x, 116, width, 162), f.body);
+    put(w.policy_combo, 1, (x, 116, width, 230), f.body);
     m.place(
         &mut batch,
         w.relay_lbl,
@@ -699,7 +699,7 @@ pub(super) unsafe fn layout_settings(hwnd: HWND, s: &mut SettingsWndState) {
     let y = if custom { 250 } else { 176 };
     put(w.port_lbl, 1, (x, y, width, 22), f.body);
     put(w.port_edit, 1, (x, y + 26, 154, 26), f.body);
-    put(w.network_hint, 1, (x, y + 73, width, 78), f.small);
+    put(w.network_hint, 1, (x, y + 66, width, 152), f.small);
     for (i, (label, combo)) in [
         (w.res_mode_lbl, w.res_mode_combo),
         (w.view_mode_lbl, w.view_mode_combo),

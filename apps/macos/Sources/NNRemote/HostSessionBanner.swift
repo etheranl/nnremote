@@ -98,7 +98,7 @@ private struct HostSessionBannerView: View {
                     .fill(Color.white.opacity(0.22))
                     .frame(width: 1, height: 12)
 
-                Text("\(first.is_relay ? "Relay" : "P2P") \(String(format: "%.1fms", first.rtt_ms))")
+                Text("\(NNConnectionTransportKind.classify(isRelay: first.is_relay, remoteAddr: first.remote_addr).shortLabel) \(String(format: "%.1fms", first.rtt_ms))")
                     .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(.white.opacity(0.88))
 

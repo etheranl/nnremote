@@ -8,6 +8,7 @@ license.workspace = true
 crate-type = ["rlib", "staticlib"]
 
 [dependencies]
+nn-video-trace = { path = "../nn-video-trace" }
 base64.workspace = true
 blake3.workspace = true
 bytes.workspace = true

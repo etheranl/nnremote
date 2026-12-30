@@ -8,7 +8,8 @@ use clap::{Parser, Subcommand, ValueEnum};
 use iroh::{EndpointAddr, EndpointId};
 use nn_core::{
     discover_bind_targets, encode_au_to_fec_datagrams, fec_decode_block, fec_encode_block,
-    handle_host_connection, receive_video_segment, AbrController, AbrObservation, CongestionMode,
+    handle_host_connection, receive_video_segment_body, AbrController, AbrObservation,
+    CongestionMode,
     ControllerSession, DeviceIdentity, EncodedAccessUnit, FecFrameReassembler, FrameKind,
     HostHooks, HostState, InputAction, NetworkPolicy, NnEndpoint, PairingTicket, PermissionMask,
     TrustStore, VideoCodec, VideoReceiverHub, DEFAULT_FEC_SHARD_BYTES,
@@ -18,8 +19,12 @@ use tracing::{error, info};
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum PolicyArg {
-    /// 自动公网打洞（优先 LAN/Tailscale/UDP P2P 直连，敲门与严苛 NAT 自动兜底公共加密中继）
+    /// 自动（按速度优选局域网 / Tailscale / IPv6 / 公网 P2P 打洞，严苛 NAT 加密中继兜底）
+    Auto,
+    /// 公网 P2P 打洞（跨网公网 IPv4/IPv6 直连 + 中继兜底，跳过局域网与 Tailscale）
     PublicP2p,
+    /// 仅局域网私网段（禁用 Tailscale、公网与中继）
+    LanOnly,
     /// 仅系统 Tailscale（100.64.0.0/10 + fd7a:115c:a1e0::/48）
     TailnetOnly,
     /// 局域网私网 + 系统 Tailscale（禁止一切公网与中继）
@@ -33,7 +38,9 @@ enum PolicyArg {
 impl PolicyArg {
     fn into_policy(self, relays: Vec<String>) -> NetworkPolicy {
         match self {
+            Self::Auto => NetworkPolicy::Auto,
             Self::PublicP2p => NetworkPolicy::PublicP2P,
+            Self::LanOnly => NetworkPolicy::LanOnly,
             Self::TailnetOnly => NetworkPolicy::TailnetOnly,
             Self::LanAndTailnet => NetworkPolicy::LanAndTailnet,
             Self::Wan => NetworkPolicy::AllowSelfHostedWan { relay_urls: relays },
@@ -375,12 +382,15 @@ async fn main() -> Result<()> {
 
             if try_input {
                 let lease_id = session.acquire_input_lease(5000).await?;
+                let (wire, geometry, _) = session
+                    .subscribe_target(nn_core::ShareScope::Display { display_id: 0 }, None)
+                    .await?;
                 println!("acquired InputLease: lease_id={lease_id}");
                 session
                     .send_input(
                         session.session_epoch,
-                        1,
-                        1,
+                        wire,
+                        geometry,
                         1,
                         InputAction::KeyDown { scancode: 0x1E },
                     )
@@ -388,12 +398,13 @@ async fn main() -> Result<()> {
                 session
                     .send_input(
                         session.session_epoch,
-                        1,
-                        1,
+                        wire,
+                        geometry,
                         2,
                         InputAction::KeyUp { scancode: 0x1E },
                     )
                     .await?;
+                session.unsubscribe_target(wire).await?;
                 println!("input round-trip   : OK");
             }
 
@@ -521,10 +532,13 @@ async fn run_self_test() -> Result<()> {
     samples.sort_by(|a, b| a.total_cmp(b));
     let paths = sess.paths();
     let lease = sess.acquire_input_lease(5000).await?;
+    let (wire, geometry, _) = sess
+        .subscribe_target(nn_core::ShareScope::Display { display_id: 0 }, None)
+        .await?;
     sess.send_input(
         sess.session_epoch,
-        1,
-        1,
+        wire,
+        geometry,
         1,
         InputAction::KeyDown { scancode: 0x1D },
     )
@@ -541,8 +555,8 @@ async fn run_self_test() -> Result<()> {
     let stale = sess
         .send_input(
             sess.session_epoch - 1,
-            1,
-            1,
+            wire,
+            geometry,
             2,
             InputAction::KeyDown { scancode: 0x1E },
         )
@@ -682,10 +696,28 @@ async fn run_bench_d3(
     let hub_rx = Arc::clone(&hub);
     let rx_task = tokio::spawn(async move {
         let mut tasks = Vec::with_capacity(planned as usize);
-        for _ in 0..planned {
-            let stream = conn_rx.accept_uni().await?;
-            let h = Arc::clone(&hub_rx);
-            tasks.push(tokio::spawn(async move { receive_video_segment(stream, h).await }));
+        while tasks.len() < planned as usize {
+            let mut stream = conn_rx.accept_uni().await?;
+            match nn_core::proto::read_stream_kind(&mut stream).await {
+                Ok(nn_core::StreamKind::VideoSegment) => {
+                    let h = Arc::clone(&hub_rx);
+                    tasks.push(tokio::spawn(async move {
+                        receive_video_segment_body(stream, h).await
+                    }));
+                }
+                Err(nn_core::NnError::Io(_)) => {
+                    tasks.push(tokio::spawn(async move {
+                        Ok(nn_core::SegmentRxSummary {
+                            window_epoch: 0,
+                            segment_id: 0,
+                            frames_delivered: 0,
+                            ended_by_reset: true,
+                        })
+                    }));
+                }
+                Ok(_) => continue,
+                Err(e) => return Err(e.into()),
+            }
         }
         let mut out = Vec::with_capacity(planned as usize);
         for t in tasks {
@@ -775,7 +807,6 @@ async fn run_bench_perf(rpc_count: u64, fast_count: u64) -> Result<()> {
     });
     let mut hs = HostState::new(host_ep.id(), TrustStore::default());
     hs.hooks = Some(hooks.clone());
-    let video_tx = hs.video_sender();
     let ticket = host_ep.issue_ticket(60, PermissionMask::FULL_CONTROL)?;
     hs.tickets.register(ticket.clone());
     let host_state = Arc::new(Mutex::new(hs));
@@ -804,14 +835,17 @@ async fn run_bench_perf(rpc_count: u64, fast_count: u64) -> Result<()> {
     .await?;
     let connect_ms = t_conn.elapsed().as_secs_f64() * 1000.0;
     sess.acquire_input_lease(30_000).await?;
+    let (wire, geometry, _) = sess
+        .subscribe_target(nn_core::ShareScope::Display { display_id: 0 }, None)
+        .await?;
 
     // 2. 旧路径：JSON RPC + 等待 InputAck
     let t_rpc = Instant::now();
     for seq in 1..=rpc_count {
         sess.send_input(
             sess.session_epoch,
-            1,
-            1,
+            wire,
+            geometry,
             seq,
             InputAction::MouseMove {
                 norm_x: 0.5,
@@ -830,8 +864,8 @@ async fn run_bench_perf(rpc_count: u64, fast_count: u64) -> Result<()> {
     let t_dg = Instant::now();
     for seq in 1..=fast_count {
         fast.send_fast(
-            1,
-            1,
+            wire,
+            geometry,
             seq,
             InputAction::MouseMove {
                 norm_x: (seq as f32) / (fast_count as f32),
@@ -846,7 +880,7 @@ async fn run_bench_perf(rpc_count: u64, fast_count: u64) -> Result<()> {
     // 4. 新路径 B：独立高优先级二进制 StreamKind::Input（可靠有序键盘事件）
     let t_bin = Instant::now();
     for seq in (fast_count + 1)..=(fast_count * 2) {
-        fast.send_fast(1, 1, seq, InputAction::KeyDown { scancode: 0x04 });
+        fast.send_fast(wire, geometry, seq, InputAction::KeyDown { scancode: 0x04 });
     }
     let bin_elapsed = t_bin.elapsed();
     let bin_ops = (fast_count as f64) / bin_elapsed.as_secs_f64();
@@ -855,8 +889,8 @@ async fn run_bench_perf(rpc_count: u64, fast_count: u64) -> Result<()> {
     tokio::time::sleep(Duration::from_millis(60)).await;
     let host_delivered = hooks.received.load(Ordering::Relaxed);
 
-    // 5. 无锁视频帧广播热路径吞吐（32 KiB 帧）
-    let _rx_keep = video_tx.subscribe();
+    // 仅量度有界队列的入队和出队，不含网络 I/O。
+    let mut queue = nn_core::SubscriberVideoQueue::new(512 * 1024, 4);
     let sample_au = Arc::new(EncodedAccessUnit {
         window_epoch: 1,
         geometry_epoch: 1,
@@ -872,9 +906,18 @@ async fn run_bench_perf(rpc_count: u64, fast_count: u64) -> Result<()> {
         visible_height: 1080,
         payload: bytes::Bytes::from(vec![0xAAu8; 32 * 1024]),
     });
+    queue.push(
+        Arc::new(EncodedAccessUnit {
+            kind: FrameKind::IdrWithConfig,
+            ..(*sample_au).clone()
+        }),
+        Instant::now(),
+    );
+    queue.pop_next();
     let t_vid = Instant::now();
     for _ in 0..10_000u32 {
-        let _ = video_tx.send(Arc::clone(&sample_au));
+        queue.push(Arc::clone(&sample_au), Instant::now());
+        std::hint::black_box(queue.pop_next());
     }
     let vid_elapsed = t_vid.elapsed();
     let vid_fps = 10_000.0 / vid_elapsed.as_secs_f64();
@@ -897,7 +940,7 @@ async fn run_bench_perf(rpc_count: u64, fast_count: u64) -> Result<()> {
         bin_ops / rpc_ops
     );
     println!(
-        "5. 无锁视频帧广播 (Arc 零拷贝)    : {:.0} frames/s (单帧入队 {:.2} µs)",
+        "5. 单订阅视频队列 (本地模拟)       : {:.0} frames/s (单帧入队和出队 {:.2} µs)",
         vid_fps,
         (vid_elapsed.as_secs_f64() * 1_000_000.0) / 10_000.0
     );

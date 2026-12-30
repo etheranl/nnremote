@@ -534,6 +534,7 @@ fn dispatch_browser_command(
                         max_fps,
                         max_bitrate_mbps,
                         show_remote_cursor,
+                        ..Default::default()
                     })
                     .await;
             }

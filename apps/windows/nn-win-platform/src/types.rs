@@ -143,9 +143,12 @@ pub struct WinDisplayModesView {
     pub modes: Vec<WinDisplayMode>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum WinPolicyKind {
+    #[default]
+    Auto,
     PublicP2P,
+    LanOnly,
     LanAndTailnet,
     TailnetOnly,
     AllowSelfHostedWan,
@@ -155,6 +158,47 @@ pub enum WinPolicyKind {
 pub enum WinCodecKind {
     H264,
     Hevc,
+    Hevc10BitMain10,
+    Hevc8Bit444,
+    Hevc10Bit444,
+}
+
+impl WinCodecKind {
+    pub fn is_hevc(self) -> bool {
+        !matches!(self, Self::H264)
+    }
+
+    pub fn is_10bit(self) -> bool {
+        matches!(self, Self::Hevc10BitMain10 | Self::Hevc10Bit444)
+    }
+
+    pub fn is_444(self) -> bool {
+        matches!(self, Self::Hevc8Bit444 | Self::Hevc10Bit444)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum WinColorSpace {
+    #[default]
+    SdrBt709,
+    Hdr10PqBt2020,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WinDisplayHdrState {
+    pub hdr_active: bool,
+    pub sdr_white_nits: u16,
+    pub max_luminance_nits: u16,
+}
+
+impl Default for WinDisplayHdrState {
+    fn default() -> Self {
+        Self {
+            hdr_active: false,
+            sdr_white_nits: 203,
+            max_luminance_nits: 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -200,6 +244,7 @@ pub struct WinWindowInfo {
 /// 硬件编码输出的 Annex-B 压缩访问单元。
 #[derive(Debug, Clone)]
 pub struct EncodedPacket {
+    pub capture_gen: u64,
     pub is_idr: bool,
     pub pts_us: u64,
     pub codec: WinCodecKind,
@@ -300,6 +345,10 @@ pub enum UiCommand {
         host_id: String,
         clipboard_sync: bool,
     },
+    SwitchPolicy {
+        policy: WinPolicyKind,
+        relay_url: String,
+    },
     DisconnectController,
     RefreshRemoteWindows,
     OpenRemoteWindow {
@@ -335,6 +384,8 @@ pub enum UiCommand {
         target_fps: u32,
         max_bitrate_mbps: u32,
         show_remote_cursor: bool,
+        prefer_444: bool,
+        prefer_hdr: bool,
     },
     DisconnectHostSession {
         session_id: u64,
@@ -465,6 +516,7 @@ pub struct UiSnapshot {
     pub auto_reconnect: bool,
     pub auto_start_host: bool,
     pub path_badge: String,
+    pub channel_summary: String,
     pub ctrl_nat_diag_code: String,
     pub controller_stats: WinControllerStatsView,
     pub stats_overlay_mode: WinStatsOverlayMode,
@@ -486,6 +538,8 @@ pub struct UiSnapshot {
     pub target_fps: u32,
     pub max_bitrate_mbps: u32,
     pub show_remote_cursor: bool,
+    pub prefer_444: bool,
+    pub prefer_hdr: bool,
     pub last_received_file: Option<String>,
     pub status_text: String,
 }

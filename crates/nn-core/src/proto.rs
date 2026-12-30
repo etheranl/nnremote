@@ -3,13 +3,13 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::error::{NnError, Result};
 use crate::identity::PermissionMask;
-use crate::media::{NegotiatedVideoProfile, VideoCodec};
+use crate::media::{NegotiatedVideoProfile, VideoCodec, VideoColorSpace};
 use crate::window::{CursorShapeUpdate, ShareScope, WindowGeometryAck, WindowNode};
 
 /// 主协议 ALPN（标识不兼容的主版本）。
 pub const ALPN: &[u8] = b"nnremote/1";
 pub const PROTOCOL_MAJOR: u16 = 1;
-pub const PROTOCOL_MINOR: u16 = 0;
+pub const PROTOCOL_MINOR: u16 = 3;
 
 /// 硬性单帧上限：在分配缓冲前先行校验，杜绝恶意超大长度前缀引发 OOM。
 pub const MAX_CONTROL_FRAME_BYTES: usize = 1024 * 1024; // 1 MiB
@@ -28,6 +28,7 @@ pub enum StreamKind {
     PopupOverlay = 0x04,
     Audio = 0x05,
     Bulk = 0x06,
+    BandwidthProbe = 0x07,
 }
 
 impl StreamKind {
@@ -39,6 +40,7 @@ impl StreamKind {
             0x04 => Ok(Self::PopupOverlay),
             0x05 => Ok(Self::Audio),
             0x06 => Ok(Self::Bulk),
+            0x07 => Ok(Self::BandwidthProbe),
             other => Err(NnError::Protocol(format!("未知流类型字节: 0x{other:02x}"))),
         }
     }
@@ -56,7 +58,7 @@ pub enum AuthMode {
     },
 }
 
-/// 编解码能力声明（强制包含 H.264 8-bit 互通底线，HEVC 经双端试建后优选）。
+/// 编解码能力声明（能力位仅表示“硬件可用”，不代表默认启用；PROTOCOL_MINOR >= 2 新增字段均带 #[serde(default)]）。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CodecCapabilities {
     pub h264_8bit: bool,
@@ -65,6 +67,24 @@ pub struct CodecCapabilities {
     pub max_width: u32,
     pub max_height: u32,
     pub max_fps: u32,
+    /// HEVC RExt 8-bit 4:4:4 硬件能力
+    #[serde(default)]
+    pub hevc_8bit_444: bool,
+    /// HEVC RExt 10-bit 4:4:4 硬件能力
+    #[serde(default)]
+    pub hevc_10bit_444: bool,
+    /// BT.2020 ST.2084 PQ HDR10 端到端链路能力
+    #[serde(default)]
+    pub hdr10_pq: bool,
+    /// 0 表示按老端默认 80 Mbps 处理；新版声明 500
+    #[serde(default)]
+    pub max_bitrate_mbps: u32,
+    /// 4:4:4 分档安全帧率上限（0 表示已按全局 max_width × max_height @ max_fps 验证通过）
+    #[serde(default)]
+    pub max_fps_444: u32,
+    /// HDR10 分档安全帧率上限（0 表示已按全局 max_width × max_height @ max_fps 验证通过）
+    #[serde(default)]
+    pub max_fps_hdr10: u32,
 }
 
 impl Default for CodecCapabilities {
@@ -76,7 +96,47 @@ impl Default for CodecCapabilities {
             max_width: 3840,
             max_height: 2160,
             max_fps: 60,
+            hevc_8bit_444: false,
+            hevc_10bit_444: false,
+            hdr10_pq: false,
+            max_bitrate_mbps: 0,
+            max_fps_444: 0,
+            max_fps_hdr10: 0,
         }
+    }
+}
+
+impl CodecCapabilities {
+    pub fn effective_max_bitrate_mbps(&self) -> u32 {
+        if self.max_bitrate_mbps == 0 {
+            80
+        } else {
+            self.max_bitrate_mbps.min(500)
+        }
+    }
+
+    pub fn supports_codec(&self, codec: VideoCodec) -> bool {
+        match codec {
+            VideoCodec::H264_8Bit => self.h264_8bit,
+            VideoCodec::Hevc8BitMain => self.hevc_8bit_main,
+            VideoCodec::Hevc10BitMain10 => self.hevc_10bit_main10,
+            VideoCodec::Hevc8Bit444 => self.hevc_8bit_444,
+            VideoCodec::Hevc10Bit444 => self.hevc_10bit_444,
+        }
+    }
+
+    /// 计算某档编码与色彩空间在本端实际通过探测的安全帧率上限（RD-036）。
+    pub fn effective_tier_fps(&self, codec: VideoCodec, color_space: VideoColorSpace) -> u32 {
+        let mut limit = self.max_fps;
+        if codec.is_444() && self.max_fps_444 > 0 {
+            limit = limit.min(self.max_fps_444);
+        }
+        if (color_space == VideoColorSpace::Hdr10PqBt2020 || codec.is_10bit())
+            && self.max_fps_hdr10 > 0
+        {
+            limit = limit.min(self.max_fps_hdr10);
+        }
+        limit
     }
 }
 
@@ -164,15 +224,21 @@ pub fn pick_best_display_mode(
     })
 }
 
-/// Parsec / UU 远程风格会话流媒体偏好（实时可调，零重连生效）。
+/// Parsec / UU 远程风格会话流媒体偏好（实时可调，零重连生效；新增字段均带 #[serde(default)]）。
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StreamPreferences {
-    /// 目标帧率上限：30 / 60 / 120（0 表示保持 Host 默认 60）
+    /// 目标帧率上限：30 / 60 / 120 / 144（0 表示保持 Host 默认 60）
     pub max_fps: u32,
-    /// 最大码率上限（Mbps）：0 = 自动 ABR（默认 25 Mbps 上限）；可设为 5 / 10 / 20 / 35 / 50 Mbps
+    /// 最大码率上限（Mbps）：0 = 自动 ABR；手动可选 20 / 50 / 100 / 200 / 500
     pub max_bitrate_mbps: u32,
     /// true = 视频流内渲染远端系统光标（兼容特殊游戏/绘图笔刷）；false = 本地 0ms 硬件光标（默认）
     pub show_remote_cursor: bool,
+    /// 优先 4:4:4 真彩（默认 false 保持 4:2:0；工具栏/设置一键热切）
+    #[serde(default)]
+    pub prefer_444: bool,
+    /// 允许 10-bit HDR10 PQ 透传（默认 false；工具栏/设置一键热切）
+    #[serde(default)]
+    pub prefer_hdr: bool,
 }
 
 impl Default for StreamPreferences {
@@ -181,8 +247,18 @@ impl Default for StreamPreferences {
             max_fps: 60,
             max_bitrate_mbps: 0,
             show_remote_cursor: false,
+            prefer_444: false,
+            prefer_hdr: false,
         }
     }
+}
+
+/// `StreamPreferencesAck` 增量携带的逐目标生效配置与线配置代。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppliedTargetProfile {
+    pub window_epoch: u64,
+    pub codec_config_gen: u32,
+    pub profile: NegotiatedVideoProfile,
 }
 
 /// 控制流与输入流消息信封（后续可无缝替换为 Protobuf 编解码，保留完全一致的定界层）。
@@ -305,16 +381,30 @@ pub enum ControlMsg {
         info: DisplayModesInfo,
         reason: Option<String>,
     },
-    /// 实时应用帧率上限、最大码率上限与光标烘焙模式（对标 Parsec / UU 远程）。
+    /// 实时应用帧率上限、最大码率上限、HDR/4:4:4 与光标烘焙模式（对标 Parsec / UU 远程）。
     SetStreamPreferences(StreamPreferences),
     StreamPreferencesAck {
         accepted: bool,
         applied: StreamPreferences,
+        #[serde(default)]
+        targets: Vec<AppliedTargetProfile>,
     },
-    /// 控制端请求受控限频 IDR 关键帧（如新订阅、设备丢失重建或参考链恢复）。
+    /// 控制端请求受控限频 IDR 关键帧（或按 VIEW 权限上报当前代连续异步硬解失败以触发排除降级）。
     RequestKeyFrame {
         window_epoch: u64,
         due_to_congestion: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failed_codec_config_gen: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failed_codec: Option<VideoCodec>,
+    },
+    /// Host 自主色彩变化异步推送（严格按连接门控 peer_minor >= 2 + VIEW + 活跃 window_epoch，严禁全局广播）。
+    VideoColorState {
+        window_epoch: u64,
+        codec_config_gen: u32,
+        color_space: VideoColorSpace,
+        max_luminance_nits: u16,
+        sdr_white_nits: u16,
     },
     /// Host 可靠下行同步光标形状/热点/显隐（主控单窗口直接设置本地 0ms OS 硬件光标）。
     CursorShape(CursorShapeUpdate),
@@ -335,6 +425,30 @@ pub enum ControlMsg {
     VideoBenchAck {
         accepted: bool,
         total_segments_planned: u32,
+    },
+    /// Host 发送侧真实路径质量回传（peer_minor >= 3，供控制端识别“低延迟低带宽”与真实 BBR 瓶颈）。
+    HostPathFeedback {
+        is_relay: bool,
+        bbr_bandwidth_bps: Option<u64>,
+        tx_bps: u64,
+        abr_target_bps: u32,
+        rtt_ms: f32,
+        min_rtt_ms: f32,
+        loss_pct: f32,
+        /// `true` 表示当前为静止桌面低负载发送（避免把空闲状态误判为窄带宽）。
+        #[serde(default)]
+        app_limited: bool,
+    },
+    /// 控制端主动发起单通道受控下行突发测速（peer_minor >= 3，低优先级 `StreamKind::BandwidthProbe`）。
+    BandwidthProbeRequest {
+        probe_id: u64,
+        target_bytes: u32,
+        duration_ms: u16,
+    },
+    BandwidthProbeAck {
+        probe_id: u64,
+        accepted: bool,
+        planned_bytes: u32,
     },
     Error {
         message: String,

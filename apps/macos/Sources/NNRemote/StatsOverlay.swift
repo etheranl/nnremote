@@ -74,81 +74,6 @@ func formatByteSize(_ bytes: UInt64) -> String {
     return "\(bytes) B"
 }
 
-/// 高频零阻塞媒体帧率/解码耗时统计器（在解码线程以纳秒开销累加，定时采样推送给看板 UI）。
-final class StreamMetricsTracker: @unchecked Sendable {
-    private let lock = NSLock()
-    private var rxFramesInWindow: Int = 0
-    private var rxBytesInWindow: UInt64 = 0
-    private var decodedFramesInWindow: Int = 0
-    private var ewmaDecodeMs: Double = 0
-    private var lastCodec: NNVideoCodec = .h264_8Bit
-    private var lastWidth: UInt16 = 0
-    private var lastHeight: UInt16 = 0
-    private var windowStartNs: UInt64 = DispatchTime.now().uptimeNanoseconds
-
-    private var lastFps: Double = 0
-    private var lastVideoBps: UInt64 = 0
-
-    func recordIncomingFrame(bytes: Int, codec: NNVideoCodec, width: UInt16, height: UInt16) {
-        lock.lock()
-        rxFramesInWindow += 1
-        rxBytesInWindow &+= UInt64(max(0, bytes))
-        lastCodec = codec
-        if width > 0 { lastWidth = width }
-        if height > 0 { lastHeight = height }
-        lock.unlock()
-    }
-
-    func recordDecodedFrame(decodeMs: Double) {
-        lock.lock()
-        decodedFramesInWindow += 1
-        if ewmaDecodeMs == 0 {
-            ewmaDecodeMs = decodeMs
-        } else {
-            ewmaDecodeMs = ewmaDecodeMs * 0.8 + decodeMs * 0.2
-        }
-        lock.unlock()
-    }
-
-    struct Sample {
-        let fps: Double
-        let decodeMs: Double
-        let videoBps: UInt64
-        let codecName: String
-        let width: UInt16
-        let height: UInt16
-    }
-
-    func sample() -> Sample {
-        let nowNs = DispatchTime.now().uptimeNanoseconds
-        lock.lock()
-        let dt = Double(nowNs &- windowStartNs) / 1_000_000_000.0
-        if dt >= 0.45 {
-            lastFps = Double(decodedFramesInWindow) / dt
-            lastVideoBps = UInt64(Double(rxBytesInWindow) * 8.0 / dt)
-            decodedFramesInWindow = 0
-            rxFramesInWindow = 0
-            rxBytesInWindow = 0
-            windowStartNs = nowNs
-        }
-        let codecName: String = switch lastCodec {
-        case .h264_8Bit: "H.264"
-        case .hevc8BitMain: "HEVC"
-        case .hevc10BitMain10: "HEVC 10b"
-        }
-        let s = Sample(
-            fps: lastFps,
-            decodeMs: ewmaDecodeMs,
-            videoBps: lastVideoBps,
-            codecName: codecName,
-            width: lastWidth,
-            height: lastHeight
-        )
-        lock.unlock()
-        return s
-    }
-}
-
 /// 单个远端窗口的实时性能看板可观察状态。
 @MainActor
 final class RemoteWindowStatsModel: ObservableObject {
@@ -163,14 +88,21 @@ final class RemoteWindowStatsModel: ObservableObject {
     @Published var upBps: UInt64 = 0
     @Published var lossPct: Float = 0
     @Published var bbrBandwidthBps: UInt64?
-    @Published var fps: Double = 0
+    @Published var receivedFps: Double = 0
+    @Published var decodedFps: Double = 0
+    @Published var presentedFps: Double?
+    @Published var p95Ms: Double?
+    @Published var stalls: Int = 0
+    @Published var playback: NNPlaybackState = .waiting
+    @Published var selectedFps: UInt32 = 60
+    @Published var videoStatus: NNVideoStatus?
     @Published var decodeMs: Double = 0
     @Published var codecName: String = "H.264"
     @Published var width: UInt16 = 0
     @Published var height: UInt16 = 0
     @Published var throughputHistory: [Double] = Array(repeating: 0.0, count: 16)
 
-    func update(telemetry: NNSessionTelemetry?, media: StreamMetricsTracker.Sample) {
+    func update(telemetry: NNSessionTelemetry?, media: VideoTimeline.Sample) {
         if let t = telemetry {
             isRelay = t.is_relay
             remoteAddr = t.remote_addr
@@ -182,7 +114,12 @@ final class RemoteWindowStatsModel: ObservableObject {
         } else {
             downBps = media.videoBps
         }
-        fps = media.fps
+        receivedFps = media.receivedFps
+        decodedFps = media.decodedFps
+        presentedFps = media.presentedFps
+        p95Ms = media.p95Ms
+        stalls = media.stalls
+        playback = media.state
         decodeMs = media.decodeMs
         codecName = media.codecName
         width = media.width
@@ -191,6 +128,10 @@ final class RemoteWindowStatsModel: ObservableObject {
         let mbps = Double(downBps) / 1_000_000.0
         throughputHistory.removeFirst()
         throughputHistory.append(mbps)
+    }
+
+    var transportKind: NNConnectionTransportKind {
+        NNConnectionTransportKind.classify(isRelay: isRelay, remoteAddr: remoteAddr)
     }
 
     var healthColor: Color {
@@ -246,13 +187,32 @@ struct ParsecStatsOverlayView: View {
         .animation(.easeOut(duration: 0.18), value: stats.position)
     }
 
+    private var playbackLabel: String {
+        switch stats.playback {
+        case .waiting: return i18n.t("hud.waiting")
+        case .recovering: return i18n.t("hud.recovering")
+        case .resubscribe: return i18n.t("hud.resubscribe")
+        case .decodingError: return i18n.t("hud.decode_error")
+        case .noNewFrame: return i18n.t("hud.no_new")
+        case .disconnected: return i18n.t("hud.disconnected")
+        case .playing:
+            if let fps = stats.presentedFps {
+                if stats.decodedFps >= fps * 1.35 && (stats.decodedFps - fps) >= 10 {
+                    return String(format: "%.0f/%.0f fps", fps, stats.decodedFps)
+                }
+                return String(format: "%.0f fps", fps)
+            }
+            return i18n.t("hud.decoded") + String(format: " %.0f fps", stats.decodedFps)
+        }
+    }
+
     private var compactPill: some View {
         HStack(spacing: 8) {
             HStack(spacing: 5) {
                 Circle()
                     .fill(stats.healthColor)
                     .frame(width: 7, height: 7)
-                Text(stats.isRelay ? "Relay" : "P2P")
+                Text(stats.transportKind.shortLabel)
                     .font(.system(size: 11, weight: .semibold))
                 Text(String(format: "%.1fms", stats.rttMs))
                     .font(.system(size: 11, weight: .medium, design: .monospaced))
@@ -261,7 +221,7 @@ struct ParsecStatsOverlayView: View {
 
             pillSep
 
-            Text(String(format: "%.0f fps", stats.fps))
+            Text(playbackLabel)
                 .font(.system(size: 11, weight: .semibold, design: .monospaced))
                 .foregroundStyle(.white)
 
@@ -270,27 +230,6 @@ struct ParsecStatsOverlayView: View {
             Text("↓ \(formatBitrateBps(stats.downBps))")
                 .font(.system(size: 11, weight: .semibold, design: .monospaced))
                 .foregroundStyle(Color(red: 0.45, green: 0.86, blue: 1.0))
-
-            if stats.width > 0 && stats.height > 0 {
-                pillSep
-                Text("\(stats.codecName) \(stats.width)×\(stats.height)")
-                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                    .foregroundStyle(.white.opacity(0.84))
-            }
-
-            if stats.decodeMs > 0.01 {
-                pillSep
-                Text(String(format: "D %.1fms", stats.decodeMs))
-                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                    .foregroundStyle(.white.opacity(0.78))
-            }
-
-            if stats.lossPct >= 0.1 {
-                pillSep
-                Text(String(format: "%@ %.1f%%", i18n.t("hud.loss"), stats.lossPct))
-                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(.orange)
-            }
 
             Button(action: onCycleMode) {
                 Image(systemName: "chevron.down.circle.fill")
@@ -320,13 +259,13 @@ struct ParsecStatsOverlayView: View {
                 Circle()
                     .fill(stats.healthColor)
                     .frame(width: 7.5, height: 7.5)
-                Text(stats.isRelay ? "Relay" : "P2P Direct")
+                Text(i18n.transportName(stats.transportKind))
                     .font(.system(size: 11.5, weight: .semibold))
                 Text(String(format: "%.1f ms", stats.rttMs))
                     .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
                     .foregroundStyle(stats.healthColor)
                 if !stats.remoteAddr.isEmpty {
-                    Text(stats.remoteAddr)
+                    Text(NNConnectionTransportKind.cleanRemoteAddr(stats.remoteAddr))
                         .font(.system(size: 10, design: .monospaced))
                         .foregroundStyle(.white.opacity(0.60))
                         .lineLimit(1)
@@ -350,9 +289,31 @@ struct ParsecStatsOverlayView: View {
             HStack(spacing: 14) {
                 metricCell(label: i18n.t("hud.down"), value: formatBitrateBps(stats.downBps), tint: Color(red: 0.45, green: 0.86, blue: 1.0))
                 metricCell(label: i18n.t("hud.up"), value: formatBitrateBps(stats.upBps), tint: .white.opacity(0.9))
-                metricCell(label: "FPS", value: String(format: "%.0f", stats.fps), tint: .green)
                 metricCell(label: i18n.t("hud.decode"), value: String(format: "%.1fms", stats.decodeMs), tint: .white.opacity(0.9))
                 metricCell(label: i18n.t("hud.loss"), value: String(format: "%.1f%%", stats.lossPct), tint: stats.lossPct >= 1.0 ? .orange : .white.opacity(0.85))
+            }
+
+            HStack(spacing: 14) {
+                metricCell(label: i18n.t("hud.arrived"), value: String(format: "%.0f", stats.receivedFps), tint: .white)
+                metricCell(label: i18n.t("hud.decoded"), value: String(format: "%.0f", stats.decodedFps), tint: .white)
+                metricCell(label: i18n.t("hud.shown"), value: stats.presentedFps.map { String(format: "%.0f", $0) } ?? "—", tint: .green)
+                metricCell(label: "P95", value: stats.p95Ms.map { String(format: "%.1f ms", $0) } ?? "—", tint: .white)
+                metricCell(label: ">100 ms", value: String(stats.stalls), tint: .white)
+            }
+            HStack(spacing: 14) {
+                metricCell(label: i18n.t("hud.target"), value: "\(stats.selectedFps) fps", tint: .white)
+                let applied = stats.videoStatus?.effectiveFps
+                metricCell(label: i18n.t("hud.applied"),
+                           value: applied.map { "\($0) fps" } ?? i18n.t("hud.unknown"), tint: .white)
+                if stats.videoStatus?.lastAccepted == false {
+                    Text(i18n.t("hud.rejected")).foregroundStyle(.orange)
+                } else if let applied, applied < stats.selectedFps {
+                    Text(i18n.t("hud.limited")).foregroundStyle(.orange)
+                }
+            }
+            .font(.system(size: 10, weight: .medium))
+            if stats.playback != .playing {
+                Text(playbackLabel).font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
             }
 
             HStack(alignment: .bottom, spacing: 10) {

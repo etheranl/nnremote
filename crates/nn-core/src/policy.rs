@@ -1,18 +1,24 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
-use iroh::{EndpointAddr, RelayUrl, TransportAddr};
+use iroh::{EndpointAddr, EndpointId, RelayUrl, TransportAddr};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{NnError, Result};
 
-/// 四档网络策略（外加仅用于本地自动化自测的 `LoopbackOnly`）。
+/// 六档用户网络策略（外加仅用于本地自动化自测的 `LoopbackOnly`）。
 /// 硬约束：对端候选地址或配对票据绝不可放宽本地策略。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NetworkPolicy {
-    /// 自动公网打洞（普通用户开箱即用推荐）：
-    /// 优先局域网 / IPv6 / Tailscale / UDP P2P 打洞直连，借助 Iroh 公共中继与加密地址发现
-    /// 完成跨 NAT 敲门握手与严苛对称 NAT 兜底，全程保持 Ed25519 + TLS 1.3 端到端加密。
+    /// 自动（按实测速度智能优选最快路径 · 默认推荐）：
+    /// 同时探测局域网直连（含免外网本地发现）、Tailscale 直连、IPv6 与公网 UDP P2P 打洞直连，
+    /// 由 Iroh RTT 路径选择器自动锁定延迟最低的直连链路，严苛对称 NAT/受限网络自动加密中继兜底。
+    Auto,
+    /// 公网 P2P 打洞（跨网直连 + 中继兜底）：
+    /// 跳过局域网私网段与 Tailscale 地址，仅走公网 IPv4/IPv6 P2P 打洞（UPnP/NAT-PMP + Pkarr/DNS）
+    /// 与加密中继兜底，便于独立测试公网打洞或绕开异常内网/VPN。
     PublicP2P,
+    /// 仅局域网（RFC1918 私网段 + 非 Tailscale IPv6 ULA），启用本地局域网发现，禁用 Tailscale/公网/中继。
+    LanOnly,
     /// 仅系统 Tailscale（`100.64.0.0/10` + `fd7a:115c:a1e0::/48`），禁用 LAN/公网/Relay。
     TailnetOnly,
     /// 局域网私网段 + 系统 Tailscale，禁用一切公网探测、目录与 Relay。
@@ -26,7 +32,9 @@ pub enum NetworkPolicy {
 impl NetworkPolicy {
     pub fn name(&self) -> &'static str {
         match self {
+            Self::Auto => "auto",
             Self::PublicP2P => "public-p2p",
+            Self::LanOnly => "lan-only",
             Self::TailnetOnly => "tailnet-only",
             Self::LanAndTailnet => "lan-and-tailnet",
             Self::AllowSelfHostedWan { .. } => "allow-self-hosted-wan",
@@ -34,20 +42,25 @@ impl NetworkPolicy {
         }
     }
 
-    /// 校验目标 IP 是否满足当前策略（严禁在 `TailnetOnly` 下放行普通 RFC1918 私网段）。
+    /// 校验目标 IP 是否满足当前策略（严禁在受限策略下越界放行）。
     pub fn is_ip_allowed(&self, ip: IpAddr) -> bool {
         match self {
-            Self::TailnetOnly => is_tailscale_ip(ip),
-            Self::LanAndTailnet => is_tailscale_ip(ip) || is_lan_private_ip(ip),
-            Self::PublicP2P | Self::AllowSelfHostedWan { .. } => {
+            Self::Auto | Self::AllowSelfHostedWan { .. } => {
                 !ip.is_unspecified() && !ip.is_multicast()
             }
+            Self::PublicP2P => match ip {
+                IpAddr::V4(v4) => is_public_ipv4(v4),
+                IpAddr::V6(v6) => is_public_ipv6(v6),
+            },
+            Self::LanOnly => is_lan_private_ip(ip),
+            Self::TailnetOnly => is_tailscale_ip(ip),
+            Self::LanAndTailnet => is_tailscale_ip(ip) || is_lan_private_ip(ip),
             Self::LoopbackOnly => ip.is_loopback(),
         }
     }
 
     pub fn allow_relays(&self) -> bool {
-        matches!(self, Self::PublicP2P)
+        matches!(self, Self::Auto | Self::PublicP2P)
             || matches!(self, Self::AllowSelfHostedWan { relay_urls } if !relay_urls.is_empty())
     }
 
@@ -77,7 +90,7 @@ impl NetworkPolicy {
                     filtered = filtered.with_ip_addr(*sock);
                     count += 1;
                 }
-                TransportAddr::Relay(url) if matches!(self, Self::PublicP2P) => {
+                TransportAddr::Relay(url) if matches!(self, Self::Auto | Self::PublicP2P) => {
                     filtered = filtered.with_relay_url(url.clone());
                     count += 1;
                 }
@@ -89,8 +102,8 @@ impl NetworkPolicy {
             }
         }
 
-        // PublicP2P 启用了 Pkarr / DNS 地址发现，即使未缓存候选地址也可凭 EndpointId 动态寻址。
-        if count == 0 && !matches!(self, Self::PublicP2P) {
+        // Auto / PublicP2P 启用了 Pkarr / DNS 地址发现，即使未缓存候选地址也可凭 EndpointId 动态寻址。
+        if count == 0 && !matches!(self, Self::Auto | Self::PublicP2P) {
             return Err(NnError::PolicyDenied(format!(
                 "按策略 {} 过滤后无合法目标地址（原始候选数: {}）",
                 self.name(),
@@ -149,6 +162,17 @@ pub fn discover_bind_targets(policy: &NetworkPolicy) -> Result<Vec<LocalBindTarg
         };
 
         match policy {
+            NetworkPolicy::LanOnly => {
+                if class == InterfaceClass::LanPrivate {
+                    targets.push(LocalBindTarget {
+                        interface_name: iface.name,
+                        ip,
+                        prefix_len: raw_prefix.max(1),
+                        class,
+                        is_default_route: false,
+                    });
+                }
+            }
             NetworkPolicy::TailnetOnly => {
                 if class == InterfaceClass::Tailnet {
                     let prefix = match ip {
@@ -183,7 +207,9 @@ pub fn discover_bind_targets(policy: &NetworkPolicy) -> Result<Vec<LocalBindTarg
                     });
                 }
             }
-            NetworkPolicy::PublicP2P | NetworkPolicy::AllowSelfHostedWan { .. } => {
+            NetworkPolicy::Auto
+            | NetworkPolicy::PublicP2P
+            | NetworkPolicy::AllowSelfHostedWan { .. } => {
                 if class != InterfaceClass::Loopback {
                     targets.push(LocalBindTarget {
                         interface_name: iface.name,
@@ -198,6 +224,12 @@ pub fn discover_bind_targets(policy: &NetworkPolicy) -> Result<Vec<LocalBindTarg
         }
     }
 
+    if matches!(policy, NetworkPolicy::LanOnly) && targets.is_empty() {
+        return Err(NnError::PolicyDenied(
+            "策略为 lan-only，但本机未检测到任何局域网私网网卡（RFC1918 或 ULA），已按 Fail-Closed 拒绝启动"
+                .into(),
+        ));
+    }
     if matches!(policy, NetworkPolicy::TailnetOnly) && targets.is_empty() {
         return Err(NnError::PolicyDenied(
             "策略为 tailnet-only，但本机未检测到系统 Tailscale 网卡（100.64.0.0/10 或 fd7a:115c:a1e0::/48），已按 Fail-Closed 拒绝启动"
@@ -333,6 +365,18 @@ pub fn compact_ticket_addrs(addrs: &[SocketAddr]) -> Vec<SocketAddr> {
     }
 }
 
+/// 根据设备 `EndpointId` 派生确定的默认被控端 UDP 端口（落在 IANA 动态私有段 `49152..59152`）。
+/// 当用户将端口保持为「自动（0）」时，被控端优先尝试绑定该稳定端口，端口冲突时自动回退至随机端口 `0`，
+/// 从而确保在 `仅局域网 / Tailscale` 无公网模式下重启被控端后免票据重连依然直达。
+pub fn stable_auto_host_port(id: &EndpointId) -> u16 {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"nnremote-host-udp-port-v1");
+    hasher.update(id.as_bytes());
+    let digest = hasher.finalize();
+    let raw = u16::from_be_bytes([digest.as_bytes()[0], digest.as_bytes()[1]]);
+    49152 + (raw % 10000)
+}
+
 /// 辅助：检查任意 IPv4 是否为公网不可在受限模式下拨号的地址。
 pub fn is_public_ipv4(v4: Ipv4Addr) -> bool {
     !v4.is_private()
@@ -397,27 +441,51 @@ mod tests {
     }
 
     #[test]
-    fn public_p2p_allows_holepunch_relays_and_dynamic_id_lookup() {
+    fn auto_allows_all_paths_while_public_p2p_and_lan_only_enforce_boundaries() {
+        // 1. Auto 允许局域网、Tailscale、公网与公共中继并支持无缓存动态发现
+        let auto = NetworkPolicy::Auto;
+        assert_eq!(auto.name(), "auto");
+        assert!(auto.allow_relays());
+        assert!(auto.is_ip_allowed("192.168.1.10".parse().unwrap()));
+        assert!(auto.is_ip_allowed("100.80.1.2".parse().unwrap()));
+        assert!(auto.is_ip_allowed("8.8.8.8".parse().unwrap()));
+
+        let id = DeviceIdentity::generate().endpoint_id();
+        let full = EndpointAddr::new(id)
+            .with_ip_addr("192.168.1.10:5000".parse().unwrap())
+            .with_ip_addr("100.80.1.2:5000".parse().unwrap())
+            .with_ip_addr("8.8.8.8:4433".parse().unwrap())
+            .with_relay_url("https://aps1-1.relay.n0.iroh.link.".parse().unwrap());
+        let auto_filtered = auto.filter_endpoint_addr(&full).unwrap();
+        assert_eq!(auto_filtered.ip_addrs().count(), 3);
+        assert_eq!(auto_filtered.relay_urls().count(), 1);
+        assert_eq!(auto.filter_endpoint_addr(&EndpointAddr::new(id)).unwrap().id, id);
+
+        // 2. PublicP2P 仅走公网 IPv4/IPv6 打洞 + 公共中继，跳过 LAN 与 Tailscale
         let p = NetworkPolicy::PublicP2P;
         assert_eq!(p.name(), "public-p2p");
         assert!(p.allow_relays());
-        assert!(p.is_ip_allowed("192.168.1.10".parse().unwrap()));
-        assert!(p.is_ip_allowed("100.80.1.2".parse().unwrap()));
+        assert!(!p.is_ip_allowed("192.168.1.10".parse().unwrap()));
+        assert!(!p.is_ip_allowed("100.80.1.2".parse().unwrap()));
         assert!(p.is_ip_allowed("8.8.8.8".parse().unwrap()));
+        assert!(p.is_ip_allowed("2606:4700:4700::1111".parse().unwrap()));
+        let pub_filtered = p.filter_endpoint_addr(&full).unwrap();
+        assert_eq!(pub_filtered.ip_addrs().count(), 1);
+        assert_eq!(pub_filtered.relay_urls().count(), 1);
+        assert_eq!(p.filter_endpoint_addr(&EndpointAddr::new(id)).unwrap().id, id);
 
-        let id = DeviceIdentity::generate().endpoint_id();
-        // 携带公网地址与公共中继时全数保留
-        let full = EndpointAddr::new(id)
-            .with_ip_addr("8.8.8.8:4433".parse().unwrap())
-            .with_relay_url("https://aps1-1.relay.n0.iroh.link.".parse().unwrap());
-        let filtered = p.filter_endpoint_addr(&full).unwrap();
-        assert_eq!(filtered.ip_addrs().count(), 1);
-        assert_eq!(filtered.relay_urls().count(), 1);
-
-        // 即使本地未缓存任何地址，也允许凭 EndpointId 走 Pkarr/DNS 动态发现
-        let id_only = EndpointAddr::new(id);
-        let dyn_filtered = p.filter_endpoint_addr(&id_only).unwrap();
-        assert_eq!(dyn_filtered.id, id);
+        // 3. LanOnly 仅允许局域网私网段，严格拒绝 Tailscale、公网与中继
+        let lan = NetworkPolicy::LanOnly;
+        assert_eq!(lan.name(), "lan-only");
+        assert!(!lan.allow_relays());
+        assert!(lan.is_ip_allowed("192.168.1.10".parse().unwrap()));
+        assert!(!lan.is_ip_allowed("100.80.1.2".parse().unwrap()));
+        assert!(!lan.is_ip_allowed("8.8.8.8".parse().unwrap()));
+        let lan_filtered = lan.filter_endpoint_addr(&full).unwrap();
+        assert_eq!(lan_filtered.ip_addrs().count(), 1);
+        assert_eq!(lan_filtered.relay_urls().count(), 0);
+        let ts_only_target = EndpointAddr::new(id).with_ip_addr("100.80.1.2:5000".parse().unwrap());
+        assert!(matches!(lan.filter_endpoint_addr(&ts_only_target), Err(NnError::PolicyDenied(_))));
     }
 
     #[test]
@@ -439,5 +507,17 @@ mod tests {
         assert_eq!(slim[1], "192.168.1.50:5000".parse().unwrap());
         assert_eq!(slim[2], "203.0.113.5:5000".parse().unwrap());
         assert_eq!(slim[3], "[240e:1234::1]:5000".parse().unwrap());
+    }
+
+    #[test]
+    fn stable_auto_host_port_is_deterministic_and_in_ephemeral_range() {
+        let id_a = DeviceIdentity::generate().endpoint_id();
+        let id_b = DeviceIdentity::generate().endpoint_id();
+        let p1 = stable_auto_host_port(&id_a);
+        let p2 = stable_auto_host_port(&id_a);
+        let p3 = stable_auto_host_port(&id_b);
+        assert_eq!(p1, p2);
+        assert!((49152..59152).contains(&p1));
+        assert!((49152..59152).contains(&p3));
     }
 }

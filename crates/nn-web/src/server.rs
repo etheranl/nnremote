@@ -14,12 +14,12 @@ use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use iroh::EndpointAddr;
-use nn_core::media::{read_video_frame, read_video_segment_header, EncodedAccessUnit, VideoReceiverHub};
+use nn_core::media::EncodedAccessUnit;
 use nn_core::proto::{read_control_msg, read_stream_kind, ControlMsg, StreamKind};
 use nn_core::{
-    run_fec_datagram_receiver, ControllerSession, DeviceIdentity, DisplayModesInfo,
-    DisplayScaleInfo, KnownHostRecord, NetworkPolicy, NnEndpoint, PairingTicket, PermissionMask,
-    StreamPreferences, TrustStore, WindowNode,
+    ControllerSession, DeviceIdentity, DisplayModesInfo, DisplayScaleInfo, KnownHostRecord,
+    NetworkPolicy, NnEndpoint, PairingTicket, PermissionMask, StreamPreferences, TrustStore,
+    WindowNode,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, Mutex};
@@ -104,7 +104,9 @@ struct ErrorBody {
 
 fn parse_policy(name: &str, relay_url: Option<String>) -> NetworkPolicy {
     match name {
+        "auto" => NetworkPolicy::Auto,
         "public-p2p" => NetworkPolicy::PublicP2P,
+        "lan-only" => NetworkPolicy::LanOnly,
         "tailnet-only" => NetworkPolicy::TailnetOnly,
         "loopback" => NetworkPolicy::LoopbackOnly,
         "wan" => {
@@ -274,6 +276,7 @@ async fn api_connect(
             max_fps,
             max_bitrate_mbps: req.max_bitrate_mbps.unwrap_or(0),
             show_remote_cursor: req.show_remote_cursor.unwrap_or(false),
+            ..Default::default()
         })
         .await;
     let mut display_modes = session.get_display_modes(0).await.unwrap_or_default();
@@ -309,31 +312,24 @@ async fn api_connect(
 
     let rx_vtx = video_tx.clone();
     let rx_ptx = push_tx.clone();
+    let rx_session = Arc::downgrade(&session_arc);
+    let receiver = session_arc.lock().await.video_receiver(move |au| {
+        let _ = rx_vtx.send(Arc::new(au.clone()));
+        true
+    });
     let rx_task = tokio::spawn(async move {
-        let hub = Arc::new(Mutex::new(VideoReceiverHub::default()));
         let conn_uni = conn.clone();
-        let hub_uni = Arc::clone(&hub);
-        let vtx_uni = rx_vtx.clone();
+        let hub_uni = receiver.clone();
         let uni_loop = async move {
             while let Ok(mut uni) = conn_uni.accept_uni().await {
-                let h = Arc::clone(&hub_uni);
-                let vtx = vtx_uni.clone();
+                let h = hub_uni.clone();
                 let ptx = rx_ptx.clone();
                 tokio::spawn(async move {
                     let Ok(kind) = read_stream_kind(&mut uni).await else {
                         return;
                     };
                     match kind {
-                        StreamKind::VideoSegment => {
-                            let Ok(seg_hdr) = read_video_segment_header(&mut uni).await else {
-                                return;
-                            };
-                            while let Ok(Some(au)) = read_video_frame(&mut uni, &seg_hdr).await {
-                                if h.lock().await.accept_for_decode(&au) {
-                                    let _ = vtx.send(Arc::new(au));
-                                }
-                            }
-                        }
+                        StreamKind::VideoSegment => h.receive_stream(&mut uni).await,
                         StreamKind::Control => {
                             while let Ok(msg) = read_control_msg(&mut uni).await {
                                 match msg {
@@ -359,9 +355,7 @@ async fn api_connect(
             }
         };
 
-        let fec_loop = run_fec_datagram_receiver(conn, hub, move |au| {
-            let _ = rx_vtx.send(Arc::new(au));
-        });
+        let fec_loop = receiver.run(conn, rx_session);
 
         tokio::select! {
             _ = uni_loop => {}

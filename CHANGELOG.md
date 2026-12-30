@@ -4,6 +4,33 @@ All notable changes to **NNRemote** are documented in this file.
 
 This project follows [Semantic Versioning](https://semver.org/).
 
+## [v0.2.0] - 2026-12-31
+
+**High-spec 4K 144Hz / 500 Mbps / 4:4:4 True Color / HDR10** streaming, deterministic frame pacing, **Auto multi-channel routing with active bandwidth probing**, and **elevated Windows host controls**.
+
+### High-Spec Video & Frame Pacing
+
+- **4K 144Hz & up to 500 Mbps**: End-to-end protocol (`PROTOCOL_MINOR = 2`) and hardware pipeline support for up to 144 fps and 500 Mbps on direct connections, with automatic fallback for older peers.
+- **4:4:4 True Color & HDR10 (10-bit PQ)**:
+  - **Windows Host**: Added native **Intel oneVPL** and **NVIDIA NVENC** hardware encoders alongside Media Foundation, plus a D3D11 HLSL compute shader for zero-copy HDR10 PQ (`P010`) and `4:4:4` (`AYUV` / `Y410`) conversion and per-display HDR metadata queries.
+  - **macOS Client & Host**: Added hardware `HEVC Main10` / `HEVC 4:4:4` VideoToolbox encode/decode probes, `MetalVideoView` EDR / BT.2020 PQ rendering, and per-window color-space synchronization.
+- **Deterministic Frame Pacing & Zero-Stall Recovery**: Replaced heuristic frame dropping with a rational frame-pacing clock, two-phase IDR startup draining, atomic multi-window hot-switch rollback, closed-GOP receive timeline isolation, and compact HUD `presented/decoded fps` indicators when local display refresh caps presentation.
+
+### Smart Multi-Channel Networking & Active Speed Probe
+
+- **Auto Mode & 6 Orthogonal Network Policies**: Default `Auto` mode automatically picks the fastest healthy path across LAN (with offline local discovery), Tailscale, IPv6, and public UDP P2P hole-punching (with relay fallback), alongside strict Fail-Closed `LAN Only`, `Tailscale Only`, `LAN + Tailscale`, `Public P2P`, and `Self-Hosted Relay` modes.
+- **Low-Latency / Narrow-Bandwidth Trap Detection (`PROTOCOL_MINOR = 3`)**:
+  - Hosts periodically push real sender-side QUIC BBRv3 bandwidth and queue-delay telemetry (`HostPathFeedback`) with idle `app_limited` gating so static desktops never trigger false alerts.
+  - Added sequential isolated **Multi-Channel Active Bandwidth Probe** (`StreamKind::BandwidthProbe`) with RTT warmup and steady-state throughput measurement across LAN, Tailscale, and Public P2P.
+  - Added policy-enforced `PolicyPathSelector` so `PublicP2P` strictly isolates public hole-punched paths from LAN/Tailscale and removes artificial IPv6 RTT bias.
+- **Unified Native macOS Channel Panel**: Added one-click **Probe Channels**, real-time speed/latency/measured-vs-cap bandwidth breakdown, loaded bufferbloat (`+ms`) indicators, amber low-bandwidth trap badges, and Make-Before-Break hot-switching across the toolbar, main window, and Settings.
+
+### Desktop Polish & Windows Service
+
+- **macOS Toolbar & UI**: Refined native macOS control styling and high-contrast toggle indicators for HDR, 4:4:4, resolution, scaling, and connection channel popovers.
+- **Windows Flicker-Free UI & Elevated Service**: Eliminated Win32 UI flicker with double buffering, added `--install-service` / `--launch-service` elevated host support for controlling UAC/admin windows, and added automatic inbound Windows Firewall rules in the NSIS installer.
+- **Unified Brand Wordmark**: Updated all desktop, mobile, and web surfaces to the V1 Conduit Ligature wordmark.
+
 ## [v0.1.1] - 2026-12-27
 
 **Windows** now follows the macOS layout. Download the [x64 installer](https://github.com/etheranl/nnremote/releases/download/v0.1.1/NNRemote-v0.1.1-windows-x64-setup.exe) or [portable EXE](https://github.com/etheranl/nnremote/releases/download/v0.1.1/NNRemote-v0.1.1-windows-x64.exe). Open **Settings → Updates** to check the version and commit.

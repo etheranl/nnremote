@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use iroh::EndpointId;
@@ -20,6 +20,7 @@ pub struct EpochStamp {
 pub struct InputLease {
     pub lease_id: u64,
     pub holder: EndpointId,
+    pub live_session_id: u64,
     pub session_epoch: u64,
     pub expires_at: Instant,
 }
@@ -37,7 +38,9 @@ pub struct SessionAuthority {
     subscribed_windows: HashMap<u64, u64>,
     next_lease_id: u64,
     active_lease: Option<InputLease>,
-    pressed_scancodes: HashSet<u32>,
+    pressed_scancodes: HashMap<u32, u64>,
+    /// 已按下鼠标按键：`button -> (window_epoch, last_norm_x, last_norm_y)`，防热切/断连拖拽粘滞（RD-054）。
+    pressed_mouse_buttons: HashMap<u8, (u64, f32, f32)>,
 }
 
 impl Default for SessionAuthority {
@@ -57,7 +60,8 @@ impl SessionAuthority {
             subscribed_windows,
             next_lease_id: 1,
             active_lease: None,
-            pressed_scancodes: HashSet::new(),
+            pressed_scancodes: HashMap::new(),
+            pressed_mouse_buttons: HashMap::new(),
         }
     }
 
@@ -69,6 +73,49 @@ impl SessionAuthority {
 
     pub fn unregister_subscribed_window(&mut self, window_epoch: u64) {
         self.subscribed_windows.remove(&window_epoch);
+    }
+
+    pub(crate) fn release_window_keys(&mut self, window_epoch: u64) -> Vec<u32> {
+        let mut keys = Vec::new();
+        self.pressed_scancodes.retain(|&key, owner| {
+            if *owner == window_epoch {
+                keys.push(key);
+                false
+            } else {
+                true
+            }
+        });
+        keys.sort_unstable();
+        keys
+    }
+
+    /// 释放并清账指定窗口已按下的所有键盘扫描码与鼠标按键（RD-054：热切进入 switching / 退订 / 撤权前必须调用）。
+    pub(crate) fn release_window_inputs(
+        &mut self,
+        window_epoch: u64,
+    ) -> (Vec<u32>, Vec<(u8, f32, f32)>) {
+        let keys = self.release_window_keys(window_epoch);
+        let mut buttons = Vec::new();
+        self.pressed_mouse_buttons.retain(|&btn, &mut (owner, x, y)| {
+            if owner == window_epoch {
+                buttons.push((btn, x, y));
+                false
+            } else {
+                true
+            }
+        });
+        buttons.sort_by_key(|b| b.0);
+        (keys, buttons)
+    }
+
+    pub(crate) fn release_all_pressed_mouse_buttons(&mut self) -> Vec<(u64, u8, f32, f32)> {
+        let mut out: Vec<(u64, u8, f32, f32)> = self
+            .pressed_mouse_buttons
+            .drain()
+            .map(|(btn, (win, x, y))| (win, btn, x, y))
+            .collect();
+        out.sort_by_key(|x| (x.0, x.1));
+        out
     }
 
     pub fn session_epoch(&self) -> u64 {
@@ -99,6 +146,56 @@ impl SessionAuthority {
         ttl: Duration,
         now: Instant,
     ) -> Result<InputLease> {
+        self.acquire_for_session(0, peer, granted_permissions, session_epoch, ttl, now)
+    }
+
+    pub fn holds_lease(&self, live_session_id: u64, now: Instant) -> bool {
+        self.active_lease.as_ref().is_some_and(|lease| {
+            lease.live_session_id == live_session_id
+                && lease.session_epoch == self.current_session_epoch
+                && lease.expires_at > now
+        })
+    }
+
+    pub fn revoke_session(&mut self, live_session_id: u64) -> Vec<u32> {
+        if self
+            .active_lease
+            .as_ref()
+            .is_some_and(|lease| lease.live_session_id == live_session_id)
+        {
+            self.revoke_active_lease()
+        } else {
+            vec![]
+        }
+    }
+
+    pub fn release_expired_preview(&self, now: Instant) -> bool {
+        self.active_lease
+            .as_ref()
+            .is_some_and(|lease| lease.expires_at <= now)
+    }
+
+    pub fn release_expired(&mut self, now: Instant) -> Vec<u32> {
+        if self
+            .active_lease
+            .as_ref()
+            .is_some_and(|lease| lease.expires_at <= now)
+        {
+            self.revoke_active_lease()
+        } else {
+            vec![]
+        }
+    }
+
+    pub fn acquire_for_session(
+        &mut self,
+        live_session_id: u64,
+        peer: EndpointId,
+        granted_permissions: PermissionMask,
+        session_epoch: u64,
+        ttl: Duration,
+        now: Instant,
+    ) -> Result<InputLease> {
         if !granted_permissions.contains(PermissionMask::INPUT) {
             return Err(NnError::Unauthorized("当前会话无 INPUT 权限（仅允许只读观看）".into()));
         }
@@ -110,7 +207,9 @@ impl SessionAuthority {
         }
 
         if let Some(existing) = &self.active_lease {
-            if existing.expires_at > now && existing.holder != peer {
+            if existing.expires_at > now
+                && (existing.holder != peer || existing.live_session_id != live_session_id)
+            {
                 return Err(NnError::LeaseRejected(format!(
                     "桌面输入租约正由其他控制端 {} 持有",
                     existing.holder
@@ -121,6 +220,7 @@ impl SessionAuthority {
         let lease = InputLease {
             lease_id: self.next_lease_id,
             holder: peer,
+            live_session_id,
             session_epoch,
             expires_at: now + ttl,
         };
@@ -172,21 +272,50 @@ impl SessionAuthority {
             return Err(NnError::LeaseRejected("非当前桌面输入租约持有者".into()));
         }
         if lease.expires_at <= now {
-            self.active_lease = None;
             return Err(NnError::LeaseRejected("桌面输入租约已超时失效".into()));
         }
 
         match action {
             InputAction::KeyDown { scancode } => {
-                self.pressed_scancodes.insert(*scancode);
+                self.pressed_scancodes
+                    .insert(*scancode, epochs.window_epoch);
             }
             InputAction::KeyUp { scancode } => {
                 self.pressed_scancodes.remove(scancode);
             }
-            InputAction::MouseMove { norm_x, norm_y }
-            | InputAction::MouseDown { norm_x, norm_y, .. }
-            | InputAction::MouseUp { norm_x, norm_y, .. }
-            | InputAction::MouseClick { norm_x, norm_y, .. }
+            InputAction::MouseMove { norm_x, norm_y } => {
+                if !(*norm_x >= 0.0 && *norm_x <= 1.0 && *norm_y >= 0.0 && *norm_y <= 1.0) {
+                    return Err(NnError::Protocol("鼠标归一化坐标越界".into()));
+                }
+                for (owner, x, y) in self.pressed_mouse_buttons.values_mut() {
+                    if *owner == epochs.window_epoch {
+                        *x = *norm_x;
+                        *y = *norm_y;
+                    }
+                }
+            }
+            InputAction::MouseDown {
+                button,
+                norm_x,
+                norm_y,
+            } => {
+                if !(*norm_x >= 0.0 && *norm_x <= 1.0 && *norm_y >= 0.0 && *norm_y <= 1.0) {
+                    return Err(NnError::Protocol("鼠标归一化坐标越界".into()));
+                }
+                self.pressed_mouse_buttons
+                    .insert(*button, (epochs.window_epoch, *norm_x, *norm_y));
+            }
+            InputAction::MouseUp {
+                button,
+                norm_x,
+                norm_y,
+            } => {
+                if !(*norm_x >= 0.0 && *norm_x <= 1.0 && *norm_y >= 0.0 && *norm_y <= 1.0) {
+                    return Err(NnError::Protocol("鼠标归一化坐标越界".into()));
+                }
+                self.pressed_mouse_buttons.remove(button);
+            }
+            InputAction::MouseClick { norm_x, norm_y, .. }
             | InputAction::Scroll { norm_x, norm_y, .. } => {
                 if !(*norm_x >= 0.0 && *norm_x <= 1.0 && *norm_y >= 0.0 && *norm_y <= 1.0) {
                     return Err(NnError::Protocol("鼠标归一化坐标越界".into()));
@@ -200,7 +329,8 @@ impl SessionAuthority {
     /// 本地用户抢回焦点、断连或撤权时立即撤销输入租约并返回须合成 KeyUp 的全部按键。
     pub fn revoke_active_lease(&mut self) -> Vec<u32> {
         self.active_lease = None;
-        let mut keys: Vec<u32> = self.pressed_scancodes.drain().collect();
+        self.pressed_mouse_buttons.clear();
+        let mut keys: Vec<u32> = self.pressed_scancodes.drain().map(|(key, _)| key).collect();
         keys.sort_unstable();
         keys
     }
@@ -260,5 +390,26 @@ mod tests {
         .unwrap();
         let released = auth.revoke_active_lease();
         assert_eq!(released, vec![0x1D]);
+    }
+
+    #[test]
+    fn reconnecting_an_identical_identity_does_not_inherit_the_old_lease() {
+        let id = DeviceIdentity::generate().endpoint_id();
+        let mut auth = SessionAuthority::new(1, 10, 20);
+        let now = Instant::now();
+        let ttl = Duration::from_secs(1);
+        auth.acquire_for_session(7, id, PermissionMask::FULL_CONTROL, 1, ttl, now)
+            .unwrap();
+        assert!(auth
+            .acquire_for_session(8, id, PermissionMask::FULL_CONTROL, 1, ttl, now)
+            .is_err());
+        assert!(!auth.holds_lease(8, now));
+        assert!(auth.revoke_session(8).is_empty());
+        assert!(auth.holds_lease(7, now));
+        auth.release_expired(now + ttl);
+        auth.acquire_for_session(8, id, PermissionMask::FULL_CONTROL, 1, ttl, now + ttl)
+            .unwrap();
+        auth.revoke_session(7);
+        assert!(auth.holds_lease(8, now + ttl));
     }
 }

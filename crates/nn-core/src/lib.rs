@@ -1,7 +1,10 @@
 //! `nn-core`: nnremote 统一核心库（身份、方向性零信任、三档网络策略、单 Iroh 传输、闭合 GOP 媒体管线、窗口树与剪贴板防泄露）。
 
+pub use nn_video_trace as video_trace;
+
 pub mod abr;
 pub mod audio;
+pub mod channel_probe;
 pub mod clipboard;
 pub mod error;
 pub mod fec;
@@ -10,19 +13,31 @@ pub mod file_transfer;
 pub mod i18n;
 pub mod identity;
 pub mod keymap;
+pub mod lan_discovery;
 pub mod media;
 pub mod policy;
 pub mod proto;
 pub mod session;
 pub mod transport;
 pub mod updater;
+mod video_receive;
+mod video_send;
 pub mod window;
+pub use video_receive::VideoReceiver;
+pub use video_send::{CaptureSpec, VideoPublisher};
 
-pub use abr::{AbrController, AbrDecision, AbrObservation, AbrReason};
+pub use abr::{
+    auto_window_bitrate_cap_bps, AbrController, AbrDecision, AbrObservation, AbrReason,
+    MAX_ABR_BITRATE_BPS,
+};
 pub use audio::{
     decode_ima_adpcm_interleaved, encode_ima_adpcm_interleaved, is_silent_pcm, read_audio_packet,
     write_audio_packet, AudioCodec, AudioPacket, AUDIO_CHANNELS, AUDIO_FRAME_SAMPLES_PER_CH,
     AUDIO_SAMPLE_RATE,
+};
+pub use channel_probe::{
+    probe_channels_for_host, score_channel_for_remote_desktop, ChannelProbeReport,
+    ChannelProbeResult, LOW_BW_TRAP_THRESHOLD_BPS, LOW_LATENCY_THRESHOLD_MS,
 };
 pub use clipboard::{
     ClipboardGuard, ClipboardPayloadAction, ClipboardPrivacyFlags, DEFAULT_CLIPBOARD_INLINE_LIMIT,
@@ -45,24 +60,30 @@ pub use identity::{
     DeviceIdentity, KnownHostRecord, PairingTicket, PermissionMask, TicketRegistry, TrustStore,
 };
 pub use media::{
-    align_coded_dimensions, negotiate_video_profile, EncodedAccessUnit, EnqueueDecision, FrameKind,
-    IdrController, NegotiatedVideoProfile, PreEncodeSlot, SubscriberVideoQueue, VideoCodec,
+    align_coded_dimensions, clamp_sdr_white_nits, negotiate_video_profile,
+    negotiate_video_profile_v2, EncodedAccessUnit, EnqueueDecision, FrameKind, IdrController,
+    NegotiatedVideoProfile, PreEncodeSlot, SubscriberVideoQueue, VideoCodec, VideoColorSpace,
     VideoFrameHeader, VideoReceiverHub, VideoSegmentHeader, WindowDecodeFence,
-    VIDEO_RESET_STALE_SEGMENT,
+    IDR_STARTUP_QUEUE_FRAMES, IDR_WRITE_MIN_DEADLINE, VIDEO_RESET_STALE_SEGMENT,
 };
-pub use policy::{discover_bind_targets, InterfaceClass, LocalBindTarget, NetworkPolicy};
+pub use policy::{
+    discover_bind_targets, stable_auto_host_port, InterfaceClass, LocalBindTarget, NetworkPolicy,
+};
 pub use proto::{
-    pick_best_display_mode, CodecCapabilities, ControlMsg, DisplayMode, DisplayModesInfo,
-    DisplayScaleInfo, FastInputPacket, InputAction, StreamKind, StreamPreferences, ALPN,
+    pick_best_display_mode, AppliedTargetProfile, CodecCapabilities, ControlMsg, DisplayMode,
+    DisplayModesInfo, DisplayScaleInfo, FastInputPacket, InputAction, StreamKind,
+    StreamPreferences, ALPN,
 };
 pub use session::{EpochStamp, InputLease, SessionAuthority};
 pub use transport::{
-    classify_nat_diag_code, handle_host_connection, receive_video_segment,
-    run_fec_datagram_receiver, scope_to_window_epoch, send_closed_gop_segment,
-    send_file_on_connection, ActiveSessionInfo, CongestionMode, ControllerSession,
-    EndpointBindOptions, FastInputSender, HostHooks, HostState, NatDiagnostics, NnEndpoint,
-    PathSnapshot, SegmentRxSummary, SessionTelemetry, STREAM_PRIORITY_AUDIO, STREAM_PRIORITY_BULK,
-    STREAM_PRIORITY_CONTROL, STREAM_PRIORITY_INPUT, STREAM_PRIORITY_VIDEO,
+    classify_nat_diag_code, handle_host_connection, notify_display_color_change,
+    receive_video_segment, receive_video_segment_body, run_fec_datagram_receiver,
+    scope_to_window_epoch,
+    send_closed_gop_segment, send_file_on_connection, ActiveSessionInfo, CongestionMode,
+    ControllerSession, EndpointBindOptions, FastInputSender, HostHooks, HostState, NatDiagnostics,
+    NnEndpoint, PathSnapshot, SegmentRxSummary, SessionTelemetry, TargetDisplayState,
+    STREAM_PRIORITY_AUDIO, STREAM_PRIORITY_BULK, STREAM_PRIORITY_CONTROL, STREAM_PRIORITY_INPUT,
+    STREAM_PRIORITY_VIDEO,
 };
 pub use updater::{
     parse_github_release_json, parse_release_json_for_platform, parse_release_json_with_mirror,

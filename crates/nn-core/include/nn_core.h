@@ -19,11 +19,32 @@ typedef struct NnControllerHandle NnControllerHandle;
 #define NN_POLICY_ALLOW_SELF_HOSTED_WAN 3
 #define NN_POLICY_LOOPBACK_ONLY 4
 #define NN_POLICY_PUBLIC_P2P 5
+#define NN_POLICY_AUTO 6
+#define NN_POLICY_LAN_ONLY 7
 
 /* 视频编码格式 */
 #define NN_CODEC_H264_8BIT 1
 #define NN_CODEC_HEVC_8BIT_MAIN 2
 #define NN_CODEC_HEVC_10BIT_MAIN10 3
+#define NN_CODEC_HEVC_8BIT_444 4
+#define NN_CODEC_HEVC_10BIT_444 5
+
+/* 视频色彩空间与动态范围 */
+#define NN_COLOR_SDR_BT709 0
+#define NN_COLOR_HDR10_PQ 1
+
+/* 仅在 NNREMOTE_VIDEO_TRACE 已启用时记录数字统计。1 解码完成，2 可见呈现，3 提交渲染。 */
+#if defined(__APPLE__)
+void nn_video_trace_point(uint8_t stage, uint64_t window, uint64_t segment,
+                          uint64_t sequence, uint64_t value) __attribute__((weak_import));
+static inline void nn_video_trace_if_available(uint8_t stage, uint64_t window, uint64_t segment,
+                                                uint64_t sequence, uint64_t value) {
+    if (nn_video_trace_point) nn_video_trace_point(stage, window, segment, sequence, value);
+}
+#else
+void nn_video_trace_point(uint8_t stage, uint64_t window, uint64_t segment,
+                          uint64_t sequence, uint64_t value);
+#endif
 
 /* 视频帧类型 */
 #define NN_FRAME_IDR_WITH_CONFIG 1
@@ -156,6 +177,16 @@ NnControllerHandle *nn_controller_connect_persisted(
 );
 uint64_t nn_controller_session_epoch(const NnControllerHandle *ctrl);
 char *nn_controller_paths_json(NnControllerHandle *ctrl);
+
+/* 顺序主动探测目标主机各通道（LAN / Tailscale / 公网 P2P / 自建中继）真实吞吐与空载/满载延迟，
+ * 识别“低延迟低带宽”通道并返回 ChannelProbeReport JSON，调用方使用 nn_string_free 释放。 */
+char *nn_probe_channels_json(
+    NnRuntimeHandle *rt,
+    const char *data_dir,
+    const char *host_id_hex,
+    const char *relay_url,
+    const char *client_label,
+    int high_spec_target);
 char *nn_controller_list_windows_json(NnControllerHandle *ctrl);
 int32_t nn_controller_subscribe_target(
     NnControllerHandle *ctrl,
@@ -166,6 +197,16 @@ int32_t nn_controller_subscribe_target(
     uint64_t *out_geometry_epoch,
     uint8_t *out_negotiated_codec
 );
+/* Per-subscription JSON. effectiveFps is null on legacy hosts. Free via nn_string_free. */
+#if defined(__APPLE__)
+char *nn_controller_video_status_v1(NnControllerHandle *ctrl, uint64_t window_epoch)
+    __attribute__((weak_import));
+static inline char *nn_video_status_if_available(NnControllerHandle *ctrl, uint64_t window_epoch) {
+    return nn_controller_video_status_v1 ? nn_controller_video_status_v1(ctrl, window_epoch) : NULL;
+}
+#else
+char *nn_controller_video_status_v1(NnControllerHandle *ctrl, uint64_t window_epoch);
+#endif
 int32_t nn_controller_unsubscribe_target(NnControllerHandle *ctrl, uint64_t window_epoch);
 int32_t nn_controller_request_resize(
     NnControllerHandle *ctrl,
@@ -275,6 +316,156 @@ char *nn_parse_release_for_platform_json(
     const char *custom_mirror_or_null
 );
 char *nn_extract_sha256_for_file(const char *sums_text, const char *filename);
+
+/* ---- PROTOCOL_MINOR >= 2 增量 C-ABI（4K 144Hz / 500 Mbps / HDR10 / 4:4:4 / 确认式 Host） ---- */
+typedef struct {
+    uint64_t capture_id;
+    uint8_t scope_kind;
+    uint64_t target_id;
+    uint8_t codec;
+    uint8_t color_space;
+    uint32_t max_width;
+    uint32_t max_height;
+    uint32_t max_fps;
+    uint32_t max_bitrate_mbps;
+    bool show_remote_cursor;
+} NnCaptureSpecC;
+
+typedef struct {
+    bool hdr_active;
+    uint16_t sdr_white_nits;
+    uint16_t max_luminance_nits;
+} NnTargetDisplayStateC;
+
+typedef struct {
+    void *user_ctx;
+    int32_t (*prepare_capture)(void *ctx, const NnCaptureSpecC *spec);
+    void (*cancel_prepared_capture)(void *ctx, uint64_t capture_id);
+    void (*activate_capture)(void *ctx, const NnCaptureSpecC *spec);
+    void (*on_target_bitrate)(void *ctx, uint64_t capture_id, uint32_t bitrate_bps, uint8_t fec_redundancy_pct);
+    void (*query_display_state)(void *ctx, uint8_t scope_kind, uint64_t target_id, NnTargetDisplayStateC *out_state);
+} NnHostVideoCallbacksV2;
+
+#if defined(__APPLE__)
+NnHostHandle *nn_host_start_v2(
+    NnRuntimeHandle *rt,
+    const char *data_dir,
+    uint8_t policy_code,
+    const char *relay_url_or_null,
+    uint16_t udp_port,
+    const char *caps_json,
+    NnHostCallbacksC callbacks,
+    const NnHostVideoCallbacksV2 *video_v2_or_null
+) __attribute__((weak_import));
+
+int32_t nn_host_notify_display_color_change_v1(
+    NnHostHandle *host,
+    uint8_t scope_kind,
+    uint64_t target_id,
+    bool hdr_active,
+    uint16_t sdr_white_nits,
+    uint16_t max_luminance_nits
+) __attribute__((weak_import));
+
+NnControllerHandle *nn_controller_connect_ticket_v2(
+    NnRuntimeHandle *rt,
+    const char *data_dir,
+    uint8_t policy_code,
+    const char *relay_url_or_null,
+    const char *ticket_str,
+    const char *client_label,
+    const char *caps_json,
+    NnControllerCallbacksC callbacks
+) __attribute__((weak_import));
+
+NnControllerHandle *nn_controller_connect_persisted_v2(
+    NnRuntimeHandle *rt,
+    const char *data_dir,
+    uint8_t policy_code,
+    const char *relay_url_or_null,
+    const char *host_endpoint_id,
+    const char *client_label,
+    const char *caps_json,
+    NnControllerCallbacksC callbacks
+) __attribute__((weak_import));
+
+int32_t nn_controller_set_stream_prefs_v2(
+    NnControllerHandle *ctrl,
+    uint32_t max_fps,
+    uint32_t max_bitrate_mbps,
+    bool show_remote_cursor,
+    bool prefer_444,
+    bool prefer_hdr
+) __attribute__((weak_import));
+
+int32_t nn_controller_report_decode_failure_v1(
+    NnControllerHandle *ctrl,
+    uint64_t window_epoch,
+    uint32_t failed_codec_config_gen,
+    uint8_t failed_codec
+) __attribute__((weak_import));
+
+static inline bool nn_has_v2_abi(void) {
+    return nn_controller_connect_ticket_v2 != NULL
+        && nn_controller_connect_persisted_v2 != NULL
+        && nn_controller_set_stream_prefs_v2 != NULL
+        && nn_controller_report_decode_failure_v1 != NULL
+        && nn_host_start_v2 != NULL;
+}
+#else
+NnHostHandle *nn_host_start_v2(
+    NnRuntimeHandle *rt,
+    const char *data_dir,
+    uint8_t policy_code,
+    const char *relay_url_or_null,
+    uint16_t udp_port,
+    const char *caps_json,
+    NnHostCallbacksC callbacks,
+    const NnHostVideoCallbacksV2 *video_v2_or_null
+);
+int32_t nn_host_notify_display_color_change_v1(
+    NnHostHandle *host,
+    uint8_t scope_kind,
+    uint64_t target_id,
+    bool hdr_active,
+    uint16_t sdr_white_nits,
+    uint16_t max_luminance_nits
+);
+NnControllerHandle *nn_controller_connect_ticket_v2(
+    NnRuntimeHandle *rt,
+    const char *data_dir,
+    uint8_t policy_code,
+    const char *relay_url_or_null,
+    const char *ticket_str,
+    const char *client_label,
+    const char *caps_json,
+    NnControllerCallbacksC callbacks
+);
+NnControllerHandle *nn_controller_connect_persisted_v2(
+    NnRuntimeHandle *rt,
+    const char *data_dir,
+    uint8_t policy_code,
+    const char *relay_url_or_null,
+    const char *host_endpoint_id,
+    const char *client_label,
+    const char *caps_json,
+    NnControllerCallbacksC callbacks
+);
+int32_t nn_controller_set_stream_prefs_v2(
+    NnControllerHandle *ctrl,
+    uint32_t max_fps,
+    uint32_t max_bitrate_mbps,
+    bool show_remote_cursor,
+    bool prefer_444,
+    bool prefer_hdr
+);
+int32_t nn_controller_report_decode_failure_v1(
+    NnControllerHandle *ctrl,
+    uint64_t window_epoch,
+    uint32_t failed_codec_config_gen,
+    uint8_t failed_codec
+);
+#endif
 
 #ifdef __cplusplus
 }

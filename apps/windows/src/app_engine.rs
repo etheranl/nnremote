@@ -7,6 +7,8 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+mod capture_gate;
+use capture_gate::CaptureGate;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -14,25 +16,23 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use iroh::EndpointAddr;
 use nn_core::audio::{read_audio_packet, AudioPacket};
 use nn_core::file_transfer::{default_downloads_dir, receive_file_stream, ReceivedFileInfo};
-use nn_core::media::{
-    read_video_frame, read_video_segment_header, EncodedAccessUnit, FrameKind,
-    NegotiatedVideoProfile, VideoCodec, VideoReceiverHub,
+use nn_core::media::{EncodedAccessUnit, VideoCodec};
+use nn_core::proto::{
+    read_control_msg, read_stream_kind, CodecCapabilities, ControlMsg, InputAction, StreamKind,
 };
-use nn_core::proto::{read_control_msg, read_stream_kind, CodecCapabilities, ControlMsg, InputAction, StreamKind};
 use nn_core::{
     handle_host_connection, keymap, parse_release_json_for_platform, parse_sha256sums_for_file,
-    run_fec_datagram_receiver, update_check_urls_with_custom, verify_file_sha256,
-    ControllerSession, DeviceIdentity, DisplayMode, DisplayModesInfo, DisplayScaleInfo,
-    FastInputSender, HostHooks, HostState, LogicalRect, NetworkPolicy, NnEndpoint, NnError,
-    PairingTicket, PermissionMask, ShareScope, StreamPreferences, SystemCursorShape, TrustStore,
-    UpdateCheckResult, WindowNode,
+    update_check_urls_with_custom, verify_file_sha256, ControllerSession, DeviceIdentity,
+    DisplayMode, DisplayModesInfo, DisplayScaleInfo, FastInputSender, HostHooks, HostState,
+    LogicalRect, NetworkPolicy, NnEndpoint, NnError, PairingTicket, PermissionMask, ShareScope,
+    StreamPreferences, SystemCursorShape, TrustStore, UpdateCheckResult, WindowNode,
 };
 use nn_win_platform::{
     AuthorizedControllerView, CursorKind, EncodedPacket, KnownHostView, RemoteInputPacket,
-    RemoteWindowEvent, RemoteWindowView, UiCommand, UiSnapshot, WinActiveSessionView,
-    WinAppConfig, WinCodecKind, WinControllerStatsView, WinDisplayMode, WinDisplayModesView,
-    WinDisplayScaleView, WinHwKey, WinPolicyKind, WinRect, WinResolutionMode, WinStatsOverlayMode,
-    WinUpdateStatusView, WinViewScaleMode, WinWindowInfo,
+    RemoteWindowEvent, RemoteWindowView, UiCommand, UiSnapshot, WinActiveSessionView, WinAppConfig,
+    WinControllerStatsView, WinDisplayMode, WinDisplayModesView, WinDisplayScaleView, WinHwKey,
+    WinPolicyKind, WinRect, WinResolutionMode, WinStatsOverlayMode, WinUpdateStatusView,
+    WinViewScaleMode, WinWindowInfo,
 };
 use tokio::sync::{mpsc, Mutex};
 use tokio::task::JoinHandle;
@@ -41,19 +41,40 @@ use tracing::{info, warn};
 /// 平台能力抽象（Windows 真机由 `WinPlatformDriver` 实现，单测可注入内存模拟实现）。
 pub trait PlatformDriver: Send + Sync + 'static {
     fn probe_hevc_hardware(&self) -> bool;
+    fn probe_hevc_hardware_encoder(&self) -> bool {
+        self.probe_hevc_hardware()
+    }
+    fn probe_hevc_main10_hdr_encoder(&self) -> Option<u32> {
+        None
+    }
+    fn probe_hevc_8bit_444_encoder(&self) -> Option<u32> {
+        None
+    }
+    fn probe_hevc_10bit_444_hdr_encoder(&self) -> Option<u32> {
+        None
+    }
+    fn query_target_display_state(&self, _scope: &ShareScope) -> nn_core::TargetDisplayState {
+        nn_core::TargetDisplayState::default()
+    }
+    fn capture_fps_limit(&self) -> u32 {
+        60
+    }
     fn list_windows(&self) -> Vec<WinWindowInfo>;
-    fn virtual_desktop_rect(&self) -> WinRect;
     fn start_capture(
         &self,
-        window_epoch: u64,
-        scope: ShareScope,
-        codec: WinCodecKind,
+        spec: &nn_core::CaptureSpec,
         on_packet: Arc<dyn Fn(EncodedPacket) + Send + Sync>,
-    );
+        on_lost: Arc<dyn Fn(u64) + Send + Sync>,
+    ) -> Result<(), String>;
+    fn valid_capture_window(&self, hwnd: u64, pid: u32) -> bool {
+        self.list_windows()
+            .iter()
+            .any(|w| w.hwnd == hwnd && w.pid == pid && !w.protected_content && !w.minimized)
+    }
     fn stop_capture(&self, window_epoch: u64);
     fn stop_all_captures(&self);
     fn request_capture_keyframe(&self, window_epoch: u64);
-    fn set_host_bitrate(&self, _bitrate_bps: u32) {}
+    fn set_host_bitrate(&self, _target: u64, _bitrate_bps: u32) {}
     fn resize_host_window(&self, hwnd: u64, logical_w: u32, logical_h: u32) -> Option<WinRect>;
     fn get_host_display_scale(&self, display_index: u32) -> WinDisplayScaleView {
         WinDisplayScaleView {
@@ -87,7 +108,6 @@ pub trait PlatformDriver: Send + Sync + 'static {
         Err(format!("当前驱动不支持设置显示器 {display_index} 分辨率"))
     }
     fn restore_host_displays(&self) {}
-    fn set_host_stream_prefs(&self, _prefs: StreamPreferences) {}
     fn local_client_resolution(&self) -> (u32, u32) {
         (1920, 1080)
     }
@@ -137,8 +157,10 @@ pub trait PlatformDriver: Send + Sync + 'static {
     fn stop_ctrl_audio(&self) {}
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct HostTargetRecord {
+    gate: Arc<CaptureGate>,
+    pid: Option<u32>,
     hwnd: Option<u64>,
     rect: WinRect,
 }
@@ -192,6 +214,8 @@ impl VideoRxMetrics {
             VideoCodec::H264_8Bit => "H.264",
             VideoCodec::Hevc8BitMain => "HEVC",
             VideoCodec::Hevc10BitMain10 => "HEVC 10b",
+            VideoCodec::Hevc8Bit444 => "HEVC 4:4:4",
+            VideoCodec::Hevc10Bit444 => "HEVC 10b 4:4:4",
         };
     }
 
@@ -239,6 +263,7 @@ pub struct AppEngine<D: PlatformDriver> {
     controller: Option<ActiveController>,
     snapshot: UiSnapshot,
     resize_req_id: u64,
+    preference_revision: u64,
 }
 
 pub enum EngineEvent {
@@ -249,7 +274,10 @@ pub enum EngineEvent {
     CtrlClipboardRemote(String),
     FileReceived(String),
     ControllerDropped,
-    ReconnectTick { attempt: u32 },
+    ReconnectTick {
+        attempt: u32,
+    },
+    ApplyPreferences(u64),
     ControllerTelemetryUpdated {
         badge: String,
         stats: WinControllerStatsView,
@@ -268,107 +296,111 @@ pub enum EngineEvent {
 
 struct EngineHostHooks<D: PlatformDriver> {
     driver: Arc<D>,
-    video_tx: tokio::sync::broadcast::Sender<Arc<EncodedAccessUnit>>,
+    video_tx: nn_core::VideoPublisher,
     targets: Arc<StdMutex<HashMap<u64, HostTargetRecord>>>,
     clipboard_enabled: Arc<AtomicBool>,
     event_tx: mpsc::UnboundedSender<EngineEvent>,
-    window_snapshot: Arc<StdMutex<Vec<WinWindowInfo>>>,
-    segment_seq: Arc<AtomicU64>,
-    frame_seq: Arc<AtomicU64>,
 }
 
 impl<D: PlatformDriver> HostHooks for EngineHostHooks<D> {
-    fn on_subscribe(
-        &self,
-        window_epoch: u64,
-        scope: ShareScope,
-        profile: &NegotiatedVideoProfile,
-    ) {
-        let _ = self.event_tx.send(EngineEvent::RefreshHostAcl);
+    fn verifies_video_profile(&self) -> bool {
+        true
+    }
 
-        let target_rec = match scope {
+    fn query_target_display_state(&self, scope: ShareScope) -> nn_core::TargetDisplayState {
+        self.driver.query_target_display_state(&scope)
+    }
+
+    fn prepare_capture(&self, spec: &nn_core::CaptureSpec) -> nn_core::Result<()> {
+        let (hwnd, pid, rect) = match spec.scope {
             ShareScope::SingleWindow { window_id } => {
-                let found = self
-                    .window_snapshot
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .iter()
-                    .find(|w| w.hwnd == window_id)
-                    .cloned();
-                let rect = found
-                    .map(|w| w.rect)
-                    .unwrap_or_else(|| self.driver.virtual_desktop_rect());
-                HostTargetRecord {
-                    hwnd: Some(window_id),
-                    rect,
-                }
+                let w = self
+                    .driver
+                    .list_windows()
+                    .into_iter()
+                    .find(|w| {
+                        w.hwnd == window_id
+                            && spec.instance.is_some_and(|(pid, _)| pid == w.pid)
+                            && !w.minimized
+                            && !w.protected_content
+                    })
+                    .ok_or_else(|| NnError::Unauthorized("窗口不可用或已由其他应用占用".into()))?;
+                (Some(w.hwnd), Some(w.pid), w.rect)
             }
-            ShareScope::Display { .. } | ShareScope::AuthorizedApp { .. } => HostTargetRecord {
-                hwnd: None,
-                rect: self.driver.virtual_desktop_rect(),
+            ShareScope::Display { display_id: 0 } => {
+                let (width, height) = self.driver.local_client_resolution();
+                (
+                    None,
+                    None,
+                    WinRect {
+                        x: 0,
+                        y: 0,
+                        width,
+                        height,
+                    },
+                )
+            }
+            _ => return Err(NnError::Unauthorized("无法精确采集此目标".into())),
+        };
+        let gate = CaptureGate::new(spec, self.video_tx.clone());
+        let producer = gate.clone();
+        let invalidate = gate.clone();
+        self.targets.lock().unwrap().insert(
+            spec.id,
+            HostTargetRecord {
+                hwnd,
+                pid,
+                rect,
+                gate: gate.clone(),
             },
-        };
-        self.targets
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(window_epoch, target_rec);
-
-        let win_codec = match profile.codec {
-            VideoCodec::H264_8Bit => WinCodecKind::H264,
-            VideoCodec::Hevc8BitMain | VideoCodec::Hevc10BitMain10 => WinCodecKind::Hevc,
-        };
-        let video_tx = self.video_tx.clone();
-        let seg_seq = Arc::clone(&self.segment_seq);
-        let frm_seq = Arc::clone(&self.frame_seq);
-        let current_seg = Arc::new(AtomicU64::new(0));
-
-        self.driver.start_capture(
-            window_epoch,
-            scope,
-            win_codec,
-            Arc::new(move |pkt: EncodedPacket| {
-                let seg_id = if pkt.is_idr || current_seg.load(Ordering::Acquire) == 0 {
-                    let next = seg_seq.fetch_add(1, Ordering::AcqRel) + 1;
-                    current_seg.store(next, Ordering::Release);
-                    next
-                } else {
-                    current_seg.load(Ordering::Acquire)
-                };
-                let fseq = frm_seq.fetch_add(1, Ordering::AcqRel) + 1;
-                let au = Arc::new(EncodedAccessUnit {
-                    window_epoch,
-                    geometry_epoch: 1,
-                    codec_config_gen: 1,
-                    segment_id: seg_id,
-                    frame_seq: fseq,
-                    pts_us: pkt.pts_us,
-                    codec: match pkt.codec {
-                        WinCodecKind::H264 => VideoCodec::H264_8Bit,
-                        WinCodecKind::Hevc => VideoCodec::Hevc8BitMain,
-                    },
-                    kind: if pkt.is_idr {
-                        FrameKind::IdrWithConfig
-                    } else {
-                        FrameKind::Predicted
-                    },
-                    coded_width: pkt.coded_width,
-                    coded_height: pkt.coded_height,
-                    visible_width: pkt.visible_width,
-                    visible_height: pkt.visible_height,
-                    payload: pkt.annex_b,
-                });
-                // 100% 无锁广播：绝不因控制 RPC 持锁而丢弃已编码帧
-                let _ = video_tx.send(au);
-            }),
         );
+        self.driver
+            .start_capture(
+                spec,
+                Arc::new(move |pkt| producer.packet(pkt)),
+                Arc::new(move |generation| invalidate.invalidate(generation)),
+            )
+            .map_err(NnError::Transport)?;
+        if !gate.wait_ready(Duration::from_millis(3000)) {
+            return Err(NnError::Transport("采集器未能在时限内产生完整首帧".into()));
+        }
+        Ok(())
+    }
+
+    fn commit_prepared(
+        &self,
+        specs: &[nn_core::CaptureSpec],
+        commit: &mut dyn FnMut() -> nn_core::Result<()>,
+    ) -> nn_core::Result<()> {
+        let gates = {
+            let records = self.targets.lock().unwrap();
+            specs
+                .iter()
+                .map(|spec| {
+                    records
+                        .get(&spec.id)
+                        .map(|r| r.gate.clone())
+                        .ok_or_else(|| NnError::Transport("采集目标已关闭".into()))
+                })
+                .collect::<nn_core::Result<Vec<_>>>()?
+        };
+        CaptureGate::commit_all(&gates, commit)
+    }
+
+    fn activate_capture(&self, _spec: &nn_core::CaptureSpec) {
+        let _ = self.event_tx.send(EngineEvent::RefreshHostAcl);
+    }
+
+    fn cancel_prepared_capture(&self, id: u64) {
+        self.on_unsubscribe(id);
     }
 
     fn on_unsubscribe(&self, window_epoch: u64) {
+        let rec = self.targets.lock().unwrap().remove(&window_epoch);
+        if let Some(rec) = rec {
+            rec.gate.close();
+        }
         self.driver.stop_capture(window_epoch);
-        self.targets
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&window_epoch);
     }
 
     fn on_resize(&self, window_epoch: u64, logical_width: u32, logical_height: u32) {
@@ -400,16 +432,14 @@ impl<D: PlatformDriver> HostHooks for EngineHostHooks<D> {
     }
 
     fn on_input(&self, window_epoch: u64, _geometry_epoch: u64, action: &InputAction) {
-        let rec = self
-            .targets
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&window_epoch)
-            .cloned()
-            .unwrap_or(HostTargetRecord {
-                hwnd: None,
-                rect: self.driver.virtual_desktop_rect(),
-            });
+        let Some(rec) = self.targets.lock().unwrap().get(&window_epoch).cloned() else {
+            return;
+        };
+        if let (Some(hwnd), Some(pid)) = (rec.hwnd, rec.pid) {
+            if !self.driver.valid_capture_window(hwnd, pid) {
+                return;
+            }
+        }
         self.driver.inject_host_input(rec.rect, rec.hwnd, action);
     }
 
@@ -432,8 +462,8 @@ impl<D: PlatformDriver> HostHooks for EngineHostHooks<D> {
         }
     }
 
-    fn on_bitrate_target(&self, bitrate_bps: u32, _fec_redundancy_pct: u8) {
-        self.driver.set_host_bitrate(bitrate_bps);
+    fn on_target_bitrate(&self, id: u64, bitrate_bps: u32, _fec_redundancy_pct: u8) {
+        self.driver.set_host_bitrate(id, bitrate_bps);
     }
 
     fn on_file_received(&self, info: &ReceivedFileInfo) {
@@ -528,10 +558,6 @@ impl<D: PlatformDriver> HostHooks for EngineHostHooks<D> {
         })
     }
 
-    fn on_set_stream_preferences(&self, prefs: StreamPreferences) {
-        self.driver.set_host_stream_prefs(prefs);
-    }
-
     fn on_session_connected(&self, _session: &nn_core::ActiveSessionInfo) {
         let _ = self.event_tx.send(EngineEvent::RefreshHostAcl);
     }
@@ -544,7 +570,9 @@ impl<D: PlatformDriver> HostHooks for EngineHostHooks<D> {
 
 pub fn build_network_policy(kind: WinPolicyKind, relay_url: &str) -> NetworkPolicy {
     match kind {
+        WinPolicyKind::Auto => NetworkPolicy::Auto,
         WinPolicyKind::PublicP2P => NetworkPolicy::PublicP2P,
+        WinPolicyKind::LanOnly => NetworkPolicy::LanOnly,
         WinPolicyKind::TailnetOnly => NetworkPolicy::TailnetOnly,
         WinPolicyKind::LanAndTailnet => NetworkPolicy::LanAndTailnet,
         WinPolicyKind::AllowSelfHostedWan => {
@@ -665,6 +693,7 @@ impl<D: PlatformDriver> AppEngine<D> {
             },
             config: cfg,
             resize_req_id: 0,
+            preference_revision: 0,
         };
         engine.reload_known_hosts();
         (engine, tx, rx)
@@ -773,6 +802,23 @@ impl<D: PlatformDriver> AppEngine<D> {
                     let np = build_network_policy(policy, &relay_url);
                     self.connect_persisted(np, &host_id).await;
                 }
+                UiCommand::SwitchPolicy { policy, relay_url } => {
+                    self.config.policy = policy;
+                    self.config.relay_url = relay_url.clone();
+                    self.config.save(&self.data_root);
+                    self.snapshot.policy = Some(policy);
+                    self.snapshot.relay_url = relay_url.clone();
+                    if self.controller.is_some() {
+                        if let Some((_, host_id)) = self.active_persisted_target.clone() {
+                            let np = build_network_policy(policy, &relay_url);
+                            self.snapshot.status_text = format!("正在切换连接方式（{}）...", np.name());
+                            self.emit_snapshot();
+                            self.connect_persisted(np, &host_id).await;
+                            return true;
+                        }
+                    }
+                    self.emit_snapshot();
+                }
                 UiCommand::DisconnectController => {
                     self.disconnect_controller().await;
                 }
@@ -878,6 +924,8 @@ impl<D: PlatformDriver> AppEngine<D> {
                     target_fps,
                     max_bitrate_mbps,
                     show_remote_cursor,
+                    prefer_444,
+                    prefer_hdr,
                 } => {
                     self.config.resolution_mode = resolution_mode;
                     self.config.restore_display_on_disconnect = restore_on_disconnect;
@@ -885,6 +933,8 @@ impl<D: PlatformDriver> AppEngine<D> {
                     self.config.target_fps = target_fps;
                     self.config.max_bitrate_mbps = max_bitrate_mbps;
                     self.config.show_remote_cursor = show_remote_cursor;
+                    self.config.prefer_444 = prefer_444;
+                    self.config.prefer_hdr = prefer_hdr;
                     self.config.save(&self.data_root);
                     self.snapshot.resolution_mode = resolution_mode;
                     self.snapshot.restore_display_on_disconnect = restore_on_disconnect;
@@ -892,18 +942,17 @@ impl<D: PlatformDriver> AppEngine<D> {
                     self.snapshot.target_fps = target_fps;
                     self.snapshot.max_bitrate_mbps = max_bitrate_mbps;
                     self.snapshot.show_remote_cursor = show_remote_cursor;
+                    self.snapshot.prefer_444 = prefer_444;
+                    self.snapshot.prefer_hdr = prefer_hdr;
                     self.driver.set_remote_view_scale_mode(view_scale_mode);
-                    if let Some(ref c) = self.controller {
-                        let _ = c
-                            .session
-                            .lock()
-                            .await
-                            .set_stream_preferences(StreamPreferences {
-                                max_fps: target_fps,
-                                max_bitrate_mbps,
-                                show_remote_cursor,
-                            })
-                            .await;
+                    if self.controller.is_some() {
+                        self.preference_revision = self.preference_revision.wrapping_add(1);
+                        let revision = self.preference_revision;
+                        let tx = self.event_tx.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(150)).await;
+                            let _ = tx.send(EngineEvent::ApplyPreferences(revision));
+                        });
                     }
                     self.emit_snapshot();
                 }
@@ -958,9 +1007,37 @@ impl<D: PlatformDriver> AppEngine<D> {
                 UiCommand::Shutdown => {
                     self.disconnect_controller().await;
                     self.stop_host().await;
+                    nn_core::video_trace::flush();
                     return false;
                 }
             },
+            EngineEvent::ApplyPreferences(revision) => {
+                if let Some(c) = self
+                    .controller
+                    .as_ref()
+                    .filter(|_| revision == self.preference_revision)
+                {
+                    let prefs = self.stream_preferences();
+                    let mut session = c.session.lock().await;
+                    let result = if session.granted_permissions.contains(PermissionMask::INPUT) {
+                        session.set_stream_preferences(prefs).await
+                    } else {
+                        Err(NnError::LeaseRejected("只读连接不能更改画质".into()))
+                    };
+                    self.snapshot.status_text = match result {
+                        Ok(_) if !session.verifies_video_profile => {
+                            "已发送画质偏好，旧版主机未确认生效值".into()
+                        }
+                        Ok(applied) if c.window_geometry_epochs.lock().unwrap().is_empty() => {
+                            format!("后续订阅帧率上限为 {} fps", applied.max_fps)
+                        }
+                        Ok(applied) => format!("当前帧率上限为 {} fps", applied.max_fps),
+                        Err(e) => format!("保留原画质设置。{e}"),
+                    };
+                    drop(session);
+                    self.emit_snapshot();
+                }
+            }
             EngineEvent::RemoteWindow(wev) => self.handle_remote_window_event(wev).await,
             EngineEvent::HostClipboardLocal(text) => {
                 if self.clipboard_enabled.load(Ordering::Relaxed) {
@@ -1007,6 +1084,8 @@ impl<D: PlatformDriver> AppEngine<D> {
                     let paths = c.session.lock().await.paths();
                     let diag = c.endpoint.nat_diagnostics(Some(&paths));
                     self.snapshot.ctrl_nat_diag_code = diag.diag_code;
+                    self.snapshot.channel_summary =
+                        format_channel_summary(&paths, c.endpoint.policy());
                 }
                 self.push_hud_to_open_windows();
                 self.emit_snapshot();
@@ -1072,7 +1151,7 @@ impl<D: PlatformDriver> AppEngine<D> {
             }
         };
         let trust = TrustStore::load_or_default(&dir).unwrap_or_default();
-        let endpoint = match NnEndpoint::bind_with_port(&identity, policy, udp_port).await {
+        let endpoint = match NnEndpoint::bind_host(&identity, policy, udp_port).await {
             Ok(ep) => ep,
             Err(e) => {
                 self.snapshot.status_text = format!("Host 启动失败: {e}");
@@ -1085,9 +1164,16 @@ impl<D: PlatformDriver> AppEngine<D> {
         self.snapshot.host_nat_diag_code = initial_diag.diag_code;
         self.snapshot.host_portmapper_enabled = initial_diag.portmapper_enabled;
 
-        let hevc_ok = self.driver.probe_hevc_hardware();
+        let hevc_ok = self.driver.probe_hevc_hardware_encoder();
+        let hdr10_max_fps = self.driver.probe_hevc_main10_hdr_encoder();
+        let hevc8_444_fps = self.driver.probe_hevc_8bit_444_encoder();
+        let hevc10_444_fps = self.driver.probe_hevc_10bit_444_hdr_encoder();
+        let max_fps_444 = match (hevc8_444_fps, hevc10_444_fps) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) | (None, Some(a)) => a,
+            (None, None) => 0,
+        };
         let host_windows = self.driver.list_windows();
-        let window_snapshot = Arc::new(StdMutex::new(host_windows.clone()));
         let targets = Arc::new(StdMutex::new(HashMap::new()));
 
         let mut host_state = HostState::new(endpoint.id(), trust);
@@ -1095,10 +1181,16 @@ impl<D: PlatformDriver> AppEngine<D> {
         host_state.host_capabilities = CodecCapabilities {
             h264_8bit: true,
             hevc_8bit_main: hevc_ok,
-            hevc_10bit_main10: false,
+            hevc_10bit_main10: hdr10_max_fps.is_some(),
+            hevc_8bit_444: hevc8_444_fps.is_some(),
+            hevc_10bit_444: hevc10_444_fps.is_some(),
+            hdr10_pq: hdr10_max_fps.is_some() || hevc10_444_fps.is_some(),
             max_width: 3840,
             max_height: 2160,
-            max_fps: 120,
+            max_fps: self.driver.capture_fps_limit(),
+            max_bitrate_mbps: 500,
+            max_fps_444,
+            max_fps_hdr10: hdr10_max_fps.unwrap_or(0),
         };
         host_state.windows = to_window_nodes(&host_windows);
 
@@ -1110,9 +1202,6 @@ impl<D: PlatformDriver> AppEngine<D> {
             targets: Arc::clone(&targets),
             clipboard_enabled: Arc::clone(&self.clipboard_enabled),
             event_tx: self.event_tx.clone(),
-            window_snapshot,
-            segment_seq: Arc::new(AtomicU64::new(0)),
-            frame_seq: Arc::new(AtomicU64::new(0)),
         });
         state.lock().await.hooks = Some(hooks);
 
@@ -1171,10 +1260,55 @@ impl<D: PlatformDriver> AppEngine<D> {
 
         let st_mon = Arc::clone(&state);
         let mon_tx = self.event_tx.clone();
+        let mon_targets = Arc::clone(&targets);
+        let catalog_driver = self.driver.clone();
         let monitor_task = tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(1));
+            let mut last_hdr_by_scope: HashMap<ShareScope, nn_core::TargetDisplayState> =
+                HashMap::new();
             loop {
                 ticker.tick().await;
+                let active = st_mon.lock().await.has_active_sessions();
+                if active {
+                    let active_scopes: Vec<ShareScope> = {
+                        let guard = mon_targets.lock().unwrap();
+                        let mut scopes = vec![ShareScope::Display { display_id: 0 }];
+                        for rec in guard.values() {
+                            if let Some(hwnd) = rec.hwnd {
+                                let sc = ShareScope::SingleWindow { window_id: hwnd };
+                                if !scopes.contains(&sc) {
+                                    scopes.push(sc);
+                                }
+                            }
+                        }
+                        scopes
+                    };
+                    let driver = catalog_driver.clone();
+                    if let Ok((nodes, hdr_states)) = tokio::task::spawn_blocking(move || {
+                        let nodes = to_window_nodes(&driver.list_windows());
+                        let states: Vec<(ShareScope, nn_core::TargetDisplayState)> = active_scopes
+                            .into_iter()
+                            .map(|sc| {
+                                let st = driver.query_target_display_state(&sc);
+                                (sc, st)
+                            })
+                            .collect();
+                        (nodes, states)
+                    })
+                    .await
+                    {
+                        st_mon.lock().await.update_windows(nodes);
+                        for (scope, next_state) in hdr_states {
+                            let prev = last_hdr_by_scope.insert(scope, next_state);
+                            if prev.is_some_and(|p| p != next_state) {
+                                nn_core::notify_display_color_change(&st_mon, scope, next_state)
+                                    .await;
+                            }
+                        }
+                    }
+                } else {
+                    last_hdr_by_scope.clear();
+                }
                 let sessions: Vec<WinActiveSessionView> = st_mon
                     .lock()
                     .await
@@ -1207,12 +1341,14 @@ impl<D: PlatformDriver> AppEngine<D> {
     pub async fn stop_host(&mut self) {
         self.driver.stop_host_audio();
         self.driver.stop_host_clipboard();
-        self.driver.stop_all_captures();
         self.driver.restore_host_displays();
         if let Some(h) = self.host.take() {
             h.monitor_task.abort();
             h.accept_task.abort();
-            h.targets.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            for (_, rec) in h.targets.lock().unwrap().drain() {
+                rec.gate.close();
+            }
+            self.driver.stop_all_captures();
             h.endpoint.close().await;
         }
         self.snapshot.host_running = false;
@@ -1491,7 +1627,7 @@ impl<D: PlatformDriver> AppEngine<D> {
         };
         let wins = self.driver.list_windows();
         let count = wins.len();
-        h.state.lock().await.windows = to_window_nodes(&wins);
+        h.state.lock().await.update_windows(to_window_nodes(&wins));
         self.reload_authorized_controllers().await;
         self.snapshot.status_text = format!("已刷新本机可共享窗口（{count} 个）");
         self.emit_snapshot();
@@ -1506,7 +1642,7 @@ impl<D: PlatformDriver> AppEngine<D> {
         };
         let revoked = {
             let mut guard = h.state.lock().await;
-            let ok = guard.trust.revoke_controller(&id);
+            let ok = guard.revoke_controller(&id);
             if ok {
                 let _ = guard.trust.save(&self.host_dir());
             }
@@ -1553,6 +1689,12 @@ impl<D: PlatformDriver> AppEngine<D> {
                 return;
             }
         };
+        let endpoint = endpoint.with_decoder(CodecCapabilities {
+            hevc_8bit_main: self.driver.probe_hevc_hardware(),
+            max_fps: 144,
+            max_bitrate_mbps: 500,
+            ..Default::default()
+        });
         let label = std::env::var("COMPUTERNAME")
             .or_else(|_| std::env::var("HOSTNAME"))
             .unwrap_or_else(|_| "Windows-NNRemote".into());
@@ -1575,6 +1717,9 @@ impl<D: PlatformDriver> AppEngine<D> {
                         ticket.direct_addrs.clone(),
                         ticket.relay_urls.clone(),
                     );
+                    let observed_direct = session.observed_direct_addrs();
+                    let observed_relays = session.observed_relay_urls();
+                    store.refresh_known_host_addrs(host_id, &observed_direct, &observed_relays);
                     let _ = store.save(&dir);
                     self.active_persisted_target = Some((endpoint.policy().clone(), host_id.to_string()));
                 }
@@ -1633,6 +1778,12 @@ impl<D: PlatformDriver> AppEngine<D> {
                 return;
             }
         };
+        let endpoint = endpoint.with_decoder(CodecCapabilities {
+            hevc_8bit_main: self.driver.probe_hevc_hardware(),
+            max_fps: 144,
+            max_bitrate_mbps: 500,
+            ..Default::default()
+        });
         let label = std::env::var("COMPUTERNAME")
             .or_else(|_| std::env::var("HOSTNAME"))
             .unwrap_or_else(|_| "Windows-NNRemote".into());
@@ -1646,6 +1797,12 @@ impl<D: PlatformDriver> AppEngine<D> {
         .await
         {
             Ok(session) => {
+                let observed_direct = session.observed_direct_addrs();
+                let observed_relays = session.observed_relay_urls();
+                let mut store = TrustStore::load_or_default(&dir).unwrap_or_default();
+                if store.refresh_known_host_addrs(host_id, &observed_direct, &observed_relays) {
+                    let _ = store.save(&dir);
+                }
                 self.active_persisted_target = Some((endpoint.policy().clone(), host_id.to_string()));
                 self.attach_controller_session(endpoint, session).await;
             }
@@ -1657,21 +1814,34 @@ impl<D: PlatformDriver> AppEngine<D> {
         }
     }
 
+    fn stream_preferences(&self) -> StreamPreferences {
+        StreamPreferences {
+            max_fps: self.config.target_fps,
+            max_bitrate_mbps: self.config.max_bitrate_mbps,
+            show_remote_cursor: self.config.show_remote_cursor,
+            prefer_444: self.config.prefer_444,
+            prefer_hdr: self.config.prefer_hdr,
+        }
+    }
+
     async fn attach_controller_session(
         &mut self,
         endpoint: NnEndpoint,
         mut session: ControllerSession,
     ) {
         let fast_input = session.create_fast_input_sender();
-        let _ = session.acquire_input_lease(30_000).await;
-        // 同步 Parsec / UU 风格帧率、码率上限与光标模式偏好
-        let _ = session
-            .set_stream_preferences(StreamPreferences {
-                max_fps: self.config.target_fps,
-                max_bitrate_mbps: self.config.max_bitrate_mbps,
-                show_remote_cursor: self.config.show_remote_cursor,
-            })
-            .await;
+        self.preference_revision = self.preference_revision.wrapping_add(1);
+        let controlling = session.granted_permissions.contains(PermissionMask::INPUT)
+            && session.acquire_input_lease(30_000).await.is_ok();
+        let mut setup_status = String::new();
+        if controlling {
+            if let Err(e) = session
+                .set_stream_preferences(self.stream_preferences())
+                .await
+            {
+                setup_status = format!("已连接，保留远端画质设置。{e}");
+            }
+        }
 
         let mut remote_modes = session
             .get_display_modes(0)
@@ -1680,7 +1850,7 @@ impl<D: PlatformDriver> AppEngine<D> {
             .unwrap_or_default();
 
         // 若用户选择了「自适应客户端分辨率」或固定预设分辨率，连入瞬间自动切换（并在断连后自动恢复）
-        if remote_modes.supported {
+        if controlling && remote_modes.supported {
             let target_wh = match self.config.resolution_mode {
                 WinResolutionMode::KeepHost => None,
                 WinResolutionMode::MatchClient => Some(self.driver.local_client_resolution()),
@@ -1716,54 +1886,52 @@ impl<D: PlatformDriver> AppEngine<D> {
                 supported_scales_pct: s.supported_scales_pct,
             })
             .unwrap_or_default();
-        let initial_badge = format_path_badge(&session.paths());
+        let is_auto_policy = matches!(endpoint.policy(), NetworkPolicy::Auto);
+        let initial_paths = session.paths();
+        let initial_badge = format_path_badge(&initial_paths, is_auto_policy);
+        let initial_channel_summary = format_channel_summary(&initial_paths, endpoint.policy());
 
         let conn = session.conn.clone();
         let session_arc = Arc::new(Mutex::new(session));
         let video_metrics = Arc::new(StdMutex::new(VideoRxMetrics::default()));
 
-        // 后台单向流 + 弱网 FEC Datagram 双路接收循环（共享 VideoReceiverHub 自动幂等去重）
+        // Reliable and FEC frames enter the same bounded per-window decoder queue.
         let rx_driver = Arc::clone(&self.driver);
-        let rx_session = Arc::clone(&session_arc);
+        let drv_uni = Arc::clone(&self.driver);
+        let rx_session = Arc::downgrade(&session_arc);
         let rx_metrics = Arc::clone(&video_metrics);
         let rx_tx = self.event_tx.clone();
+        let geometry = Arc::new(StdMutex::new(HashMap::new()));
+        let rx_geometry = geometry.clone();
+        let receiver = session_arc.lock().await.video_receiver(move |au| {
+            let mut windows = rx_geometry.lock().unwrap();
+            let Some(epoch) = windows.get_mut(&au.window_epoch) else {
+                return false;
+            };
+            *epoch = au.geometry_epoch;
+            drop(windows);
+            rx_metrics
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record(au);
+            rx_driver.push_encoded_video_to_window(au)
+        });
         let rx_task = tokio::spawn(async move {
-            let hub = Arc::new(Mutex::new(VideoReceiverHub::default()));
             let conn_uni = conn.clone();
-            let hub_uni = Arc::clone(&hub);
-            let drv_uni = Arc::clone(&rx_driver);
-            let sess_uni = Arc::clone(&rx_session);
-            let met_uni = Arc::clone(&rx_metrics);
+            let hub_uni = receiver.clone();
+            let sess_uni = rx_session.clone();
             let uni_loop = async move {
                 while let Ok(mut uni) = conn_uni.accept_uni().await {
-                    let h = Arc::clone(&hub_uni);
+                    let h = hub_uni.clone();
                     let drv = Arc::clone(&drv_uni);
-                    let sess = Arc::clone(&sess_uni);
-                    let met = Arc::clone(&met_uni);
                     let tx = rx_tx.clone();
+                    let sess_fb = sess_uni.clone();
                     tokio::spawn(async move {
                         let Ok(kind) = read_stream_kind(&mut uni).await else {
                             return;
                         };
                         match kind {
-                            StreamKind::VideoSegment => {
-                                let Ok(seg_hdr) = read_video_segment_header(&mut uni).await else {
-                                    return;
-                                };
-                                while let Ok(Some(au)) = read_video_frame(&mut uni, &seg_hdr).await {
-                                    let accepted = h.lock().await.accept_for_decode(&au);
-                                    if accepted {
-                                        met.lock().unwrap_or_else(|e| e.into_inner()).record(&au);
-                                        if !drv.push_encoded_video_to_window(&au) {
-                                            let _ = sess
-                                                .lock()
-                                                .await
-                                                .request_keyframe(au.window_epoch, false)
-                                                .await;
-                                        }
-                                    }
-                                }
-                            }
+                            StreamKind::VideoSegment => h.receive_stream(&mut uni).await,
                             StreamKind::Audio => {
                                 while let Ok(Some(pkt)) = read_audio_packet(&mut uni).await {
                                     if let Ok(pcm) = pkt.decode_to_pcm() {
@@ -1799,6 +1967,29 @@ impl<D: PlatformDriver> AppEngine<D> {
                                             };
                                             drv.set_remote_cursor(cur, upd.visible, upd.captured_in_video);
                                         }
+                                        ControlMsg::HostPathFeedback {
+                                            is_relay,
+                                            bbr_bandwidth_bps,
+                                            tx_bps,
+                                            abr_target_bps,
+                                            rtt_ms,
+                                            min_rtt_ms,
+                                            loss_pct,
+                                            app_limited,
+                                        } => {
+                                            if let Some(sess) = sess_fb.upgrade() {
+                                                sess.lock().await.apply_host_path_feedback(
+                                                    is_relay,
+                                                    bbr_bandwidth_bps,
+                                                    tx_bps,
+                                                    abr_target_bps,
+                                                    rtt_ms,
+                                                    min_rtt_ms,
+                                                    loss_pct,
+                                                    app_limited,
+                                                );
+                                            }
+                                        }
                                         _ => {}
                                     }
                                 }
@@ -1809,14 +2000,7 @@ impl<D: PlatformDriver> AppEngine<D> {
                 }
             };
 
-            let fec_metrics = Arc::clone(&rx_metrics);
-            let fec_loop = run_fec_datagram_receiver(conn, hub, move |au| {
-                fec_metrics
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .record(&au);
-                let _ = rx_driver.push_encoded_video_to_window(&au);
-            });
+            let fec_loop = receiver.run(conn, rx_session);
 
             tokio::select! {
                 _ = uni_loop => {}
@@ -1828,6 +2012,11 @@ impl<D: PlatformDriver> AppEngine<D> {
         let tel_session = Arc::clone(&session_arc);
         let tel_metrics = Arc::clone(&video_metrics);
         let tel_tx = self.event_tx.clone();
+        let tel_ctrl_dir = self.ctrl_dir();
+        let tel_host_id = self
+            .active_persisted_target
+            .as_ref()
+            .and_then(|(_, s)| s.parse::<iroh::EndpointId>().ok());
         let telemetry_task = tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(1));
             let mut tick_count: u64 = 0;
@@ -1840,18 +2029,27 @@ impl<D: PlatformDriver> AppEngine<D> {
                     let _ = tel_tx.send(EngineEvent::ControllerDropped);
                     break;
                 }
-                let badge = format_path_badge(&guard.paths());
-                let tel = guard.telemetry_snapshot();
-                let lease_ok = if tick_count % 2 == 1 {
-                    guard.acquire_input_lease(30_000).await.is_ok()
-                } else {
-                    true
-                };
-                drop(guard);
-                if !lease_ok {
-                    let _ = tel_tx.send(EngineEvent::ControllerDropped);
-                    break;
+                if tick_count == 3 {
+                    if let Some(hid) = tel_host_id {
+                        let direct = guard.observed_direct_addrs();
+                        let relays = guard.observed_relay_urls();
+                        if !direct.is_empty() || !relays.is_empty() {
+                            if let Ok(mut store) = TrustStore::load_or_default(&tel_ctrl_dir) {
+                                if store.refresh_known_host_addrs(hid, &direct, &relays) {
+                                    let _ = store.save(&tel_ctrl_dir);
+                                }
+                            }
+                        }
+                    }
                 }
+                let badge = format_path_badge(&guard.paths(), is_auto_policy);
+                let tel = guard.telemetry_snapshot();
+                if tick_count % 2 == 1 && guard.granted_permissions.contains(PermissionMask::INPUT)
+                {
+                    // A read-only viewer or another lease holder is not a disconnect.
+                    let _ = guard.acquire_input_lease(30_000).await;
+                }
+                drop(guard);
                 let (fps, video_bps, width, height, codec_name) = tel_metrics
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -1883,11 +2081,12 @@ impl<D: PlatformDriver> AppEngine<D> {
         self.snapshot.controller_connected = true;
         self.snapshot.reconnecting = false;
         self.snapshot.path_badge = initial_badge;
+        self.snapshot.channel_summary = initial_channel_summary;
         self.snapshot.ctrl_nat_diag_code = endpoint.nat_diagnostics(Some(&session_arc.lock().await.paths())).diag_code;
         self.snapshot.remote_windows = to_remote_views(&remote_nodes);
         self.snapshot.remote_display_scale = remote_scale;
         self.snapshot.remote_display_modes = remote_modes;
-        self.snapshot.status_text.clear();
+        self.snapshot.status_text = setup_status;
 
         self.controller = Some(ActiveController {
             endpoint,
@@ -1895,7 +2094,7 @@ impl<D: PlatformDriver> AppEngine<D> {
             fast_input,
             rx_task,
             telemetry_task,
-            window_geometry_epochs: Arc::new(StdMutex::new(HashMap::new())),
+            window_geometry_epochs: geometry,
             input_seq: Arc::new(AtomicU64::new(0)),
         });
         self.emit_snapshot();
@@ -1907,10 +2106,12 @@ impl<D: PlatformDriver> AppEngine<D> {
         if let Some(c) = self.controller.take() {
             c.telemetry_task.abort();
             c.rx_task.abort();
+            c.session.lock().await.stop_video();
             c.endpoint.close().await;
         }
         self.snapshot.controller_connected = false;
         self.snapshot.path_badge.clear();
+        self.snapshot.channel_summary.clear();
         self.snapshot.remote_display_scale = WinDisplayScaleView::default();
         self.snapshot.remote_display_modes = WinDisplayModesView::default();
         if self.auto_reconnect.load(Ordering::Relaxed) && self.active_persisted_target.is_some() {
@@ -1961,6 +2162,12 @@ impl<D: PlatformDriver> AppEngine<D> {
         let Ok(endpoint) = NnEndpoint::bind(&identity, policy).await else {
             return false;
         };
+        let endpoint = endpoint.with_decoder(CodecCapabilities {
+            hevc_8bit_main: self.driver.probe_hevc_hardware(),
+            max_fps: 144,
+            max_bitrate_mbps: 500,
+            ..Default::default()
+        });
         let label = std::env::var("COMPUTERNAME")
             .or_else(|_| std::env::var("HOSTNAME"))
             .unwrap_or_else(|_| "Windows-NNRemote".into());
@@ -1973,6 +2180,12 @@ impl<D: PlatformDriver> AppEngine<D> {
         .await
         {
             Ok(session) => {
+                let observed_direct = session.observed_direct_addrs();
+                let observed_relays = session.observed_relay_urls();
+                let mut store = TrustStore::load_or_default(&dir).unwrap_or_default();
+                if store.refresh_known_host_addrs(host_id, &observed_direct, &observed_relays) {
+                    let _ = store.save(&dir);
+                }
                 self.attach_controller_session(endpoint, session).await;
                 true
             }
@@ -2023,10 +2236,12 @@ impl<D: PlatformDriver> AppEngine<D> {
         if let Some(c) = self.controller.take() {
             c.telemetry_task.abort();
             c.rx_task.abort();
+            c.session.lock().await.stop_video();
             c.endpoint.close().await;
         }
         self.snapshot.controller_connected = false;
         self.snapshot.path_badge.clear();
+        self.snapshot.channel_summary.clear();
         self.snapshot.remote_windows.clear();
         self.snapshot.remote_display_scale = WinDisplayScaleView::default();
         self.snapshot.remote_display_modes = WinDisplayModesView::default();
@@ -2038,13 +2253,13 @@ impl<D: PlatformDriver> AppEngine<D> {
         let Some(ref c) = self.controller else {
             return;
         };
-        match c
+        let update = c
             .session
             .lock()
             .await
             .set_display_scale(display_index, scale_pct)
-            .await
-        {
+            .await;
+        match update {
             Ok(info) => {
                 self.snapshot.remote_display_scale = WinDisplayScaleView {
                     display_index: info.display_index,
@@ -2087,7 +2302,7 @@ impl<D: PlatformDriver> AppEngine<D> {
         let Some(ref c) = self.controller else {
             return;
         };
-        match c
+        let update = c
             .session
             .lock()
             .await
@@ -2098,8 +2313,8 @@ impl<D: PlatformDriver> AppEngine<D> {
                 refresh_hz,
                 restore_on_disconnect,
             )
-            .await
-        {
+            .await;
+        match update {
             Ok(info) => {
                 let view = to_win_display_modes_view(info);
                 let cur_w = view.current_width;
@@ -2152,17 +2367,24 @@ impl<D: PlatformDriver> AppEngine<D> {
         let Some(ref c) = self.controller else {
             return;
         };
-        let preferred = if self.driver.probe_hevc_hardware() {
-            Some(VideoCodec::Hevc8BitMain)
-        } else {
-            Some(VideoCodec::H264_8Bit)
-        };
-        match c.session.lock().await.subscribe_target(scope, preferred).await {
+        // The Hello exchange already carries the probed decoder capabilities.
+        let preferred = None;
+        let subscription = c
+            .session
+            .lock()
+            .await
+            .subscribe_target(scope, preferred)
+            .await;
+        match subscription {
             Ok((window_epoch, geometry_epoch, profile)) => {
-                c.window_geometry_epochs
+                if c.window_geometry_epochs
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(window_epoch, geometry_epoch);
+                    .unwrap()
+                    .insert(window_epoch, geometry_epoch)
+                    .is_some()
+                {
+                    return;
+                }
                 let tx = self.event_tx.clone();
                 match self.driver.open_remote_window(
                     window_epoch,
@@ -2174,13 +2396,27 @@ impl<D: PlatformDriver> AppEngine<D> {
                     }),
                 ) {
                     Ok(()) => {
-                        self.snapshot.status_text = format!(
-                            "已打开远端窗口（{:?}，epoch={window_epoch}）",
-                            profile.codec
-                        );
+                        let mut session = c.session.lock().await;
+                        let _ = session.request_keyframe(window_epoch, false).await;
+                        let limit = if session.verifies_video_profile {
+                            format!("上限 {} fps", profile.max_fps)
+                        } else {
+                            "帧率上限未确认".into()
+                        };
+                        self.snapshot.status_text =
+                            format!("已打开远端窗口（{:?}，{limit}）", profile.codec);
                     }
                     Err(e) => {
-                        let _ = c.session.lock().await.unsubscribe_target(window_epoch).await;
+                        let _ = c
+                            .session
+                            .lock()
+                            .await
+                            .unsubscribe_target(window_epoch)
+                            .await;
+                        c.window_geometry_epochs
+                            .lock()
+                            .unwrap()
+                            .remove(&window_epoch);
                         self.snapshot.status_text = format!("创建远端窗口失败: {e}");
                     }
                 }
@@ -2328,11 +2564,37 @@ fn format_bps_hud(bps: u64) -> String {
     }
 }
 
+fn classify_remote_path_kind(is_relay: bool, remote_addr: &str) -> (&'static str, &'static str) {
+    if is_relay {
+        return ("Relay", "加密中继");
+    }
+    let raw = remote_addr.strip_prefix("ip:").unwrap_or(remote_addr);
+    if let Ok(sock) = raw.parse::<std::net::SocketAddr>() {
+        if nn_core::policy::is_tailscale_ip(sock.ip()) {
+            return ("Tailscale", "Tailscale 直连");
+        }
+        if nn_core::policy::is_lan_private_ip(sock.ip()) {
+            return ("LAN", "局域网直连");
+        }
+        if sock.is_ipv6() {
+            return ("IPv6", "IPv6 直连");
+        }
+    }
+    ("P2P", "P2P 直连")
+}
+
+fn clean_remote_addr_display(remote_addr: &str) -> &str {
+    remote_addr
+        .strip_prefix("ip:")
+        .or_else(|| remote_addr.strip_prefix("relay:"))
+        .unwrap_or(remote_addr)
+}
+
 fn format_stats_hud_suffix(mode: WinStatsOverlayMode, s: &WinControllerStatsView) -> String {
     match mode {
         WinStatsOverlayMode::Off => String::new(),
         WinStatsOverlayMode::Compact => {
-            let kind = if s.is_relay { "Relay" } else { "P2P" };
+            let (kind, _) = classify_remote_path_kind(s.is_relay, &s.remote_addr);
             let res = if s.width > 0 && s.height > 0 {
                 format!(" · {} {}×{}", s.codec_name, s.width, s.height)
             } else {
@@ -2346,7 +2608,7 @@ fn format_stats_hud_suffix(mode: WinStatsOverlayMode, s: &WinControllerStatsView
             )
         }
         WinStatsOverlayMode::Detailed => {
-            let kind = if s.is_relay { "Relay" } else { "P2P" };
+            let (kind, _) = classify_remote_path_kind(s.is_relay, &s.remote_addr);
             let bbr = s
                 .bbr_bandwidth_bps
                 .filter(|&b| b > 0)
@@ -2369,20 +2631,74 @@ fn format_stats_hud_suffix(mode: WinStatsOverlayMode, s: &WinControllerStatsView
     }
 }
 
-fn format_path_badge(paths: &[nn_core::PathSnapshot]) -> String {
+fn format_path_badge(paths: &[nn_core::PathSnapshot], is_auto: bool) -> String {
     if let Some(sel) = paths.iter().find(|p| p.is_selected).or_else(|| paths.first()) {
-        let kind = if sel.is_relay { "Relay 中继" } else { "直连 P2P" };
-        format!("{kind} · {:.1} ms · {}", sel.rtt_ms, sel.remote_addr)
+        let (_, kind) = classify_remote_path_kind(sel.is_relay, &sel.remote_addr);
+        let addr = clean_remote_addr_display(&sel.remote_addr);
+        let speed = if sel.rx_bps > 0 {
+            format!(" · ↓{}", format_bps_hud(sel.rx_bps))
+        } else {
+            String::new()
+        };
+        let max_bw = if sel.max_bandwidth_bps > 0 {
+            format!(" · 上限 {}", format_bps_hud(sel.max_bandwidth_bps))
+        } else {
+            String::new()
+        };
+        if is_auto {
+            format!("自动优选 · {kind} · {:.1} ms{speed}{max_bw} · {addr}", sel.rtt_ms)
+        } else {
+            format!("{kind} · {:.1} ms{speed}{max_bw} · {addr}", sel.rtt_ms)
+        }
     } else {
         String::new()
     }
+}
+
+fn format_channel_summary(paths: &[nn_core::PathSnapshot], policy: &NetworkPolicy) -> String {
+    let mut lines = Vec::new();
+    for p in paths {
+        let (_, kind) = classify_remote_path_kind(p.is_relay, &p.remote_addr);
+        let mark = if p.is_selected { "●" } else { "○" };
+        let role = if p.is_selected {
+            if matches!(policy, NetworkPolicy::Auto) {
+                "自动优选"
+            } else {
+                "当前使用"
+            }
+        } else if p.is_probed_candidate {
+            "已测通"
+        } else {
+            "待命"
+        };
+        let speed = if p.rx_bps > 0 {
+            format!("↓{}", format_bps_hud(p.rx_bps))
+        } else if p.tx_bps > 0 {
+            format!("↑{}", format_bps_hud(p.tx_bps))
+        } else {
+            "待命".to_string()
+        };
+        let max_bw = format_bps_hud(if p.max_bandwidth_bps > 0 {
+            p.max_bandwidth_bps
+        } else {
+            p.protocol_cap_bps
+        });
+        let bw_prefix = if p.bandwidth_measured { "实测" } else { "上限" };
+        let trap_tag = if p.is_low_bandwidth_trap { " [低延迟窄带宽]" } else { "" };
+        lines.push(format!(
+            "{mark} {kind} [{role}]  速度 {speed}  延迟 {:.1} ms  最大带宽 {bw_prefix} {max_bw}{trap_tag}",
+            p.rtt_ms
+        ));
+    }
+    lines.join("\r\n")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use bytes::Bytes;
-    use nn_win_platform::WinInsets;
+    use nn_win_platform::{WinCodecKind, WinInsets};
+    type MockCapture = (Arc<dyn Fn(EncodedPacket) + Send + Sync>, EncodedPacket);
 
     #[derive(Default)]
     struct MockDriver {
@@ -2391,6 +2707,7 @@ mod tests {
         host_clipboard: StdMutex<String>,
         ctrl_clipboard: StdMutex<String>,
         active_captures: StdMutex<Vec<u64>>,
+        callbacks: StdMutex<HashMap<u64, MockCapture>>,
         last_hud_suffix: StdMutex<String>,
         mock_http_text: StdMutex<HashMap<String, String>>,
         mock_download_bytes: StdMutex<Vec<u8>>,
@@ -2419,23 +2736,17 @@ mod tests {
                 protected_content: false,
             }]
         }
-        fn virtual_desktop_rect(&self) -> WinRect {
-            WinRect {
-                x: 0,
-                y: 0,
-                width: 1920,
-                height: 1080,
-            }
-        }
         fn start_capture(
             &self,
-            window_epoch: u64,
-            _scope: ShareScope,
-            codec: WinCodecKind,
+            spec: &nn_core::CaptureSpec,
             on_packet: Arc<dyn Fn(EncodedPacket) + Send + Sync>,
-        ) {
+            _on_lost: Arc<dyn Fn(u64) + Send + Sync>,
+        ) -> Result<(), String> {
+            let window_epoch = spec.id;
+            let codec = WinCodecKind::H264;
             self.active_captures.lock().unwrap().push(window_epoch);
-            on_packet(EncodedPacket {
+            let packet = EncodedPacket {
+                capture_gen: 1,
                 is_idr: true,
                 pts_us: 1000,
                 codec,
@@ -2444,18 +2755,31 @@ mod tests {
                 visible_width: 800,
                 visible_height: 600,
                 annex_b: Bytes::from_static(&[0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1E]),
-            });
+            };
+            self.callbacks
+                .lock()
+                .unwrap()
+                .insert(window_epoch, (on_packet.clone(), packet.clone()));
+            on_packet(packet);
+            Ok(())
         }
         fn stop_capture(&self, window_epoch: u64) {
+            self.callbacks.lock().unwrap().remove(&window_epoch);
             self.active_captures
                 .lock()
                 .unwrap()
                 .retain(|&w| w != window_epoch);
         }
         fn stop_all_captures(&self) {
+            self.callbacks.lock().unwrap().clear();
             self.active_captures.lock().unwrap().clear();
         }
-        fn request_capture_keyframe(&self, _window_epoch: u64) {}
+        fn request_capture_keyframe(&self, window_epoch: u64) {
+            let cb = self.callbacks.lock().unwrap().get(&window_epoch).cloned();
+            if let Some((cb, pkt)) = cb {
+                cb(pkt);
+            }
+        }
         fn resize_host_window(&self, _hwnd: u64, w: u32, h: u32) -> Option<WinRect> {
             Some(WinRect {
                 x: 100,
@@ -2575,10 +2899,21 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(80)).await;
         assert!(*driver.received_frames.lock().unwrap() >= 1);
 
+        let wire = *engine
+            .controller
+            .as_ref()
+            .unwrap()
+            .window_geometry_epochs
+            .lock()
+            .unwrap()
+            .keys()
+            .next()
+            .unwrap();
+        assert_ne!(wire, 1001);
         // 4. 键鼠输入 + 双向剪贴板
         engine
             .handle_event(EngineEvent::RemoteWindow(RemoteWindowEvent::Input {
-                window_epoch: 1001,
+                window_epoch: wire,
                 event: RemoteInputPacket::KeyDown { hid: 0x04 }, // USB HID 'A'
             }))
             .await;
@@ -2595,7 +2930,7 @@ mod tests {
         // 5. 关闭远端窗口 -> Unsubscribe 释放采集器
         engine
             .handle_event(EngineEvent::RemoteWindow(RemoteWindowEvent::Closed {
-                window_epoch: 1001,
+                window_epoch: wire,
             }))
             .await;
         tokio::time::sleep(Duration::from_millis(40)).await;

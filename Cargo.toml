@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/nn-core",
+    "crates/nn-video-trace",
     "crates/nn-cli",
     "crates/nn-web",
     "crates/nn-jni",
@@ -10,7 +11,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.1"
+version = "0.2.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 
@@ -21,7 +22,7 @@ blake3 = "1.8"
 bytes = "1.10"
 clap = { version = "4.5", features = ["derive"] }
 if-addrs = "0.16"
-iroh = { version = "1.7.0", default-features = false, features = ["tls-ring-ml-kem", "fast-apple-datapath", "portmapper", "unstable-net-report"] }
+iroh = { version = "1.7.0", default-features = false, features = ["tls-ring-ml-kem", "fast-apple-datapath", "portmapper", "unstable-net-report", "unstable-custom-transports"] }
 noq-proto = "1.7.0"
 rand = "0.9"
 serde = { version = "1.0", features = ["derive"] }
@@ -40,3 +41,12 @@ codegen-units = 1
 strip = "symbols"
 panic = "abort"
 
+[profile.dev]
+# Prevent macOS split-debuginfo=unpacked from leaking unbounded orphan .rcgu.o files
+# in target/debug/deps/ (and cross-target debug dirs) across incremental rebuilds.
+# panic!() still prints exact file:line:col; use `--profile dev-debug` when DWARF/lldb is needed.
+debug = 0
+
+[profile.dev-debug]
+inherits = "dev"
+debug = 2

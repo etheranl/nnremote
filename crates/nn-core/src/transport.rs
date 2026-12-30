@@ -1,12 +1,22 @@
+mod host_video;
+#[cfg(test)]
+mod video_tests;
+use crate::{CaptureSpec, VideoPublisher};
+use host_video::VideoPeer;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use iroh::endpoint::{presets, BindOpts, Connection, PortmapperConfig, QuicTransportConfig, RecvStream};
+use iroh::endpoint::transports::{
+    Addr as IrohTransportAddr, PathSelection, PathSelectionContext, PathSelectionData, PathSelector,
+};
+use iroh::endpoint::{
+    presets, BindOpts, Connection, PortmapperConfig, QuicTransportConfig, RecvStream,
+};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, TransportAddr, Watcher};
 use noq_proto::congestion::{Bbr3Config, CubicConfig};
 use serde::{Deserialize, Serialize};
@@ -16,10 +26,7 @@ use tracing::{info, warn};
 use crate::abr::{AbrController, AbrObservation};
 use crate::audio::{write_audio_packet, AudioPacket};
 use crate::error::{NnError, Result};
-use crate::fec::{
-    encode_au_to_fec_datagrams_with_mtu, FecFrameReassembler, FecShardHeader, FEC_DATAGRAM_MAGIC,
-    MAX_FEC_FRAME_BYTES,
-};
+use crate::fec::{FecFrameReassembler, FEC_DATAGRAM_MAGIC};
 use crate::file_transfer::{
     default_downloads_dir, receive_file_stream, send_file_stream, FileTransferHeader,
     ReceivedFileInfo,
@@ -29,19 +36,19 @@ use crate::identity::{
     now_unix_secs, DeviceIdentity, PairingTicket, PermissionMask, TicketRegistry, TrustStore,
 };
 use crate::media::{
-    negotiate_video_profile, read_video_frame, read_video_segment_header, write_video_frame,
-    write_video_frame_with_buf, write_video_segment_header, EncodedAccessUnit, FrameKind,
-    NegotiatedVideoProfile, VideoCodec, VideoReceiverHub, VideoSegmentHeader,
-    VIDEO_RESET_STALE_SEGMENT,
+    read_video_frame, read_video_segment_header, write_video_frame, write_video_segment_header,
+    EncodedAccessUnit, FrameKind, NegotiatedVideoProfile, VideoCodec, VideoColorSpace,
+    VideoReceiverHub, VideoSegmentHeader, VIDEO_RESET_STALE_SEGMENT,
 };
+pub use host_video::notify_display_color_change;
 use crate::policy::{
     compact_ticket_addrs, discover_bind_targets, extract_allowed_direct_addrs, NetworkPolicy,
 };
 use crate::proto::{
     read_control_msg, read_fast_input, read_stream_kind, write_control_msg, write_fast_input,
-    write_stream_kind, AuthMode, CodecCapabilities, ControlMsg, DisplayModesInfo,
-    DisplayScaleInfo, FastInputPacket, InputAction, StreamKind, StreamPreferences, ALPN,
-    MAX_CONTROL_FRAME_BYTES, PROTOCOL_MAJOR, PROTOCOL_MINOR, TLS_EXPORTER_LABEL,
+    write_stream_kind, AuthMode, CodecCapabilities, ControlMsg, DisplayModesInfo, DisplayScaleInfo,
+    FastInputPacket, InputAction, StreamKind, StreamPreferences, ALPN, MAX_CONTROL_FRAME_BYTES,
+    PROTOCOL_MAJOR, PROTOCOL_MINOR, TLS_EXPORTER_LABEL,
 };
 use crate::session::{EpochStamp, SessionAuthority};
 use crate::window::{ContentInsets, CursorShapeUpdate, ShareScope, WindowGeometryAck, WindowNode};
@@ -69,12 +76,18 @@ pub struct SegmentRxSummary {
     pub ended_by_reset: bool,
 }
 
-/// `NnEndpoint` 启动选项（支持切换拥塞控制算法与可选固定 UDP 监听端口）。
+/// `NnEndpoint` 启动选项（支持切换拥塞控制算法、可选固定 UDP 监听端口与本地发现）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EndpointBindOptions {
     pub congestion: CongestionMode,
     /// 可选固定 UDP 监听端口（`0` = 系统自动分配；非零如 `8000` 便于路由器端口转发，实现类似 Parsec 的 100% 稳定直连）。
     pub udp_port: u16,
+    /// 被控端自动模式（`udp_port == 0`）优先绑定由 `EndpointId` 派生的稳定端口，冲突时自动回退系统随机端口 `0`。
+    pub prefer_stable_port: bool,
+    /// 是否在允许的局域网/Tailscale 网卡上启动 `NND1` 本地发现应答器（仅被控端 Host 开启）。
+    pub enable_local_discovery: bool,
+    /// 是否在绑定后短暂等待 Home Relay 就绪（被控端启动签发带中继 URL 的票据时开启；控制端直连拨号不阻塞）。
+    pub wait_for_relay_online: bool,
 }
 
 impl Default for EndpointBindOptions {
@@ -82,11 +95,14 @@ impl Default for EndpointBindOptions {
         Self {
             congestion: CongestionMode::Bbr3,
             udp_port: 0,
+            prefer_stable_port: false,
+            enable_local_discovery: false,
+            wait_for_relay_online: false,
         }
     }
 }
 
-/// 实时路径观测快照（用于 D2 实证直连 vs 中继，不靠 IP 瞎猜）。
+/// 实时路径观测快照（用于展示直连 vs 中继，以及各通道实时速度、延迟与最大带宽）。
 #[derive(Debug, Clone, Serialize)]
 pub struct PathSnapshot {
     pub remote_addr: String,
@@ -94,6 +110,31 @@ pub struct PathSnapshot {
     pub is_direct_ip: bool,
     pub is_relay: bool,
     pub rtt_ms: f64,
+    /// 当前该通道实时下行速率（bps）。
+    pub rx_bps: u64,
+    /// 当前该通道实时上行速率（bps）。
+    pub tx_bps: u64,
+    /// 当前会话该通道实测最高速率（bps）。
+    pub peak_bps: u64,
+    /// 该通道可用/估算最大带宽（bps）：优先使用 Host 发送侧实测 BBRv3 瓶颈带宽或主动测速结果；
+    /// 尚未实测时为协议/BDP 上限（由 `bandwidth_measured` 明确区分）。
+    pub max_bandwidth_bps: u64,
+    /// 该通道协议硬顶带宽（bps：中继 12 Mbps，直连最高 500 Mbps）。
+    pub protocol_cap_bps: u64,
+    /// 当前拥塞窗口（bytes）。
+    pub cwnd_bytes: u64,
+    /// 该通道丢包率（百分比 0.0..=100.0）。
+    pub loss_pct: f32,
+    /// 若为 `true`，表示来自本地 `NND1` 实测可达的备选通道（尚未切换到 QUIC 主路径）。
+    pub is_probed_candidate: bool,
+    /// Host 发送侧实测 BBRv3 瓶颈带宽（bps，0 表示暂无有效非空闲实测样本）。
+    pub host_bbr_bandwidth_bps: u64,
+    /// Host 发送侧观测到的排队延迟膨胀 ΔRTT（ms）。
+    pub queue_delay_ms: f64,
+    /// `true` 表示 `max_bandwidth_bps` 来自真实流量/主动测速测量，而非仅协议上限。
+    pub bandwidth_measured: bool,
+    /// `true` 表示该通道属于「低延迟但低带宽」受限通道（延迟 < 25ms 且实测带宽 < 35 Mbps）。
+    pub is_low_bandwidth_trap: bool,
 }
 
 /// 被控端（Host）当前实时连入的一条控制端会话信息（供被控端界面与浮动状态条展示来源设备、网速与延迟，支持一键踢断）。
@@ -196,12 +237,131 @@ pub fn classify_nat_diag_code(
     "PROBING"
 }
 
+/// 策略级 QUIC 多路径选择器：
+/// 1. 严格执行 `NetworkPolicy` 边界——例如 `PublicP2P` 绝不允许在打洞阶段“串线”切到局域网私网段或 Tailscale IP；
+/// 2. 消除 iroh 默认 `-3ms` IPv6 偏置导致的“慢速 Tailscale IPv6 压过千兆有线局域网 IPv4 / Tailscale IPv4”问题；
+/// 3. 同级路径保留 5ms 粘滞防抖，跨级切换（中继 -> 直连，或当前路径被策略禁止）立即生效。
+#[derive(Debug, Clone)]
+pub(crate) struct PolicyPathSelector {
+    policy: NetworkPolicy,
+}
+
+impl PolicyPathSelector {
+    pub(crate) fn new(policy: NetworkPolicy) -> Self {
+        Self { policy }
+    }
+
+    pub(crate) fn classify_allowed(&self, remote: &IrohTransportAddr) -> Option<(u8, i128)> {
+        match remote {
+            IrohTransportAddr::Ip(sock) => {
+                let ip = sock.ip();
+                if !self.policy.is_ip_allowed(ip) {
+                    return None;
+                }
+                let bias_ms: i128 = match self.policy {
+                    NetworkPolicy::Auto | NetworkPolicy::AllowSelfHostedWan { .. } => {
+                        if crate::policy::is_lan_private_ip(ip) {
+                            -2 // 局域网无隧道封装且 MTU 1500，在相近延迟下略优先
+                        } else if crate::policy::is_tailscale_ip(ip) {
+                            if ip.is_ipv4() { 0 } else { 1 }
+                        } else if ip.is_ipv6() {
+                            1
+                        } else {
+                            2
+                        }
+                    }
+                    NetworkPolicy::LanAndTailnet => {
+                        if crate::policy::is_lan_private_ip(ip) {
+                            -2
+                        } else if ip.is_ipv4() {
+                            0
+                        } else {
+                            1
+                        }
+                    }
+                    NetworkPolicy::TailnetOnly => {
+                        // 实测 Tailscale IPv4 吞吐显著高于 IPv6，避免默认 IPv6 偏置反客为主
+                        if ip.is_ipv4() { -1 } else { 0 }
+                    }
+                    NetworkPolicy::LanOnly | NetworkPolicy::LoopbackOnly => 0,
+                    NetworkPolicy::PublicP2P => {
+                        // 公网直连内轻微优先 IPv6（免 NAT），但绝不放行任何内网/Tailscale
+                        if ip.is_ipv6() { -1 } else { 0 }
+                    }
+                };
+                Some((0, bias_ms * 1_000_000))
+            }
+            IrohTransportAddr::Relay(..) => {
+                if self.policy.allow_relays() {
+                    Some((1, 0))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
+impl PathSelector for PolicyPathSelector {
+    fn select(&self, ctx: &PathSelectionContext<'_>) -> PathSelection {
+        const RTT_SWITCHING_MIN_NS: i128 = 5_000_000;
+        let current = ctx.current();
+        let mut best: Option<(PathSelectionData<'_>, (u8, i128))> = None;
+        let mut current_key: Option<(u8, i128)> = None;
+
+        for psd in ctx.paths() {
+            let network_path = psd.network_path();
+            let remote = network_path.remote();
+            let Some((tier, bias_ns)) = self.classify_allowed(&remote) else {
+                continue;
+            };
+            let Some(stats) = psd.stats() else {
+                continue;
+            };
+            let key = (tier, (stats.rtt.as_nanos() as i128).saturating_add(bias_ns));
+            if Some(network_path) == current && current_key.is_none_or(|c| key < c) {
+                current_key = Some(key);
+            }
+            if best.as_ref().is_none_or(|(_, b)| key < *b) {
+                best = Some((psd, key));
+            }
+        }
+
+        let mut selection = PathSelection::none();
+        let Some((best_psd, (best_tier, best_biased))) = best else {
+            return selection;
+        };
+        let Some((current_tier, current_biased)) = current_key else {
+            // 当前尚无选中路径，或原选中路径不被当前策略允许 -> 立即切换
+            selection.set(&best_psd);
+            return selection;
+        };
+        if current_tier != best_tier
+            || best_biased.saturating_add(RTT_SWITCHING_MIN_NS) <= current_biased
+        {
+            selection.set(&best_psd);
+        }
+        selection
+    }
+}
+
 /// 包装单 `iroh::Endpoint` 与本地网络策略。
 pub struct NnEndpoint {
     endpoint: Endpoint,
     policy: NetworkPolicy,
     bound_addrs: Vec<SocketAddr>,
     portmapper_enabled: bool,
+    decode_capabilities: CodecCapabilities,
+    lan_discovery_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for NnEndpoint {
+    fn drop(&mut self) {
+        if let Some(task) = self.lan_discovery_task.take() {
+            task.abort();
+        }
+    }
 }
 
 impl NnEndpoint {
@@ -225,6 +385,27 @@ impl NnEndpoint {
         .await
     }
 
+    /// 被控端专用绑定入口：当 `udp_port == 0` 时优先使用稳定设备派生端口（冲突自动回退 `0`），
+    /// 并开启 `NND1` 本地局域网/Tailscale 发现应答与 Home Relay 就绪等待。
+    pub async fn bind_host(
+        identity: &DeviceIdentity,
+        policy: NetworkPolicy,
+        udp_port: u16,
+    ) -> Result<Self> {
+        Self::bind_with_options(
+            identity,
+            policy,
+            EndpointBindOptions {
+                congestion: CongestionMode::Bbr3,
+                udp_port,
+                prefer_stable_port: udp_port == 0,
+                enable_local_discovery: true,
+                wait_for_relay_online: true,
+            },
+        )
+        .await
+    }
+
     /// 按 `docs/ARCHITECTURE.md §3.1` 从 `presets::Minimal` 构建受策略硬约束的单 `iroh::Endpoint`，
     /// 并支持显式切换 `CUBIC` / `BBR3` 拥塞控制（同时放宽并发单向流上限供多窗口闭合 GOP 使用）。
     pub async fn bind_with_congestion(
@@ -238,56 +419,65 @@ impl NnEndpoint {
             EndpointBindOptions {
                 congestion,
                 udp_port: 0,
+                ..Default::default()
             },
         )
         .await
     }
 
-    /// 构建受网络策略硬约束的单 `iroh::Endpoint`：
-    /// - 公网模式（`PublicP2P` / `AllowSelfHostedWan`）自动开启 UPnP / NAT-PMP / PCP `portmapper` 并支持可选固定 UDP 端口；
-    /// - 私网隔离模式（`TailnetOnly` / `LanAndTailnet` / `LoopbackOnly`）强制禁用 `portmapper` 与一切外网探测（Fail-Closed）。
-    pub async fn bind_with_options(
+    async fn bind_endpoint_inner(
         identity: &DeviceIdentity,
-        policy: NetworkPolicy,
-        bind_opts: EndpointBindOptions,
-    ) -> Result<Self> {
-        // 超低延迟远控 QUIC 传输参数调优：
+        policy: &NetworkPolicy,
+        congestion: CongestionMode,
+        effective_udp_port: u16,
+        wait_for_relay_online: bool,
+    ) -> Result<(Endpoint, Vec<SocketAddr>, bool)> {
+        // 超低延迟高规格远控 QUIC 传输参数调优（4K144 / 500 Mbps / RD-022）：
         // - `initial_rtt = 15ms`：跳过 RFC 默认 333ms 慢启动估测；
-        // - `16 MiB` 发送/接收流控窗口 + `8 MiB` 单流窗口：杜绝 4K60/120Hz 突发流控停顿；
-        // - `256 KiB` RFC 9221 Datagram 缓冲：支撑零队头阻塞的 1000Hz 鼠标移动；
+        // - `512 KiB` 初始拥塞窗口：消除首个 400 KiB+ 4K IDR 的慢启动停顿（目标 < 45ms）；
+        // - `send_window` 维持 `16 MiB`（仅作传输层字节容量约束，不以字节窗推时延上界）；
+        // - `stream_receive_window = 16 MiB` / `receive_window = 32 MiB`：支撑 500 Mbps 单流与多窗口；
+        // - `512 KiB` Datagram 发送/接收缓冲：防止 216 KiB × 1.25 = 270 KiB FEC 尾片本地丢弃；
         // - `5s` NAT 保活心跳：防止移动网络/CGNAT 映射静默老化断连。
         let mut qcfg = QuicTransportConfig::builder()
             .max_concurrent_uni_streams(256u32.into())
             .max_concurrent_bidi_streams(64u32.into())
             .initial_rtt(Duration::from_millis(15))
-            .stream_receive_window((8u32 * 1024 * 1024).into())
-            .receive_window((16u32 * 1024 * 1024).into())
+            .stream_receive_window((16u32 * 1024 * 1024).into())
+            .receive_window((32u32 * 1024 * 1024).into())
             .send_window(16 * 1024 * 1024)
             .keep_alive_interval(Duration::from_secs(5))
-            .datagram_receive_buffer_size(Some(256 * 1024))
-            .datagram_send_buffer_size(256 * 1024);
-        qcfg = match bind_opts.congestion {
+            .datagram_receive_buffer_size(Some(512 * 1024))
+            .datagram_send_buffer_size(512 * 1024);
+        const VIDEO_INITIAL_CWND: u64 = 512 * 1024;
+        qcfg = match congestion {
             CongestionMode::Cubic => {
-                qcfg.congestion_controller_factory(Arc::new(CubicConfig::default()))
+                let mut cfg = CubicConfig::default();
+                cfg.initial_window(VIDEO_INITIAL_CWND);
+                qcfg.congestion_controller_factory(Arc::new(cfg))
             }
             CongestionMode::Bbr3 => {
-                qcfg.congestion_controller_factory(Arc::new(Bbr3Config::default()))
+                let mut cfg = Bbr3Config::default();
+                cfg.initial_window(VIDEO_INITIAL_CWND);
+                qcfg.congestion_controller_factory(Arc::new(cfg))
             }
         };
 
-        let mut builder = match &policy {
-            NetworkPolicy::PublicP2P => Endpoint::builder(presets::N0),
+        let mut builder = match policy {
+            NetworkPolicy::Auto | NetworkPolicy::PublicP2P => Endpoint::builder(presets::N0),
             _ => Endpoint::builder(presets::Minimal),
         }
         .secret_key(identity.secret_key())
         .alpns(vec![ALPN.to_vec()])
-        .transport_config(qcfg.build());
+        .transport_config(qcfg.build())
+        .path_selector(Arc::new(PolicyPathSelector::new(policy.clone())));
 
-        let portmapper_enabled = match &policy {
-            NetworkPolicy::TailnetOnly
+        let portmapper_enabled = match policy {
+            NetworkPolicy::LanOnly
+            | NetworkPolicy::TailnetOnly
             | NetworkPolicy::LanAndTailnet
             | NetworkPolicy::LoopbackOnly => {
-                let targets = discover_bind_targets(&policy)?;
+                let targets = discover_bind_targets(policy)?;
                 builder = builder
                     .clear_ip_transports()
                     .clear_relay_transports()
@@ -300,7 +490,10 @@ impl NnEndpoint {
                         .set_is_default_route(false)
                         .set_is_required(false);
                     builder = builder
-                        .bind_addr_with_opts(SocketAddr::new(target.ip, bind_opts.udp_port), opts)
+                        .bind_addr_with_opts(
+                            SocketAddr::new(target.ip, effective_udp_port),
+                            opts,
+                        )
                         .map_err(|e| {
                             NnError::Transport(format!(
                                 "绑定受限网卡 {} ({}/{}) 失败: {e}",
@@ -321,57 +514,63 @@ impl NnEndpoint {
                     builder = builder.relay_mode(RelayMode::Custom(relay_map));
                 }
                 builder = builder.portmapper_config(PortmapperConfig::default());
-                if bind_opts.udp_port > 0 {
+                if effective_udp_port > 0 {
                     builder = builder
                         .clear_ip_transports()
                         .bind_addr(SocketAddr::new(
                             IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-                            bind_opts.udp_port,
+                            effective_udp_port,
                         ))
                         .map_err(|e| {
                             NnError::Transport(format!(
                                 "绑定固定 IPv4 UDP 端口 {} 失败: {e}",
-                                bind_opts.udp_port
+                                effective_udp_port
                             ))
                         })?
                         .bind_addr_with_opts(
-                            SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), bind_opts.udp_port),
+                            SocketAddr::new(
+                                IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+                                effective_udp_port,
+                            ),
                             BindOpts::default().set_is_required(false),
                         )
                         .map_err(|e| {
                             NnError::Transport(format!(
                                 "绑定固定 IPv6 UDP 端口 {} 失败: {e}",
-                                bind_opts.udp_port
+                                effective_udp_port
                             ))
                         })?;
                 }
                 true
             }
-            NetworkPolicy::PublicP2P => {
+            NetworkPolicy::Auto | NetworkPolicy::PublicP2P => {
                 // presets::N0 已自动配置全球免费 RelayMode::Default + Pkarr/DNS 加密地址发现 + UDP 打洞直连。
                 // 开启 portmapper (UPnP / NAT-PMP / PCP) 自动为家用路由器开洞，拉齐并超越 Parsec 家用直连率。
                 builder = builder.portmapper_config(PortmapperConfig::default());
-                if bind_opts.udp_port > 0 {
+                if effective_udp_port > 0 {
                     builder = builder
                         .clear_ip_transports()
                         .bind_addr(SocketAddr::new(
                             IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-                            bind_opts.udp_port,
+                            effective_udp_port,
                         ))
                         .map_err(|e| {
                             NnError::Transport(format!(
                                 "绑定固定 IPv4 UDP 端口 {} 失败: {e}",
-                                bind_opts.udp_port
+                                effective_udp_port
                             ))
                         })?
                         .bind_addr_with_opts(
-                            SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), bind_opts.udp_port),
+                            SocketAddr::new(
+                                IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+                                effective_udp_port,
+                            ),
                             BindOpts::default().set_is_required(false),
                         )
                         .map_err(|e| {
                             NnError::Transport(format!(
                                 "绑定固定 IPv6 UDP 端口 {} 失败: {e}",
-                                bind_opts.udp_port
+                                effective_udp_port
                             ))
                         })?;
                 }
@@ -384,13 +583,13 @@ impl NnEndpoint {
             .await
             .map_err(|e| NnError::Transport(format!("启动 iroh::Endpoint 失败: {e}")))?;
 
-        // 启用 Relay 的策略（PublicP2P / 自建 WAN 中继）短暂等待最多 2.5s 完成最近 Home Relay 握手，
-        // 若当前无外网（纯离线局域网）则优雅超时继续，绝不阻塞局域网直连。
-        if policy.allow_relays() {
+        // 被控端在启用 Relay 的策略下短暂等待最多 2.5s 完成最近 Home Relay 握手，便于票据携带中继 URL；
+        // 控制端拨号时不阻塞等待，立即并发直连探测与中继协商，离线局域网毫秒级秒连。
+        if wait_for_relay_online && policy.allow_relays() {
             let _ = tokio::time::timeout(Duration::from_millis(2500), endpoint.online()).await;
         }
 
-        let bound_addrs = extract_allowed_direct_addrs(&policy, &endpoint.addr());
+        let bound_addrs = extract_allowed_direct_addrs(policy, &endpoint.addr());
         if bound_addrs.is_empty() && !policy.allow_relays() {
             endpoint.close().await;
             return Err(NnError::PolicyDenied(format!(
@@ -399,12 +598,83 @@ impl NnEndpoint {
             )));
         }
 
+        Ok((endpoint, bound_addrs, portmapper_enabled))
+    }
+
+    /// 构建受网络策略硬约束的单 `iroh::Endpoint`：
+    /// - 自动模式 / 自建中继（`PublicP2P` / `AllowSelfHostedWan`）自动开启 UPnP / NAT-PMP / PCP `portmapper` 并支持可选固定 UDP 端口；
+    /// - 私网隔离模式（`TailnetOnly` / `LanAndTailnet` / `LoopbackOnly`）强制禁用 `portmapper` 与一切外网探测（Fail-Closed）。
+    pub async fn bind_with_options(
+        identity: &DeviceIdentity,
+        policy: NetworkPolicy,
+        bind_opts: EndpointBindOptions,
+    ) -> Result<Self> {
+        let (endpoint, bound_addrs, portmapper_enabled) = if bind_opts.udp_port == 0
+            && bind_opts.prefer_stable_port
+            && !matches!(policy, NetworkPolicy::LoopbackOnly)
+        {
+            let stable_port = crate::policy::stable_auto_host_port(&identity.endpoint_id());
+            match Self::bind_endpoint_inner(
+                identity,
+                &policy,
+                bind_opts.congestion,
+                stable_port,
+                bind_opts.wait_for_relay_online,
+            )
+            .await
+            {
+                Ok(res) => res,
+                Err(err) => {
+                    info!(
+                        stable_port,
+                        error = %err,
+                        "稳定自动端口不可用，回退系统随机 UDP 端口 0"
+                    );
+                    Self::bind_endpoint_inner(
+                        identity,
+                        &policy,
+                        bind_opts.congestion,
+                        0,
+                        bind_opts.wait_for_relay_online,
+                    )
+                    .await?
+                }
+            }
+        } else {
+            Self::bind_endpoint_inner(
+                identity,
+                &policy,
+                bind_opts.congestion,
+                bind_opts.udp_port,
+                bind_opts.wait_for_relay_online,
+            )
+            .await?
+        };
+
+        let lan_discovery_task = if bind_opts.enable_local_discovery {
+            crate::lan_discovery::spawn_responder(
+                endpoint.clone(),
+                policy.clone(),
+                crate::lan_discovery::NN_LAN_DISCOVERY_PORT,
+            )
+        } else {
+            None
+        };
+
         Ok(Self {
             endpoint,
             policy,
             bound_addrs,
             portmapper_enabled,
+            decode_capabilities: CodecCapabilities::default(),
+            lan_discovery_task,
         })
+    }
+
+    /// Publish only decoder profiles that the controller has actually verified.
+    pub fn with_decoder(mut self, capabilities: CodecCapabilities) -> Self {
+        self.decode_capabilities = capabilities;
+        self
     }
 
     pub fn endpoint(&self) -> &Endpoint {
@@ -441,11 +711,8 @@ impl NnEndpoint {
     /// 采集实时 NAT / UPnP / IPv6 / 活动路径诊断报告。
     pub fn nat_diagnostics(&self, paths: Option<&[PathSnapshot]>) -> NatDiagnostics {
         let report = self.endpoint.net_report().get();
-        let selected = paths.and_then(|list| {
-            list.iter()
-                .find(|p| p.is_selected)
-                .or_else(|| list.first())
-        });
+        let selected =
+            paths.and_then(|list| list.iter().find(|p| p.is_selected).or_else(|| list.first()));
         let (active_path_kind, active_rtt_ms) = match selected {
             Some(p) if p.is_direct_ip => ("direct".to_string(), Some(p.rtt_ms)),
             Some(p) if p.is_relay => ("relay".to_string(), Some(p.rtt_ms)),
@@ -453,7 +720,10 @@ impl NnEndpoint {
         };
         let is_private_policy = matches!(
             self.policy,
-            NetworkPolicy::TailnetOnly | NetworkPolicy::LanAndTailnet | NetworkPolicy::LoopbackOnly
+            NetworkPolicy::LanOnly
+                | NetworkPolicy::TailnetOnly
+                | NetworkPolicy::LanAndTailnet
+                | NetworkPolicy::LoopbackOnly
         );
         let (udp_v4, udp_v6, symmetric_nat, captive_portal, global_v4, global_v6, preferred_relay) =
             match report.as_ref() {
@@ -510,7 +780,7 @@ impl NnEndpoint {
         direct_addrs = compact_ticket_addrs(&direct_addrs);
         let relay_urls = match &self.policy {
             NetworkPolicy::AllowSelfHostedWan { relay_urls } => relay_urls.clone(),
-            NetworkPolicy::PublicP2P => live_addr
+            NetworkPolicy::Auto | NetworkPolicy::PublicP2P => live_addr
                 .relay_urls()
                 .take(1)
                 .map(ToString::to_string)
@@ -534,8 +804,10 @@ impl NnEndpoint {
         Ok(out)
     }
 
-    /// 读取当前 QUIC 连接全部候选路径与实际选中路径（直连 / Relay + RTT）。
+    /// 读取当前 QUIC 连接全部候选路径与实际选中路径（直连 / Relay + 实时 RTT 与最大带宽估算）。
     pub fn inspect_paths(conn: &Connection) -> Vec<PathSnapshot> {
+        const DEFAULT_DIRECT_CAP_BPS: u64 = 500_000_000;
+        let relay_cap_bps = u64::from(host_video::RELAY_HARD_CAP_BPS);
         conn.paths()
             .iter()
             .map(|p| {
@@ -544,25 +816,95 @@ impl NnEndpoint {
                     TransportAddr::Relay(url) => format!("relay:{url}"),
                     other => format!("{other:?}"),
                 };
+                let ps = p.stats();
+                let rtt_ms = ps.rtt.as_secs_f64() * 1000.0;
+                let protocol_cap_bps = if p.is_relay() {
+                    relay_cap_bps
+                } else {
+                    DEFAULT_DIRECT_CAP_BPS
+                };
+                let max_bandwidth_bps = estimate_path_max_bandwidth_bps(
+                    ps.bandwidth_estimate,
+                    ps.cwnd,
+                    rtt_ms,
+                    0,
+                    protocol_cap_bps,
+                );
                 PathSnapshot {
                     remote_addr,
                     is_selected: p.is_selected(),
                     is_direct_ip: p.is_ip(),
                     is_relay: p.is_relay(),
-                    rtt_ms: p.rtt().as_secs_f64() * 1000.0,
+                    rtt_ms,
+                    rx_bps: 0,
+                    tx_bps: 0,
+                    peak_bps: 0,
+                    max_bandwidth_bps,
+                    protocol_cap_bps,
+                    cwnd_bytes: ps.cwnd,
+                    loss_pct: 0.0,
+                    is_probed_candidate: false,
+                    host_bbr_bandwidth_bps: 0,
+                    queue_delay_ms: 0.0,
+                    bandwidth_measured: false,
+                    is_low_bandwidth_trap: false,
                 }
             })
             .collect()
     }
 
-    pub async fn close(self) {
+    pub async fn close(mut self) {
+        if let Some(task) = self.lan_discovery_task.take() {
+            task.abort();
+        }
         self.endpoint.close().await;
     }
 }
 
+/// 目标显示器实时动态范围与参考白状态（由平台 `HostHooks` 实时查询）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TargetDisplayState {
+    pub hdr_active: bool,
+    pub sdr_white_nits: u16,
+    pub max_luminance_nits: u16,
+}
+
 /// 原生平台宿主回调（由 macOS Swift / Windows 原生壳实现）。
 pub trait HostHooks: Send + Sync {
-    fn on_subscribe(&self, _window_epoch: u64, _scope: ShareScope, _profile: &NegotiatedVideoProfile) {}
+    /// Only adapters which confirm actual encoder startup may advertise minor >= 1.
+    fn verifies_video_profile(&self) -> bool {
+        false
+    }
+    /// 查询目标显示器当前是否开启系统 HDR 及参考白点（默认返回 SDR）。
+    fn query_target_display_state(&self, _scope: ShareScope) -> TargetDisplayState {
+        TargetDisplayState::default()
+    }
+    fn prepare_capture(&self, _spec: &CaptureSpec) -> Result<()> {
+        Ok(())
+    }
+    // Called after all slow preparation. The platform can hold its ready-frame locks
+    // across this small, synchronous routing transaction to fence late invalidation.
+    fn commit_prepared(
+        &self,
+        _specs: &[CaptureSpec],
+        commit: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<()> {
+        commit()
+    }
+    fn cancel_prepared_capture(&self, _id: u64) {}
+    fn activate_capture(&self, spec: &CaptureSpec) {
+        self.on_subscribe(spec.id, spec.scope, &spec.profile);
+    }
+    fn on_target_bitrate(&self, _id: u64, bitrate: u32, fec: u8) {
+        self.on_bitrate_target(bitrate, fec);
+    }
+    fn on_subscribe(
+        &self,
+        _window_epoch: u64,
+        _scope: ShareScope,
+        _profile: &NegotiatedVideoProfile,
+    ) {
+    }
     fn on_unsubscribe(&self, _window_epoch: u64) {}
     fn on_resize(&self, _window_epoch: u64, _logical_width: u32, _logical_height: u32) {}
     fn on_keyframe_requested(&self, _window_epoch: u64, _due_to_congestion: bool) {}
@@ -621,6 +963,7 @@ pub trait HostHooks: Send + Sync {
 }
 
 struct LiveHostSession {
+    video: VideoPeer,
     session_id: u64,
     peer_id: String,
     client_label: String,
@@ -643,7 +986,9 @@ impl LiveHostSession {
         let sent_pkts = st.sent_packets;
         let lost_pkts = st.lost_packets;
 
-        let dt = now.saturating_duration_since(self.prev_sample.0).as_secs_f64();
+        let dt = now
+            .saturating_duration_since(self.prev_sample.0)
+            .as_secs_f64();
         if dt >= 0.25 {
             let d_tx = tx_bytes.saturating_sub(self.prev_sample.1);
             let d_rx = rx_bytes.saturating_sub(self.prev_sample.2);
@@ -660,7 +1005,10 @@ impl LiveHostSession {
         }
 
         let paths = NnEndpoint::inspect_paths(&self.conn);
-        let sel = paths.iter().find(|p| p.is_selected).or_else(|| paths.first());
+        let sel = paths
+            .iter()
+            .find(|p| p.is_selected)
+            .or_else(|| paths.first());
         let (remote_addr, is_relay, rtt_ms) = sel
             .map(|p| (p.remote_addr.clone(), p.is_relay, p.rtt_ms))
             .unwrap_or_else(|| (String::new(), false, 0.0));
@@ -692,7 +1040,7 @@ pub struct HostState {
     pub host_id: EndpointId,
     pub host_capabilities: CodecCapabilities,
     pub windows: Vec<WindowNode>,
-    pub video_tx: tokio::sync::broadcast::Sender<Arc<EncodedAccessUnit>>,
+    video_tx: VideoPublisher,
     pub audio_tx: tokio::sync::broadcast::Sender<Arc<AudioPacket>>,
     pub push_tx: tokio::sync::broadcast::Sender<ControlMsg>,
     pub hooks: Option<Arc<dyn HostHooks>>,
@@ -716,7 +1064,7 @@ impl std::fmt::Debug for HostState {
 
 impl HostState {
     pub fn new(host_id: EndpointId, trust: TrustStore) -> Self {
-        let (video_tx, _) = tokio::sync::broadcast::channel(128);
+        let video_tx = VideoPublisher::default();
         let (audio_tx, _) = tokio::sync::broadcast::channel(128);
         let (push_tx, _) = tokio::sync::broadcast::channel(64);
         Self {
@@ -737,11 +1085,16 @@ impl HostState {
         }
     }
 
+    pub fn has_active_sessions(&self) -> bool {
+        !self.active_sessions.is_empty()
+    }
+
     /// 返回当前所有实时连入本机的控制端会话列表（按连入时间升序），自动刷新每条连接的实时网速、延迟与路径。
     pub fn active_sessions_snapshot(&mut self) -> Vec<ActiveSessionInfo> {
         let mut out: Vec<ActiveSessionInfo> = self
             .active_sessions
             .values_mut()
+            .filter(|s| s.conn.close_reason().is_none())
             .map(|s| s.snapshot())
             .collect();
         out.sort_by_key(|s| s.session_id);
@@ -750,26 +1103,62 @@ impl HostState {
 
     /// 主动踢断指定 `session_id` 的在线控制端连接（不吊销长期信任，仅断开当前会话）。
     pub fn disconnect_session(&mut self, session_id: u64) -> bool {
-        if let Some(sess) = self.active_sessions.remove(&session_id) {
+        if let Some(sess) = self.active_sessions.get(&session_id) {
             sess.conn.close(0u32.into(), b"host_disconnected");
+            let retired = self.stop_routes(session_id);
+            let keys = self.authority.revoke_session(session_id);
+            if let Some(h) = self.hooks.clone() {
+                if !keys.is_empty() {
+                    h.on_release_keys(&keys);
+                }
+                for id in retired {
+                    h.on_unsubscribe(id);
+                }
+            }
             true
         } else {
             false
         }
     }
 
+    /// 回收底层 QUIC 连接已断开但异步清理任务尚未收尾的僵死会话，避免重连控制端被旧会话输入租约锁死。
+    pub(super) fn prune_closed_sessions(
+        &mut self,
+    ) -> (Vec<u32>, Vec<u64>, Option<Arc<dyn HostHooks>>) {
+        let closed_sids: Vec<u64> = self
+            .active_sessions
+            .iter()
+            .filter_map(|(&sid, live)| live.conn.close_reason().is_some().then_some(sid))
+            .collect();
+        if closed_sids.is_empty() {
+            return (Vec::new(), Vec::new(), None);
+        }
+        let mut released_keys = Vec::new();
+        let mut retired_targets = Vec::new();
+        for sid in closed_sids {
+            retired_targets.extend(self.stop_routes(sid));
+            self.active_sessions.remove(&sid);
+            released_keys.extend(self.authority.revoke_session(sid));
+        }
+        released_keys.sort_unstable();
+        released_keys.dedup();
+        (released_keys, retired_targets, self.hooks.clone())
+    }
+
     fn register_live_session(
         &mut self,
         peer_id: EndpointId,
         client_label: String,
-        read_only: bool,
+        video: VideoPeer,
         conn: Connection,
         active_streams: Arc<AtomicU32>,
     ) -> (u64, ActiveSessionInfo) {
         let sid = self.next_session_id;
         self.next_session_id = self.next_session_id.saturating_add(1);
         let st = conn.stats();
+        let read_only = !video.granted.contains(PermissionMask::INPUT);
         let mut live = LiveHostSession {
+            video,
             session_id: sid,
             peer_id: peer_id.to_string(),
             client_label,
@@ -793,8 +1182,8 @@ impl HostState {
         (sid, snap)
     }
 
-    /// 克隆无锁视频广播发送端（供采集/编码线程 60-120fps 直接发帧，彻底零 Mutex 锁竞争）。
-    pub fn video_sender(&self) -> tokio::sync::broadcast::Sender<Arc<EncodedAccessUnit>> {
+    /// 采集线程只向当前目标的有效订阅分发。每订阅有独立容量与写入任务。
+    pub fn video_sender(&self) -> VideoPublisher {
         self.video_tx.clone()
     }
 
@@ -810,7 +1199,7 @@ impl HostState {
 
     /// 推送一帧硬件编码完成的不可变 `EncodedAccessUnit` 给所有已订阅控制端（零拷贝共享 `Arc`）。
     pub fn publish_video_frame(&self, au: Arc<EncodedAccessUnit>) -> usize {
-        self.video_tx.send(au).unwrap_or(0)
+        self.video_tx.send(au)
     }
 
     /// 推送一帧 20ms 音频包给所有已授权 `PermissionMask::AUDIO` 的控制端。
@@ -832,11 +1221,13 @@ impl HostState {
 
     /// 推送 Host 侧光标形状更新。
     pub fn publish_cursor_shape(&self, update: CursorShapeUpdate) -> usize {
-        self.push_tx.send(ControlMsg::CursorShape(update)).unwrap_or(0)
+        self.push_tx
+            .send(ControlMsg::CursorShape(update))
+            .unwrap_or(0)
     }
 }
 
-/// 根据 `ShareScope` 生成确定性的 `window_epoch`（支持多窗口 + 整屏同时并发流式传输）。
+/// 兼容旧调用的稳定范围索引。不能作为订阅凭证或采集代次。
 pub fn scope_to_window_epoch(scope: ShareScope) -> u64 {
     match scope {
         ShareScope::SingleWindow { window_id } => window_id.max(1),
@@ -850,10 +1241,7 @@ pub fn scope_to_window_epoch(scope: ShareScope) -> u64 {
 /// 2. 通过 `RFC 9266 tls-exporter` 绑定身份与一次性票据或持久化入站授权；
 /// 3. 授权通过前绝不放行输入租约或任何控制操作；
 /// 4. 断开连接瞬间 100% 撤销输入租约并释放本会话按下按键。
-pub async fn handle_host_connection(
-    conn: Connection,
-    state: Arc<Mutex<HostState>>,
-) -> Result<()> {
+pub async fn handle_host_connection(conn: Connection, state: Arc<Mutex<HostState>>) -> Result<()> {
     let peer_id = conn.remote_id();
     let tls_exporter = NnEndpoint::export_channel_binding(&conn)?;
     let (mut send, mut recv) = conn
@@ -870,9 +1258,10 @@ pub async fn handle_host_connection(
     }
 
     // 1. Hello 版本与能力协商
-    let (client_label, client_caps) = match read_control_msg(&mut recv).await? {
+    let (client_label, client_caps, client_minor) = match read_control_msg(&mut recv).await? {
         ControlMsg::Hello {
             major,
+            minor,
             client_label,
             capabilities,
             ..
@@ -887,25 +1276,36 @@ pub async fn handle_host_connection(
                 .await;
                 return Err(NnError::Protocol(format!("主版本不兼容: {major}")));
             }
-            (client_label, capabilities)
+            (client_label, capabilities, minor)
         }
         other => {
-            return Err(NnError::Protocol(format!(
-                "期望 Hello，收到 {other:?}"
-            )));
+            return Err(NnError::Protocol(format!("期望 Hello，收到 {other:?}")));
         }
     };
 
-    let (session_epoch, host_caps) = {
+    let (session_epoch, host_caps, host_minor) = {
         let guard = state.lock().await;
-        (guard.authority.session_epoch(), guard.host_capabilities.clone())
+        let minor = if guard
+            .hooks
+            .as_ref()
+            .is_some_and(|h| h.verifies_video_profile())
+        {
+            PROTOCOL_MINOR
+        } else {
+            0
+        };
+        (
+            guard.authority.session_epoch(),
+            guard.host_capabilities.clone(),
+            minor,
+        )
     };
 
     write_control_msg(
         &mut send,
         &ControlMsg::HelloAck {
             major: PROTOCOL_MAJOR,
-            minor: PROTOCOL_MINOR,
+            minor: host_minor,
             session_epoch,
             max_control_bytes: MAX_CONTROL_FRAME_BYTES as u32,
             capabilities: host_caps.clone(),
@@ -1009,163 +1409,65 @@ pub async fn handle_host_connection(
     info!(%peer_id, ?granted_permissions, "Host 已授权控制端连接");
 
     let session_active_streams = Arc::new(AtomicU32::new(0));
-    let is_read_only = !granted_permissions.contains(PermissionMask::INPUT);
+    let peer_minor = client_minor.min(host_minor);
+    let (color_tx, mut color_rx) = tokio::sync::mpsc::unbounded_channel::<ControlMsg>();
+    let feedback_tx = color_tx.clone();
+    let video = VideoPeer::new(
+        peer_id,
+        granted_permissions,
+        client_caps,
+        peer_minor,
+        host_caps.max_fps,
+        color_tx,
+    );
+    let load = video.load.clone();
     let (live_session_id, initial_session_info, connect_hooks) = {
         let mut guard = state.lock().await;
         let (sid, info) = guard.register_live_session(
             peer_id,
             client_label.clone(),
-            is_read_only,
+            video,
             conn.clone(),
             Arc::clone(&session_active_streams),
         );
         (sid, info, guard.hooks.clone())
     };
-    if let Some(h) = connect_hooks {
+    if let Some(h) = &connect_hooks {
         h.on_session_connected(&initial_session_info);
     }
 
-    // 2.5 为已授权连接启动独立多窗口视频分段推送任务（每窗口各自维护闭合 GOP QUIC uni-stream，弱网期叠加 GF(256) FEC Datagram）
-    let (mut video_rx, mut audio_rx, mut push_rx, downloads_dir) = {
+    let mut lifetime =
+        SessionLifetime::new(state.clone(), live_session_id, conn.clone(), connect_hooks);
+    let (mut audio_rx, mut push_rx, downloads_dir) = {
         let guard = state.lock().await;
         (
-            guard.video_tx.subscribe(),
             guard.audio_tx.subscribe(),
             guard.push_tx.subscribe(),
             guard.downloads_dir.clone(),
         )
     };
-    let congestion_events = Arc::new(AtomicU32::new(0));
-    let active_fec_pct = Arc::new(AtomicU8::new(0));
-
-    let conn_live_video = conn.clone();
-    let cong_video = Arc::clone(&congestion_events);
-    let fec_video = Arc::clone(&active_fec_pct);
-    let video_pump = tokio::spawn(async move {
-        // key = window_epoch -> (active_segment_id, SendStream)
-        let mut active_streams: HashMap<u64, (u64, iroh::endpoint::SendStream)> = HashMap::new();
-        let mut awaiting_idr: HashMap<u64, bool> = HashMap::new();
-        // 复用单个 128 KiB 合并写缓冲，消除 60-120fps 视频热路径上的每帧堆分配
-        let mut frame_scratch: Vec<u8> = Vec::with_capacity(128 * 1024 + 64);
-        let maybe_send_fec = |conn: &Connection, au: &EncodedAccessUnit, fec_pct: u8| {
-            if fec_pct == 0 || au.payload.len() > MAX_FEC_FRAME_BYTES {
-                return;
-            }
-            let max_dg = conn.max_datagram_size().unwrap_or(1180);
-            if max_dg <= FecShardHeader::WIRE_LEN + 64 {
-                return;
-            }
-            if let Ok(shards) = encode_au_to_fec_datagrams_with_mtu(au, fec_pct, max_dg) {
-                for pkt in shards {
-                    let _ = conn.send_datagram(pkt);
-                }
-            }
-        };
-        loop {
-            match video_rx.recv().await {
-                Ok(au) => {
-                    let w = au.window_epoch;
-                    let fec_pct = fec_video.load(Ordering::Relaxed);
-                    if au.kind == FrameKind::IdrWithConfig {
-                        if let Some((_old_s, mut old_tx)) = active_streams.remove(&w) {
-                            let _ = old_tx.finish();
-                        }
-                        let Ok(mut new_tx) = conn_live_video.open_uni().await else {
-                            break;
-                        };
-                        let _ = new_tx.set_priority(STREAM_PRIORITY_VIDEO);
-                        let seg_hdr = VideoSegmentHeader {
-                            window_epoch: w,
-                            segment_id: au.segment_id,
-                            codec: au.codec,
-                            codec_config_gen: au.codec_config_gen,
-                            coded_width: au.coded_width,
-                            coded_height: au.coded_height,
-                            visible_width: au.visible_width,
-                            visible_height: au.visible_height,
-                        };
-                        if write_stream_kind(&mut new_tx, StreamKind::VideoSegment)
-                            .await
-                            .is_err()
-                            || write_video_segment_header(&mut new_tx, &seg_hdr)
-                                .await
-                                .is_err()
-                            || write_video_frame_with_buf(&mut new_tx, &au, &mut frame_scratch)
-                                .await
-                                .is_err()
-                        {
-                            cong_video.fetch_add(1, Ordering::Relaxed);
-                            let _ = new_tx.reset(VIDEO_RESET_STALE_SEGMENT.into());
-                            awaiting_idr.insert(w, true);
-                            continue;
-                        }
-                        maybe_send_fec(&conn_live_video, &au, fec_pct);
-                        active_streams.insert(w, (au.segment_id, new_tx));
-                        awaiting_idr.insert(w, false);
-                    } else if !awaiting_idr.get(&w).copied().unwrap_or(true) {
-                        let mut failed = false;
-                        if let Some((cur_s, tx)) = active_streams.get_mut(&w) {
-                            if *cur_s == au.segment_id {
-                                if write_video_frame_with_buf(tx, &au, &mut frame_scratch)
-                                    .await
-                                    .is_err()
-                                {
-                                    failed = true;
-                                } else {
-                                    maybe_send_fec(&conn_live_video, &au, fec_pct);
-                                }
-                            }
-                        }
-                        if failed {
-                            cong_video.fetch_add(1, Ordering::Relaxed);
-                            if let Some((_, mut bad)) = active_streams.remove(&w) {
-                                let _ = bad.reset(VIDEO_RESET_STALE_SEGMENT.into());
-                            }
-                            awaiting_idr.insert(w, true);
-                        }
-                    }
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                    cong_video.fetch_add(1, Ordering::Relaxed);
-                    for (w, (_, mut bad)) in active_streams.drain() {
-                        let _ = bad.reset(VIDEO_RESET_STALE_SEGMENT.into());
-                        awaiting_idr.insert(w, true);
-                    }
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-            }
-        }
-        for (_, (_, mut tx)) in active_streams.drain() {
-            let _ = tx.finish();
-        }
-    });
 
     // 2.55 Trendline ABR + BBR3 实时码率与弱网 FEC 闭环控制（每 250ms 采样选中路径 RTT/丢包/带宽估算）
     let conn_abr = conn.clone();
     let state_abr = Arc::clone(&state);
-    let cong_abr = Arc::clone(&congestion_events);
-    let fec_abr = Arc::clone(&active_fec_pct);
-    let user_max_bitrate_bps = Arc::new(AtomicU32::new(0));
-    let abr_user_cap = Arc::clone(&user_max_bitrate_bps);
     let abr_task = tokio::spawn(async move {
         let mut abr = AbrController::default();
-        let mut last_user_cap = 0u32;
+        let mut last_user_cap = u32::MAX;
+        let mut last_auto_ceiling = 0u32;
         let mut ticker = tokio::time::interval(Duration::from_millis(250));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut prev_sent = 0u64;
         let mut prev_lost = 0u64;
         let mut prev_cong = 0u64;
+        let mut prev_tx_bytes = conn_abr.stats().udp_tx.bytes;
+        let mut prev_fb_ts = Instant::now();
+        let mut min_rtt_seen_ms: f64 = f64::MAX;
+        let mut fb_ticks: u32 = 0;
+        let mut fb_media_bytes: u64 = 0;
+        let mut recent_cong_or_backlog = false;
         loop {
             ticker.tick().await;
-            let cur_cap = abr_user_cap.load(Ordering::Relaxed);
-            if cur_cap != last_user_cap {
-                last_user_cap = cur_cap;
-                let applied = abr.set_max_bitrate_bps(cur_cap);
-                let hooks = state_abr.lock().await.hooks.clone();
-                if let Some(h) = hooks {
-                    h.on_bitrate_target(applied, abr.fec_redundancy_pct());
-                }
-            }
+            fb_ticks = fb_ticks.wrapping_add(1);
             let sample = {
                 let paths = conn_abr.paths();
                 paths
@@ -1174,9 +1476,54 @@ pub async fn handle_host_connection(
                     .or_else(|| paths.iter().next())
                     .map(|p| (p.is_relay(), p.stats()))
             };
+            let is_relay_now = sample.as_ref().is_some_and(|s| s.0);
+            let limits = {
+                let mut guard = state_abr.lock().await;
+                guard.release_expired_keys();
+                if !guard.still_authorized(live_session_id) {
+                    conn_abr.close(0u32.into(), b"permission_changed");
+                    return;
+                }
+                guard.connection_bitrate_limits(live_session_id, is_relay_now)
+            };
+            if let Some((user_cap, auto_ceiling)) = limits {
+                if user_cap != last_user_cap {
+                    last_user_cap = user_cap;
+                    last_auto_ceiling = auto_ceiling;
+                    let applied = if user_cap > 0 {
+                        abr.set_max_bitrate_bps(user_cap)
+                    } else {
+                        abr.set_auto_ceiling_bps(auto_ceiling)
+                    };
+                    apply_bitrate(
+                        &state_abr,
+                        live_session_id,
+                        applied,
+                        abr.fec_redundancy_pct(),
+                        is_relay_now,
+                    )
+                    .await;
+                } else if user_cap == 0 && auto_ceiling != last_auto_ceiling {
+                    // 自动档订阅增减或热切后仅重算天花板，绝不触发手动 75% 跳升（RD-023）
+                    last_auto_ceiling = auto_ceiling;
+                    let applied = abr.set_auto_ceiling_bps(auto_ceiling);
+                    apply_bitrate(
+                        &state_abr,
+                        live_session_id,
+                        applied,
+                        abr.fec_redundancy_pct(),
+                        is_relay_now,
+                    )
+                    .await;
+                }
+            }
             let Some((is_relay, st)) = sample else {
                 continue;
             };
+            let rtt_ms = st.rtt.as_secs_f64() * 1000.0;
+            if rtt_ms > 0.05 && rtt_ms < min_rtt_seen_ms {
+                min_rtt_seen_ms = rtt_ms;
+            }
             let delta_sent = st.sent_packets.saturating_sub(prev_sent);
             let delta_lost = st.lost_packets.saturating_sub(prev_lost);
             let delta_quic_cong = st.congestion_events.saturating_sub(prev_cong) as u32;
@@ -1184,18 +1531,80 @@ pub async fn handle_host_connection(
             prev_lost = st.lost_packets;
             prev_cong = st.congestion_events;
 
-            let app_cong = cong_abr.swap(0, Ordering::Relaxed);
-            // 静止画面空闲感知：无发包且无拥塞事件时跳过本周期 ABR 评估，避免零流量期误判或码率震荡
-            if delta_sent < 4 && app_cong == 0 && delta_quic_cong == 0 {
-                continue;
+            let app_cong = load.congestion.swap(0, Ordering::Relaxed);
+            load.srtt_us
+                .store(st.rtt.as_micros() as u64, Ordering::Relaxed);
+            let content = load.content_bytes.swap(0, Ordering::Relaxed);
+            let keys = load.key_bytes.swap(0, Ordering::Relaxed);
+            let fec_data_copy = load.fec_data_copy_bytes.swap(0, Ordering::Relaxed);
+            let repair = load.repair_bytes.swap(0, Ordering::Relaxed);
+            let total_fec_bytes = fec_data_copy.saturating_add(repair);
+            let tick_media_bytes = content.saturating_add(keys).saturating_add(total_fec_bytes);
+            fb_media_bytes = fb_media_bytes.saturating_add(tick_media_bytes);
+            if tick_media_bytes > 0 {
+                nn_video_trace::record(
+                    nn_video_trace::Stage::Budget,
+                    live_session_id,
+                    keys,
+                    total_fec_bytes,
+                    content,
+                    u64::from(abr.current_bitrate_bps()),
+                );
             }
+            let backlog = state_abr.lock().await.has_backlog(live_session_id);
             let loss_ratio = if delta_sent >= 10 {
                 (delta_lost as f32 / delta_sent as f32).clamp(0.0, 1.0)
             } else {
                 0.0
             };
+            if backlog || delta_quic_cong > 0 || app_cong > 0 || loss_ratio >= 0.01 {
+                recent_cong_or_backlog = true;
+            }
 
-            let decision = abr.observe(
+            // 每 1.5s 向 peer_minor >= 3 控制端回传 Host 发送侧真实 BBRv3 带宽与排队延迟
+            if peer_minor >= 3 && fb_ticks.is_multiple_of(6) {
+                let now_fb = Instant::now();
+                let cur_tx_bytes = conn_abr.stats().udp_tx.bytes;
+                let dt_fb = now_fb.saturating_duration_since(prev_fb_ts).as_secs_f64();
+                let tx_bps = if dt_fb >= 0.25 {
+                    ((cur_tx_bytes.saturating_sub(prev_tx_bytes) as f64) * 8.0 / dt_fb) as u64
+                } else {
+                    0
+                };
+                prev_tx_bytes = cur_tx_bytes;
+                prev_fb_ts = now_fb;
+                let base_min_rtt = if min_rtt_seen_ms.is_finite() && min_rtt_seen_ms < f64::MAX {
+                    min_rtt_seen_ms
+                } else {
+                    rtt_ms
+                };
+                let queue_delay_ms = (rtt_ms - base_min_rtt).max(0.0);
+                // 仅当存在真实视频发送负载（>= 8 Mbps，或 1.5s 内媒体负载 >= 512 KiB 且触发拥塞/积压/排队膨胀）时，
+                // 才认为 BBR 采样非空闲受限；彻底杜绝静置桌面或建连初期探测丢包导致的低带宽误报。
+                let has_meaningful_load = tx_bps >= 8_000_000
+                    || (fb_media_bytes >= 512 * 1024
+                        && (recent_cong_or_backlog || queue_delay_ms >= 8.0));
+                let app_limited = !has_meaningful_load;
+                fb_media_bytes = 0;
+                recent_cong_or_backlog = false;
+                let _ = feedback_tx.send(ControlMsg::HostPathFeedback {
+                    is_relay,
+                    bbr_bandwidth_bps: st.bandwidth_estimate,
+                    tx_bps,
+                    abr_target_bps: abr.current_bitrate_bps(),
+                    rtt_ms: rtt_ms as f32,
+                    min_rtt_ms: base_min_rtt as f32,
+                    loss_pct: (loss_ratio * 100.0).clamp(0.0, 100.0),
+                    app_limited,
+                });
+            }
+
+            if content == 0 && app_cong == 0 && delta_quic_cong == 0 && delta_lost == 0 {
+                continue;
+            }
+
+            // 严守 RD-023 不变量：observe_video 仅以 content_bytes 判定静止桌面 app_limited
+            let decision = abr.observe_video(
                 AbrObservation {
                     rtt_ms: st.rtt.as_secs_f64() * 1000.0,
                     congestion_events: delta_quic_cong.saturating_add(app_cong),
@@ -1204,48 +1613,93 @@ pub async fn handle_host_connection(
                     bbr_bandwidth_bps: st.bandwidth_estimate,
                 },
                 Instant::now(),
+                content,
+                backlog,
             );
             if decision.should_apply {
-                fec_abr.store(decision.fec_redundancy_pct, Ordering::Relaxed);
-                let hooks = state_abr.lock().await.hooks.clone();
-                if let Some(h) = hooks {
-                    h.on_bitrate_target(decision.target_bitrate_bps, decision.fec_redundancy_pct);
-                }
+                let reason = match decision.reason {
+                    crate::AbrReason::Initial => 0,
+                    crate::AbrReason::CongestionBackoff => 1,
+                    crate::AbrReason::QueueDelayHigh => 2,
+                    crate::AbrReason::SteadyRampUp => 3,
+                    crate::AbrReason::Stable => 4,
+                };
+                nn_video_trace::record(
+                    nn_video_trace::Stage::Decision,
+                    live_session_id,
+                    reason,
+                    u64::from(decision.fec_redundancy_pct),
+                    st.rtt.as_micros() as u64,
+                    u64::from(decision.target_bitrate_bps),
+                );
+                load.fec
+                    .store(decision.fec_redundancy_pct, Ordering::Relaxed);
+                apply_bitrate(
+                    &state_abr,
+                    live_session_id,
+                    decision.target_bitrate_bps,
+                    decision.fec_redundancy_pct,
+                    is_relay,
+                )
+                .await;
             }
         }
     });
 
-    // 2.6 独立 Host→Controller 单向事件推送流（光标形状、剪贴板更新），与主 RPC 控制流零冲突
+    // 2.6 独立 Host→Controller 单向事件推送流（光标、剪贴板广播 + 按连接门控的 VideoColorState），与主 RPC 控制流零冲突
     let conn_push = conn.clone();
     let push_perms = granted_permissions;
     let push_pump = tokio::spawn(async move {
         let mut push_stream: Option<iroh::endpoint::SendStream> = None;
         loop {
-            match push_rx.recv().await {
-                Ok(msg) => {
-                    if matches!(msg, ControlMsg::ClipboardInline { .. })
-                        && !push_perms.contains(PermissionMask::CLIPBOARD_READ)
-                    {
-                        continue;
+            let msg = tokio::select! {
+                res = push_rx.recv() => match res {
+                    Ok(m) => {
+                        // 严禁任何 VideoColorState 经全局广播渠道泄漏给老端或无权连接
+                        if matches!(m, ControlMsg::VideoColorState { .. }) {
+                            continue;
+                        }
+                        if matches!(m, ControlMsg::ClipboardInline { .. })
+                            && !push_perms.contains(PermissionMask::CLIPBOARD_READ)
+                        {
+                            continue;
+                        }
+                        m
                     }
-                    if push_stream.is_none() {
-                        let Ok(mut s) = conn_push.open_uni().await else {
-                            break;
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                },
+                opt = color_rx.recv() => match opt {
+                    Some(m) => {
+                        let min_minor = match m {
+                            ControlMsg::HostPathFeedback { .. } => 3,
+                            _ => 2,
                         };
-                        let _ = s.set_priority(STREAM_PRIORITY_CONTROL);
-                        if write_stream_kind(&mut s, StreamKind::Control).await.is_err() {
-                            break;
+                        if peer_minor < min_minor {
+                            continue;
                         }
-                        push_stream = Some(s);
+                        m
                     }
-                    if let Some(ref mut s) = push_stream {
-                        if write_control_msg(s, &msg).await.is_err() {
-                            break;
-                        }
-                    }
+                    None => break,
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            };
+            if push_stream.is_none() {
+                let Ok(mut s) = conn_push.open_uni().await else {
+                    break;
+                };
+                let _ = s.set_priority(STREAM_PRIORITY_CONTROL);
+                if write_stream_kind(&mut s, StreamKind::Control)
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                push_stream = Some(s);
+            }
+            if let Some(ref mut s) = push_stream {
+                if write_control_msg(s, &msg).await.is_err() {
+                    break;
+                }
             }
         }
     });
@@ -1291,6 +1745,7 @@ pub async fn handle_host_connection(
     let state_dg = Arc::clone(&state);
     let dg_input_task = tokio::spawn(async move {
         let mut last_seq = 0u64;
+        let mut last_warn: Option<Instant> = None;
         while let Ok(bytes) = conn_dg.read_datagram().await {
             let Ok(pkt) = FastInputPacket::decode_bytes(&bytes) else {
                 continue;
@@ -1299,30 +1754,26 @@ pub async fn handle_host_connection(
                 continue;
             }
             last_seq = pkt.input_seq;
-            let hooks = {
-                let mut guard = state_dg.lock().await;
-                if guard
-                    .authority
-                    .validate_and_track_input(
-                        &peer_id,
-                        granted_permissions,
-                        EpochStamp {
-                            session_epoch: pkt.session_epoch,
-                            window_epoch: pkt.window_epoch,
-                            geometry_epoch: pkt.geometry_epoch,
-                        },
-                        &pkt.action,
-                        Instant::now(),
-                    )
-                    .is_ok()
-                {
-                    guard.hooks.clone()
-                } else {
-                    None
+            if let Err(e) = state_dg.lock().await.deliver_input(
+                live_session_id,
+                EpochStamp {
+                    session_epoch: pkt.session_epoch,
+                    window_epoch: pkt.window_epoch,
+                    geometry_epoch: pkt.geometry_epoch,
+                },
+                &pkt.action,
+            ) {
+                let now = Instant::now();
+                if last_warn.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(2)) {
+                    last_warn = Some(now);
+                    warn!(
+                        %peer_id,
+                        window_epoch = pkt.window_epoch,
+                        geometry_epoch = pkt.geometry_epoch,
+                        error = %e,
+                        "Datagram 快速输入被拒绝"
+                    );
                 }
-            };
-            if let Some(h) = hooks {
-                h.on_input(pkt.window_epoch, pkt.geometry_epoch, &pkt.action);
             }
         }
     });
@@ -1340,31 +1791,41 @@ pub async fn handle_host_connection(
                 };
                 match kind {
                     StreamKind::Input => {
+                        let mut last_move_warn: Option<Instant> = None;
                         while let Ok(Some(pkt)) = read_fast_input(&mut uni).await {
-                            let hooks = {
-                                let mut guard = st.lock().await;
-                                if guard
-                                    .authority
-                                    .validate_and_track_input(
-                                        &peer_id,
-                                        granted_permissions,
-                                        EpochStamp {
-                                            session_epoch: pkt.session_epoch,
-                                            window_epoch: pkt.window_epoch,
-                                            geometry_epoch: pkt.geometry_epoch,
-                                        },
-                                        &pkt.action,
-                                        Instant::now(),
-                                    )
-                                    .is_ok()
-                                {
-                                    guard.hooks.clone()
+                            if let Err(e) = st.lock().await.deliver_input(
+                                live_session_id,
+                                EpochStamp {
+                                    session_epoch: pkt.session_epoch,
+                                    window_epoch: pkt.window_epoch,
+                                    geometry_epoch: pkt.geometry_epoch,
+                                },
+                                &pkt.action,
+                            ) {
+                                if matches!(pkt.action, InputAction::MouseMove { .. }) {
+                                    let now = Instant::now();
+                                    if last_move_warn.is_none_or(|t| {
+                                        now.duration_since(t) >= Duration::from_secs(2)
+                                    }) {
+                                        last_move_warn = Some(now);
+                                        warn!(
+                                            %peer_id,
+                                            window_epoch = pkt.window_epoch,
+                                            geometry_epoch = pkt.geometry_epoch,
+                                            error = %e,
+                                            "输入流鼠标移动被拒绝"
+                                        );
+                                    }
                                 } else {
-                                    None
+                                    warn!(
+                                        %peer_id,
+                                        window_epoch = pkt.window_epoch,
+                                        geometry_epoch = pkt.geometry_epoch,
+                                        action = ?pkt.action,
+                                        error = %e,
+                                        "输入流点击/键盘事件被拒绝"
+                                    );
                                 }
-                            };
-                            if let Some(h) = hooks {
-                                h.on_input(pkt.window_epoch, pkt.geometry_epoch, &pkt.action);
                             }
                         }
                     }
@@ -1392,6 +1853,13 @@ pub async fn handle_host_connection(
         }
     });
 
+    lifetime.tasks = vec![
+        abr_task,
+        push_pump,
+        audio_pump,
+        dg_input_task,
+        uni_input_task,
+    ];
     // 3. 已授权会话主循环：Ping/Pong、窗口枚举/订阅、几何缩放、InputLease 与输入校验
     loop {
         let msg = match read_control_msg(&mut recv).await {
@@ -1414,15 +1882,30 @@ pub async fn handle_host_connection(
                 session_epoch: req_epoch,
                 ttl_ms,
             } => {
-                let mut guard = state.lock().await;
-                let ttl = Duration::from_millis(ttl_ms.clamp(500, 30_000));
-                match guard.authority.acquire_input_lease(
-                    peer_id,
-                    granted_permissions,
-                    req_epoch,
-                    ttl,
-                    Instant::now(),
-                ) {
+                let (result, pruned_keys, pruned_targets, pruned_hooks) = {
+                    let mut guard = state.lock().await;
+                    let ttl = Duration::from_millis(ttl_ms.clamp(500, 30_000));
+                    let (pk, pt, ph) = guard.prune_closed_sessions();
+                    guard.release_expired_keys();
+                    let res = guard.authority.acquire_for_session(
+                        live_session_id,
+                        peer_id,
+                        granted_permissions,
+                        req_epoch,
+                        ttl,
+                        Instant::now(),
+                    );
+                    (res, pk, pt, ph)
+                };
+                if let Some(h) = pruned_hooks {
+                    if !pruned_keys.is_empty() {
+                        h.on_release_keys(&pruned_keys);
+                    }
+                    for id in pruned_targets {
+                        h.on_unsubscribe(id);
+                    }
+                }
+                match result {
                     Ok(lease) => {
                         write_control_msg(
                             &mut send,
@@ -1435,6 +1918,7 @@ pub async fn handle_host_connection(
                         .await?;
                     }
                     Err(e) => {
+                        warn!(%peer_id, error = %e, "拒绝输入租约申请");
                         write_control_msg(
                             &mut send,
                             &ControlMsg::InputLeaseAck {
@@ -1454,26 +1938,17 @@ pub async fn handle_host_connection(
                 input_seq,
                 kind,
             } => {
-                let mut guard = state.lock().await;
-                let res = guard.authority.validate_and_track_input(
-                    &peer_id,
-                    granted_permissions,
+                let res = state.lock().await.deliver_input(
+                    live_session_id,
                     EpochStamp {
                         session_epoch: req_epoch,
                         window_epoch,
                         geometry_epoch,
                     },
                     &kind,
-                    Instant::now(),
                 );
                 let (accepted, reason) = match res {
-                    Ok(()) => {
-                        if let Some(hooks) = guard.hooks.clone() {
-                            drop(guard);
-                            hooks.on_input(window_epoch, geometry_epoch, &kind);
-                        }
-                        (true, None)
-                    }
+                    Ok(()) => (true, None),
                     Err(e) => (false, Some(e.to_string())),
                 };
                 write_control_msg(
@@ -1489,7 +1964,11 @@ pub async fn handle_host_connection(
             ControlMsg::ListWindows => {
                 let windows = {
                     let guard = state.lock().await;
-                    guard.windows.clone()
+                    if granted_permissions.contains(PermissionMask::VIEW) {
+                        guard.windows.clone()
+                    } else {
+                        Vec::new()
+                    }
                 };
                 write_control_msg(&mut send, &ControlMsg::WindowListSnapshot { windows }).await?;
             }
@@ -1497,24 +1976,8 @@ pub async fn handle_host_connection(
                 scope,
                 preferred_codec,
             } => {
-                let mut effective_client = client_caps.clone();
-                if let Some(VideoCodec::H264_8Bit) = preferred_codec {
-                    effective_client.hevc_8bit_main = false;
-                    effective_client.hevc_10bit_main10 = false;
-                }
-                match negotiate_video_profile(&host_caps, &effective_client) {
-                    Ok(profile) => {
-                        let w_epoch = scope_to_window_epoch(scope);
-                        let g_epoch = 1u64;
-                        let hooks = {
-                            let mut guard = state.lock().await;
-                            guard.authority.register_subscribed_window(w_epoch, g_epoch);
-                            guard.hooks.clone()
-                        };
-                        session_active_streams.fetch_add(1, Ordering::Relaxed);
-                        if let Some(h) = hooks {
-                            h.on_subscribe(w_epoch, scope, &profile);
-                        }
+                match host_video::subscribe(&state, live_session_id, scope, preferred_codec).await {
+                    Ok((w_epoch, g_epoch, profile)) => {
                         write_control_msg(
                             &mut send,
                             &ControlMsg::SubscribeAck {
@@ -1543,18 +2006,9 @@ pub async fn handle_host_connection(
                 }
             }
             ControlMsg::UnsubscribeTarget { window_epoch } => {
-                let hooks = {
-                    let mut guard = state.lock().await;
-                    guard.authority.unregister_subscribed_window(window_epoch);
-                    guard.hooks.clone()
-                };
-                let _ = session_active_streams.fetch_update(
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                    |v| Some(v.saturating_sub(1)),
-                );
-                if let Some(h) = hooks {
-                    h.on_unsubscribe(window_epoch);
+                let retired = state.lock().await.detach(live_session_id, window_epoch);
+                if let (Some(id), Some(h)) = (retired, lifetime.hooks.as_ref()) {
+                    h.on_unsubscribe(id);
                 }
                 write_control_msg(&mut send, &ControlMsg::UnsubscribeAck { window_epoch }).await?;
             }
@@ -1581,12 +2035,23 @@ pub async fn handle_host_connection(
                     )
                     .await?;
                 } else {
-                    let (g_epoch, hooks) = {
-                        let guard = state.lock().await;
-                        (guard.authority.active_geometry_epoch(), guard.hooks.clone())
+                    let routed = state.lock().await.route(
+                        live_session_id,
+                        window_epoch,
+                        PermissionMask::WINDOW_MANAGE,
+                    );
+                    let Ok((target, g_epoch)) = routed else {
+                        write_control_msg(
+                            &mut send,
+                            &ControlMsg::Error {
+                                message: "窗口未订阅".into(),
+                            },
+                        )
+                        .await?;
+                        continue;
                     };
-                    if let Some(h) = hooks {
-                        h.on_resize(window_epoch, logical_width, logical_height);
+                    if let Some(h) = lifetime.hooks.as_ref() {
+                        h.on_resize(target, logical_width, logical_height);
                     }
                     let ack = WindowGeometryAck {
                         request_id,
@@ -1741,46 +2206,47 @@ pub async fn handle_host_connection(
                 }
             }
             ControlMsg::SetStreamPreferences(prefs) => {
-                let clamped = StreamPreferences {
-                    max_fps: if prefs.max_fps == 0 {
-                        60
-                    } else {
-                        prefs.max_fps.clamp(15, 120)
-                    },
-                    max_bitrate_mbps: prefs.max_bitrate_mbps.min(80),
-                    show_remote_cursor: prefs.show_remote_cursor,
-                };
-                user_max_bitrate_bps.store(
-                    clamped.max_bitrate_mbps.saturating_mul(1_000_000),
-                    Ordering::Relaxed,
-                );
-                let hooks = state.lock().await.hooks.clone();
-                if let Some(h) = hooks {
-                    h.on_set_stream_preferences(clamped);
-                    if clamped.max_bitrate_mbps > 0 {
-                        h.on_bitrate_target(
-                            clamped.max_bitrate_mbps * 1_000_000,
-                            active_fec_pct.load(Ordering::Relaxed),
-                        );
-                    }
-                }
+                let (accepted, applied, targets) =
+                    host_video::preferences(&state, live_session_id, prefs).await;
                 write_control_msg(
                     &mut send,
                     &ControlMsg::StreamPreferencesAck {
-                        accepted: true,
-                        applied: clamped,
+                        accepted,
+                        applied,
+                        targets,
                     },
                 )
                 .await?;
             }
             ControlMsg::RequestKeyFrame {
                 window_epoch,
-                due_to_congestion,
+                failed_codec_config_gen,
+                failed_codec,
+                ..
             } => {
-                let hooks = state.lock().await.hooks.clone();
-                if let Some(h) = hooks {
-                    h.on_keyframe_requested(window_epoch, due_to_congestion);
+                if let (Some(gen), Some(codec)) = (failed_codec_config_gen, failed_codec) {
+                    if peer_minor >= 2 {
+                        if let Err(err) = host_video::handle_decode_failure(
+                            &state,
+                            live_session_id,
+                            window_epoch,
+                            gen,
+                            codec,
+                        )
+                        .await
+                        {
+                            let _ = write_control_msg(
+                                &mut send,
+                                &ControlMsg::Error {
+                                    message: err.to_string(),
+                                },
+                            )
+                            .await;
+                        }
+                        continue;
+                    }
                 }
+                state.lock().await.ask_idr(live_session_id, window_epoch);
             }
             ControlMsg::StartVideoBench {
                 window_count,
@@ -1789,6 +2255,17 @@ pub async fn handle_host_connection(
                 frame_payload_bytes,
                 inject_stale_reset,
             } => {
+                if !granted_permissions.contains(PermissionMask::VIEW) {
+                    write_control_msg(
+                        &mut send,
+                        &ControlMsg::VideoBenchAck {
+                            accepted: false,
+                            total_segments_planned: 0,
+                        },
+                    )
+                    .await?;
+                    continue;
+                }
                 let win_n = window_count.clamp(1, 4);
                 let seg_n = segments_per_window.clamp(1, 50);
                 let frm_n = frames_per_segment.clamp(1, 120);
@@ -1853,12 +2330,14 @@ pub async fn handle_host_connection(
                                     frame_seq += 1;
                                 }
                                 // 模拟第 1 个窗口的第 1 个分段中途因滞留触发 RESET_STREAM，由第 2 个分段 IDR 干净接管
-                                let abort_after = if inject_stale_reset && w == 1 && seg_idx == 1 && frm_n >= 3 {
-                                    Some(2)
-                                } else {
-                                    None
-                                };
-                                let _ = send_closed_gop_segment(&c, &header, &frames, abort_after).await;
+                                let abort_after =
+                                    if inject_stale_reset && w == 1 && seg_idx == 1 && frm_n >= 3 {
+                                        Some(2)
+                                    } else {
+                                        None
+                                    };
+                                let _ = send_closed_gop_segment(&c, &header, &frames, abort_after)
+                                    .await;
                             }
                         }));
                     }
@@ -1867,32 +2346,181 @@ pub async fn handle_host_connection(
                     }
                 });
             }
+            ControlMsg::BandwidthProbeRequest {
+                probe_id,
+                target_bytes,
+                duration_ms,
+            } => {
+                if !granted_permissions.contains(PermissionMask::VIEW) {
+                    write_control_msg(
+                        &mut send,
+                        &ControlMsg::BandwidthProbeAck {
+                            probe_id,
+                            accepted: false,
+                            planned_bytes: 0,
+                        },
+                    )
+                    .await?;
+                    continue;
+                }
+                let planned_bytes = target_bytes.clamp(64 * 1024, 16 * 1024 * 1024);
+                let max_dur = Duration::from_millis(u64::from(duration_ms.clamp(80, 1200)));
+                write_control_msg(
+                    &mut send,
+                    &ControlMsg::BandwidthProbeAck {
+                        probe_id,
+                        accepted: true,
+                        planned_bytes,
+                    },
+                )
+                .await?;
+
+                let conn_probe = conn.clone();
+                tokio::spawn(async move {
+                    let Ok(mut s) = conn_probe.open_uni().await else {
+                        return;
+                    };
+                    let _ = s.set_priority(-20);
+                    if write_stream_kind(&mut s, StreamKind::BandwidthProbe)
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    if s.write_all(&probe_id.to_be_bytes()).await.is_err() {
+                        return;
+                    }
+                    static PROBE_CHUNK: std::sync::OnceLock<[u8; 32 * 1024]> =
+                        std::sync::OnceLock::new();
+                    let chunk = PROBE_CHUNK.get_or_init(|| {
+                        let mut buf = [0u8; 32 * 1024];
+                        let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+                        for b in &mut buf {
+                            x ^= x << 13;
+                            x ^= x >> 7;
+                            x ^= x << 17;
+                            *b = (x & 0xFF) as u8;
+                        }
+                        buf
+                    });
+                    let deadline = Instant::now() + max_dur;
+                    let mut remaining = planned_bytes as usize;
+                    while remaining > 0 && Instant::now() < deadline {
+                        let n = remaining.min(chunk.len());
+                        if s.write_all(&chunk[..n]).await.is_err() {
+                            return;
+                        }
+                        remaining -= n;
+                    }
+                    let _ = s.finish();
+                });
+            }
             other => {
                 warn!(%peer_id, ?other, "收到暂未处理的控制消息");
             }
         }
     }
 
-    // 4. 断开连接立即停止视频/ABR/推送/音频/快速输入泵、清理租约并 100% 释放本会话全部按下按键
-    video_pump.abort();
-    abr_task.abort();
-    push_pump.abort();
-    audio_pump.abort();
-    dg_input_task.abort();
-    uni_input_task.abort();
-    let (released, hooks) = {
-        let mut guard = state.lock().await;
-        guard.active_sessions.remove(&live_session_id);
-        (guard.authority.revoke_active_lease(), guard.hooks.clone())
+    lifetime.finish().await;
+    Ok(())
+}
+
+async fn apply_bitrate(
+    state: &Arc<Mutex<HostState>>,
+    sid: u64,
+    rate: u32,
+    fec: u8,
+    is_relay: bool,
+) {
+    let (hooks, budgets) = {
+        let st = state.lock().await;
+        (st.hooks.clone(), st.budgets(sid, rate, is_relay, fec))
     };
     if let Some(h) = hooks {
-        if !released.is_empty() {
-            h.on_release_keys(&released);
-            info!(%peer_id, ?released, "会话结束已自动释放残留按键");
+        for (id, bps) in budgets {
+            h.on_target_bitrate(id, bps, fec);
         }
-        h.on_session_disconnected();
     }
-    Ok(())
+}
+
+/// All exits, including a failed RPC write or an aborted task, revoke only this connection.
+struct SessionLifetime {
+    state: Arc<Mutex<HostState>>,
+    sid: u64,
+    conn: Connection,
+    hooks: Option<Arc<dyn HostHooks>>,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl SessionLifetime {
+    fn new(
+        state: Arc<Mutex<HostState>>,
+        sid: u64,
+        conn: Connection,
+        hooks: Option<Arc<dyn HostHooks>>,
+    ) -> Self {
+        Self {
+            state,
+            sid,
+            conn,
+            hooks,
+            tasks: Vec::new(),
+        }
+    }
+
+    fn stop(&mut self) {
+        self.conn.close(0u32.into(), b"session_ended");
+        for task in self.tasks.drain(..) {
+            task.abort();
+        }
+    }
+
+    async fn finish(&mut self) {
+        self.stop();
+        Self::cleanup(&self.state, self.sid).await;
+        self.sid = 0;
+    }
+
+    async fn cleanup(state: &Arc<Mutex<HostState>>, sid: u64) {
+        let (retired, keys, hooks, last) = {
+            let mut st = state.lock().await;
+            let retired = st.stop_routes(sid);
+            if st.active_sessions.remove(&sid).is_none() {
+                return;
+            }
+            (
+                retired,
+                st.authority.revoke_session(sid),
+                st.hooks.clone(),
+                st.active_sessions.is_empty(),
+            )
+        };
+        if let Some(h) = hooks {
+            if !keys.is_empty() {
+                h.on_release_keys(&keys);
+            }
+            for id in retired {
+                h.on_unsubscribe(id);
+            }
+            if last {
+                h.on_session_disconnected();
+            }
+        }
+    }
+}
+
+impl Drop for SessionLifetime {
+    fn drop(&mut self) {
+        if self.sid == 0 {
+            return;
+        }
+        self.stop();
+        let sid = self.sid;
+        let state = self.state.clone();
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move { Self::cleanup(&state, sid).await });
+        }
+    }
 }
 
 struct TelemetryWindow {
@@ -1906,6 +2534,50 @@ struct TelemetryWindow {
     last_loss_pct: f32,
 }
 
+struct PathSampleWindow {
+    ts: Instant,
+    rx_bytes: u64,
+    tx_bytes: u64,
+    sent_pkts: u64,
+    lost_pkts: u64,
+    last_rx_bps: u64,
+    last_tx_bps: u64,
+    peak_bps: u64,
+    last_loss_pct: f32,
+}
+
+fn estimate_path_max_bandwidth_bps(
+    bbr_bandwidth_bps: Option<u64>,
+    cwnd_bytes: u64,
+    rtt_ms: f64,
+    peak_bps: u64,
+    protocol_cap_bps: u64,
+) -> u64 {
+    let bdp_bps = if cwnd_bytes > 0 && rtt_ms > 0.05 {
+        (((cwnd_bytes as f64) * 8.0) / (rtt_ms / 1000.0)) as u64
+    } else {
+        0
+    };
+    let raw = match bbr_bandwidth_bps {
+        Some(bbr) if bbr > 0 => bbr.max(peak_bps),
+        _ if bdp_bps > 0 => bdp_bps.max(peak_bps),
+        _ => peak_bps.max(protocol_cap_bps),
+    };
+    raw.min(protocol_cap_bps)
+}
+
+#[derive(Debug, Clone, Default)]
+struct HostPathFeedbackState {
+    updated_at: Option<Instant>,
+    is_relay: bool,
+    bbr_bandwidth_bps: Option<u64>,
+    tx_bps: u64,
+    rtt_ms: f64,
+    min_rtt_ms: f64,
+    loss_pct: f32,
+    app_limited: bool,
+}
+
 /// 已认证的控制端会话句柄。
 pub struct ControllerSession {
     pub conn: Connection,
@@ -1914,9 +2586,101 @@ pub struct ControllerSession {
     send: iroh::endpoint::SendStream,
     recv: iroh::endpoint::RecvStream,
     telemetry_prev: std::sync::Mutex<TelemetryWindow>,
+    path_samples: std::sync::Mutex<HashMap<String, PathSampleWindow>>,
+    host_feedback: std::sync::Mutex<HostPathFeedbackState>,
+    subscriptions: crate::video_receive::Subscriptions,
+    negotiated_limit: u32,
+    decoder: CodecCapabilities,
+    pub peer_minor: u16,
+    pub verifies_video_profile: bool,
+    pub peer_video_capabilities: CodecCapabilities,
+    pub last_preference_accepted: Option<bool>,
+    discovered_direct_addrs: Vec<SocketAddr>,
+    local_probe_rtts: Vec<(SocketAddr, f64)>,
+}
+
+impl Drop for ControllerSession {
+    fn drop(&mut self) {
+        self.subscriptions.clear();
+    }
 }
 
 impl ControllerSession {
+    pub fn video_receiver(
+        &self,
+        sink: impl Fn(&EncodedAccessUnit) -> bool + Send + Sync + 'static,
+    ) -> crate::VideoReceiver {
+        crate::VideoReceiver::new(self.subscriptions.clone(), sink)
+    }
+
+    /// Negotiated cap, applied strategy, geometry and most recently invalidated segment.
+    pub fn video_status(&self, epoch: u64) -> Option<(u32, u32, u64, Option<u64>)> {
+        let (fps, geom, broken) = self.subscriptions.status(epoch)?;
+        Some((self.negotiated_limit, fps, geom, broken))
+    }
+
+    pub fn video_color_snapshot(&self, epoch: u64) -> Option<crate::video_receive::LaneColorSnapshot> {
+        self.subscriptions.color_snapshot(epoch)
+    }
+
+    pub fn apply_video_color_state(
+        &self,
+        window_epoch: u64,
+        codec_config_gen: u32,
+        color_space: VideoColorSpace,
+        max_luminance_nits: u16,
+        sdr_white_nits: u16,
+    ) {
+        self.subscriptions.apply_color_state(
+            window_epoch,
+            codec_config_gen,
+            color_space,
+            max_luminance_nits,
+            sdr_white_nits,
+        );
+    }
+
+    pub fn stop_video(&self) {
+        self.subscriptions.clear();
+    }
+
+    /// 返回当前会话已观测到的有效直连 IP 地址（当前选中路径最前，其次其他直连路径与本地发现结果）。
+    pub fn observed_direct_addrs(&self) -> Vec<SocketAddr> {
+        let mut out = Vec::new();
+        let mut fallback = Vec::new();
+        for p in self.conn.paths().iter() {
+            if let TransportAddr::Ip(sock) = p.remote_addr() {
+                if p.is_selected() {
+                    if !out.contains(sock) {
+                        out.push(*sock);
+                    }
+                } else if !fallback.contains(sock) {
+                    fallback.push(*sock);
+                }
+            }
+        }
+        for sock in fallback.into_iter().chain(self.discovered_direct_addrs.iter().copied()) {
+            if !out.contains(&sock) {
+                out.push(sock);
+            }
+        }
+        out
+    }
+
+    /// 返回当前会话观测到的 Relay URL 列表。
+    pub fn observed_relay_urls(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for p in self.conn.paths().iter() {
+            if let TransportAddr::Relay(url) = p.remote_addr() {
+                let s = url.to_string();
+                if !out.contains(&s) {
+                    out.push(s);
+                }
+            }
+        }
+        out
+    }
+
     /// 通过一次性配对票据连接 Host（严格按本地网络策略过滤候选，票据不可放宽策略）。
     pub async fn connect_with_ticket(
         endpoint: &NnEndpoint,
@@ -1925,7 +2689,18 @@ impl ControllerSession {
         requested_permissions: PermissionMask,
     ) -> Result<Self> {
         let host_id = ticket.host_endpoint_id()?;
+        let probed = crate::lan_discovery::probe_local_peer_with_rtt(
+            host_id,
+            &ticket.direct_addrs,
+            endpoint.policy(),
+            crate::lan_discovery::NN_LAN_DISCOVERY_PORT,
+            Duration::from_millis(220),
+        )
+        .await;
         let mut raw_addr = EndpointAddr::new(host_id);
+        for sock in &probed.addrs {
+            raw_addr = raw_addr.with_ip_addr(*sock);
+        }
         for sock in &ticket.direct_addrs {
             raw_addr = raw_addr.with_ip_addr(*sock);
         }
@@ -1964,18 +2739,35 @@ impl ControllerSession {
                 channel_binding_proof: proof,
             },
             requested_permissions,
+            endpoint.decode_capabilities.clone(),
+            probed.addrs,
+            probed.measured_rtts,
         )
         .await
     }
 
     /// 通过持久化 `EndpointId` 重连已配对 Host（无需 9 位码或新票据）。
+    /// 在局域网/Tailscale 可达时优先执行本地发现（2–5ms 命中，最高 220ms），自动获知对端最新端口与局域网 IP。
     pub async fn connect_persisted(
         endpoint: &NnEndpoint,
         target: &EndpointAddr,
         client_label: impl Into<String>,
         requested_permissions: PermissionMask,
     ) -> Result<Self> {
-        let filtered = endpoint.policy().filter_endpoint_addr(target)?;
+        let cached_ips: Vec<SocketAddr> = target.ip_addrs().copied().collect();
+        let probed = crate::lan_discovery::probe_local_peer_with_rtt(
+            target.id,
+            &cached_ips,
+            endpoint.policy(),
+            crate::lan_discovery::NN_LAN_DISCOVERY_PORT,
+            Duration::from_millis(220),
+        )
+        .await;
+        let mut enriched = target.clone();
+        for sock in &probed.addrs {
+            enriched = enriched.with_ip_addr(*sock);
+        }
+        let filtered = endpoint.policy().filter_endpoint_addr(&enriched)?;
         let expected_id = filtered.id;
 
         let conn = endpoint
@@ -1998,6 +2790,9 @@ impl ControllerSession {
                 channel_binding_proof: proof,
             },
             requested_permissions,
+            endpoint.decode_capabilities.clone(),
+            probed.addrs,
+            probed.measured_rtts,
         )
         .await
     }
@@ -2007,6 +2802,9 @@ impl ControllerSession {
         client_label: String,
         mode: AuthMode,
         requested_permissions: PermissionMask,
+        capabilities: CodecCapabilities,
+        discovered_direct_addrs: Vec<SocketAddr>,
+        local_probe_rtts: Vec<(SocketAddr, f64)>,
     ) -> Result<Self> {
         let (mut send, mut recv) = conn
             .open_bi()
@@ -2024,7 +2822,7 @@ impl ControllerSession {
                 minor: PROTOCOL_MINOR,
                 client_label,
                 max_control_bytes: MAX_CONTROL_FRAME_BYTES as u32,
-                capabilities: CodecCapabilities::default(),
+                capabilities: capabilities.clone(),
             },
         )
         .await?;
@@ -2037,11 +2835,19 @@ impl ControllerSession {
         )
         .await?;
 
-        let session_epoch = match read_control_msg(&mut recv).await? {
-            ControlMsg::HelloAck { session_epoch, .. } => session_epoch,
-            ControlMsg::Error { message } => return Err(NnError::Protocol(message)),
-            other => return Err(NnError::Protocol(format!("期望 HelloAck，收到 {other:?}"))),
-        };
+        let (session_epoch, peer_video_capabilities, peer_minor) =
+            match read_control_msg(&mut recv).await? {
+                ControlMsg::HelloAck {
+                    session_epoch,
+                    capabilities,
+                    minor,
+                    major: PROTOCOL_MAJOR,
+                    ..
+                } => (session_epoch, capabilities, minor.min(PROTOCOL_MINOR)),
+                ControlMsg::Error { message } => return Err(NnError::Protocol(message)),
+                other => return Err(NnError::Protocol(format!("期望 HelloAck，收到 {other:?}"))),
+            };
+        let verifies_video_profile = peer_minor >= 1;
 
         let granted_permissions = match read_control_msg(&mut recv).await? {
             ControlMsg::AuthResponse {
@@ -2073,6 +2879,20 @@ impl ControllerSession {
             granted_permissions,
             send,
             recv,
+            subscriptions: Default::default(),
+            negotiated_limit: capabilities
+                .max_fps
+                .min(peer_video_capabilities.max_fps)
+                .min(host_video::minor_fps_cap(peer_minor)),
+            decoder: capabilities,
+            peer_minor,
+            peer_video_capabilities,
+            verifies_video_profile,
+            last_preference_accepted: None,
+            discovered_direct_addrs,
+            local_probe_rtts,
+            path_samples: std::sync::Mutex::new(HashMap::new()),
+            host_feedback: std::sync::Mutex::new(HostPathFeedbackState::default()),
             telemetry_prev: std::sync::Mutex::new(TelemetryWindow {
                 ts: Instant::now(),
                 rx_bytes: init_st.udp_rx.bytes,
@@ -2127,7 +2947,9 @@ impl ControllerSession {
             } => Err(NnError::LeaseRejected(
                 reason.unwrap_or_else(|| "获取输入租约被拒绝".into()),
             )),
-            other => Err(NnError::Protocol(format!("期望 InputLeaseAck，收到 {other:?}"))),
+            other => Err(NnError::Protocol(format!(
+                "期望 InputLeaseAck，收到 {other:?}"
+            ))),
         }
     }
 
@@ -2193,7 +3015,66 @@ impl ControllerSession {
                 geometry_epoch,
                 negotiated: Some(profile),
                 ..
-            } => Ok((window_epoch, geometry_epoch, profile)),
+            } => {
+                let supports = |caps: &CodecCapabilities| {
+                    caps.supports_codec(profile.codec)
+                        && profile.max_width <= caps.max_width
+                        && profile.max_height <= caps.max_height
+                };
+                let preferred_ok = preferred_codec != Some(VideoCodec::H264_8Bit)
+                    || profile.codec == VideoCodec::H264_8Bit;
+                let tier_limit = self
+                    .decoder
+                    .effective_tier_fps(profile.codec, profile.color_space)
+                    .min(
+                        self.peer_video_capabilities
+                            .effective_tier_fps(profile.codec, profile.color_space),
+                    )
+                    .min(self.negotiated_limit);
+                if !self.granted_permissions.contains(PermissionMask::VIEW)
+                    || window_epoch == 0
+                    || geometry_epoch == 0
+                    || profile.max_fps == 0
+                    || profile.max_width == 0
+                    || profile.max_height == 0
+                    || !preferred_ok
+                    || !supports(&self.decoder)
+                    || (self.verifies_video_profile
+                        && (profile.max_fps > tier_limit
+                            || !supports(&self.peer_video_capabilities)))
+                {
+                    return Err(NnError::Protocol("订阅回执超出协商范围".into()));
+                }
+                let mut profile = profile;
+                if !self.verifies_video_profile {
+                    profile.max_fps = profile.max_fps.min(60);
+                }
+                let allowed_codecs = if preferred_codec == Some(VideoCodec::H264_8Bit) {
+                    vec![VideoCodec::H264_8Bit]
+                } else {
+                    [
+                        VideoCodec::H264_8Bit,
+                        VideoCodec::Hevc8BitMain,
+                        VideoCodec::Hevc10BitMain10,
+                        VideoCodec::Hevc8Bit444,
+                        VideoCodec::Hevc10Bit444,
+                    ]
+                    .into_iter()
+                    .filter(|&c| {
+                        self.decoder.supports_codec(c)
+                            && (!self.verifies_video_profile
+                                || self.peer_video_capabilities.supports_codec(c))
+                    })
+                    .collect()
+                };
+                self.subscriptions.bind_with_allowed(
+                    window_epoch,
+                    geometry_epoch,
+                    &profile,
+                    allowed_codecs,
+                )?;
+                Ok((window_epoch, geometry_epoch, profile))
+            }
             ControlMsg::SubscribeAck {
                 accepted: false,
                 reason,
@@ -2208,9 +3089,14 @@ impl ControllerSession {
     }
 
     pub async fn unsubscribe_target(&mut self, window_epoch: u64) -> Result<()> {
-        write_control_msg(&mut self.send, &ControlMsg::UnsubscribeTarget { window_epoch }).await?;
+        self.subscriptions.unbind(window_epoch);
+        write_control_msg(
+            &mut self.send,
+            &ControlMsg::UnsubscribeTarget { window_epoch },
+        )
+        .await?;
         match read_control_msg(&mut self.recv).await? {
-            ControlMsg::UnsubscribeAck { .. } => Ok(()),
+            ControlMsg::UnsubscribeAck { window_epoch: ack } if ack == window_epoch => Ok(()),
             other => Err(NnError::Protocol(format!(
                 "期望 UnsubscribeAck，收到 {other:?}"
             ))),
@@ -2376,13 +3262,96 @@ impl ControllerSession {
         &mut self,
         prefs: StreamPreferences,
     ) -> Result<StreamPreferences> {
+        let mut prefs = prefs;
+        let fps_cap = host_video::minor_fps_cap(self.peer_minor);
+        if self.peer_minor < 2 && (prefs.prefer_444 || prefs.prefer_hdr) {
+            // §3.2 旧 Host 偏好回弹保护：拒绝假阳性亮起
+            self.last_preference_accepted = Some(false);
+            return Err(NnError::LeaseRejected(
+                "对端被控端版本不支持 HDR 或 4:4:4 模式".into(),
+            ));
+        }
+        if !self.verifies_video_profile {
+            prefs.max_fps = prefs.max_fps.min(60);
+            prefs.prefer_444 = false;
+            prefs.prefer_hdr = false;
+        }
+        // 在发送前登记预期手动切换候选集，处理媒体流早于 Ack 到达时的有界暂存
+        let mut expected_codecs = vec![VideoCodec::H264_8Bit, VideoCodec::Hevc8BitMain];
+        if self.peer_minor >= 2 {
+            if prefs.prefer_hdr {
+                expected_codecs.push(VideoCodec::Hevc10BitMain10);
+                if prefs.prefer_444 {
+                    expected_codecs.push(VideoCodec::Hevc10Bit444);
+                }
+            }
+            if prefs.prefer_444 {
+                expected_codecs.push(VideoCodec::Hevc8Bit444);
+            }
+        }
+        self.subscriptions.begin_manual_preferences(&expected_codecs);
+        self.last_preference_accepted = Some(false);
         write_control_msg(&mut self.send, &ControlMsg::SetStreamPreferences(prefs)).await?;
         match read_control_msg(&mut self.recv).await? {
-            ControlMsg::StreamPreferencesAck { applied, .. } => Ok(applied),
-            ControlMsg::Error { message } => Err(NnError::Protocol(message)),
-            other => Err(NnError::Protocol(format!(
-                "期望 StreamPreferencesAck，收到 {other:?}"
-            ))),
+            ControlMsg::StreamPreferencesAck {
+                applied,
+                accepted,
+                targets,
+            } => {
+                let requested = if prefs.max_fps == 0 {
+                    60
+                } else {
+                    prefs.max_fps.clamp(15, fps_cap)
+                };
+                let br_cap = host_video::minor_bitrate_cap_mbps(
+                    self.peer_minor,
+                    &self.peer_video_capabilities,
+                    &self.decoder,
+                );
+                let high_spec_ok = self.peer_minor < 2
+                    || ((!prefs.prefer_444 || applied.prefer_444)
+                        && (!prefs.prefer_hdr || applied.prefer_hdr));
+                let valid = accepted
+                    && high_spec_ok
+                    && (!self.verifies_video_profile
+                        || (applied.max_fps > 0
+                            && applied.max_fps <= self.negotiated_limit.min(requested)
+                            && (prefs.max_bitrate_mbps == 0
+                                || (applied.max_bitrate_mbps > 0
+                                    && applied.max_bitrate_mbps
+                                        <= prefs.max_bitrate_mbps.min(br_cap)))
+                            && applied.show_remote_cursor == prefs.show_remote_cursor));
+                self.last_preference_accepted = Some(valid);
+                if !valid {
+                    self.subscriptions
+                        .finish_manual_preferences(false, false, 0, &[]);
+                    return Err(NnError::LeaseRejected("被控端拒绝本次画质设置".into()));
+                }
+                if self.verifies_video_profile {
+                    self.subscriptions.finish_manual_preferences(
+                        true,
+                        applied.prefer_hdr,
+                        applied.max_fps,
+                        &targets,
+                    );
+                } else {
+                    self.subscriptions
+                        .finish_manual_preferences(true, false, 0, &[]);
+                }
+                Ok(applied)
+            }
+            ControlMsg::Error { message } => {
+                self.subscriptions
+                    .finish_manual_preferences(false, false, 0, &[]);
+                Err(NnError::Protocol(message))
+            }
+            other => {
+                self.subscriptions
+                    .finish_manual_preferences(false, false, 0, &[]);
+                Err(NnError::Protocol(format!(
+                    "期望 StreamPreferencesAck，收到 {other:?}"
+                )))
+            }
         }
     }
 
@@ -2391,11 +3360,43 @@ impl ControllerSession {
         window_epoch: u64,
         due_to_congestion: bool,
     ) -> Result<()> {
+        if self.subscriptions.status(window_epoch).is_none() {
+            return Err(NnError::Protocol("关键帧请求的订阅已失效".into()));
+        }
         write_control_msg(
             &mut self.send,
             &ControlMsg::RequestKeyFrame {
                 window_epoch,
                 due_to_congestion,
+                failed_codec_config_gen: None,
+                failed_codec: None,
+            },
+        )
+        .await
+    }
+
+    /// RD-056: 同一活跃 window_epoch 与当前代连续 2 个 IDR 异步硬解失败时，经 VIEW 权限上报排除降级。
+    pub async fn report_decode_failure(
+        &mut self,
+        window_epoch: u64,
+        failed_codec_config_gen: u32,
+        failed_codec: VideoCodec,
+    ) -> Result<()> {
+        if self.subscriptions.status(window_epoch).is_none() {
+            return Err(NnError::Protocol("解码失败上报的订阅已失效".into()));
+        }
+        let (fg, fc) = if self.peer_minor >= 2 {
+            (Some(failed_codec_config_gen), Some(failed_codec))
+        } else {
+            (None, None)
+        };
+        write_control_msg(
+            &mut self.send,
+            &ControlMsg::RequestKeyFrame {
+                window_epoch,
+                due_to_congestion: false,
+                failed_codec_config_gen: fg,
+                failed_codec: fc,
             },
         )
         .await
@@ -2431,8 +3432,396 @@ impl ControllerSession {
         }
     }
 
+    /// 应用 Host 经 `StreamKind::Control` 回传的真实发送侧 BBRv3 路径遥测。
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_host_path_feedback(
+        &self,
+        is_relay: bool,
+        bbr_bandwidth_bps: Option<u64>,
+        tx_bps: u64,
+        _abr_target_bps: u32,
+        rtt_ms: f32,
+        min_rtt_ms: f32,
+        loss_pct: f32,
+        app_limited: bool,
+    ) {
+        let mut g = self.host_feedback.lock().unwrap_or_else(|e| e.into_inner());
+        *g = HostPathFeedbackState {
+            updated_at: Some(Instant::now()),
+            is_relay,
+            bbr_bandwidth_bps,
+            tx_bps,
+            rtt_ms: f64::from(rtt_ms),
+            min_rtt_ms: f64::from(min_rtt_ms),
+            loss_pct,
+            app_limited,
+        };
+    }
+
+    /// 在独立短连探测会话中发起受控下行突发测速（不经过视频接收循环），返回 `(实测带宽 bps, 空载 RTT ms, 满载 RTT ms)`。
+    pub async fn run_bandwidth_probe_standalone(
+        &mut self,
+        target_bytes: u32,
+        duration_ms: u16,
+        idle_rtt_override_ms: Option<f64>,
+    ) -> Result<(u64, f64, f64)> {
+        let srtt_ms = {
+            let paths = self.conn.paths();
+            paths
+                .iter()
+                .find(|p| p.is_selected())
+                .or_else(|| paths.iter().next())
+                .map(|p| p.rtt().as_secs_f64() * 1000.0)
+                .unwrap_or(0.0)
+        };
+        let idle_rtt_ms = match idle_rtt_override_ms {
+            Some(v) if v > 0.0 => v,
+            _ => srtt_ms,
+        };
+
+        if self.peer_minor < 3 {
+            return Ok((0, idle_rtt_ms, idle_rtt_ms));
+        }
+
+        let probe_id: u64 = rand::random();
+        write_control_msg(
+            &mut self.send,
+            &ControlMsg::BandwidthProbeRequest {
+                probe_id,
+                target_bytes,
+                duration_ms,
+            },
+        )
+        .await?;
+
+        match read_control_msg(&mut self.recv).await? {
+            ControlMsg::BandwidthProbeAck {
+                probe_id: ack_id,
+                accepted: true,
+                ..
+            } if ack_id == probe_id => {}
+            ControlMsg::BandwidthProbeAck {
+                accepted: false, ..
+            } => {
+                return Err(NnError::Unauthorized("Host 拒绝了带宽探测请求".into()));
+            }
+            other => {
+                return Err(NnError::Protocol(format!(
+                    "期望 BandwidthProbeAck，收到 {other:?}"
+                )));
+            }
+        }
+
+        let accept_timeout = Duration::from_millis(2000);
+        let read_window = Duration::from_millis(u64::from(duration_ms.max(400)).saturating_add(450));
+        let conn = self.conn.clone();
+        let mut uni = tokio::time::timeout(accept_timeout, async {
+            loop {
+                let mut stream = conn
+                    .accept_uni()
+                    .await
+                    .map_err(|e| NnError::Transport(format!("等待测速流失败: {e}")))?;
+                let kind = read_stream_kind(&mut stream).await?;
+                if kind != StreamKind::BandwidthProbe {
+                    // 跳过可能先到的 HostPathFeedback / Control 推送流，继续等待测速流
+                    continue;
+                }
+                let mut id_buf = [0u8; 8];
+                stream
+                    .read_exact(&mut id_buf)
+                    .await
+                    .map_err(|e| NnError::Transport(format!("读取测速流 ID 失败: {e}")))?;
+                if u64::from_be_bytes(id_buf) == probe_id {
+                    return Ok::<_, NnError>(stream);
+                }
+            }
+        })
+        .await
+        .map_err(|_| NnError::Transport("等待测速流建连超时".into()))??;
+
+        let mut buf = [0u8; 32 * 1024];
+        let mut samples: Vec<(Instant, u64)> = Vec::with_capacity(256);
+        let mut total_bytes: u64 = 0;
+        let mut peak_loaded_rtt = idle_rtt_ms;
+        let mut chunks = 0u32;
+        let read_deadline = tokio::time::Instant::now() + read_window;
+
+        loop {
+            match tokio::time::timeout_at(read_deadline, uni.read(&mut buf)).await {
+                Ok(Ok(Some(n))) if n > 0 => {
+                    let now = Instant::now();
+                    total_bytes += n as u64;
+                    samples.push((now, total_bytes));
+                    chunks = chunks.wrapping_add(1);
+                    // 仅在跳过前段 SRTT 收敛（>= 512 KiB 且 >= 16 块）后采集满载 RTT，
+                    // 避免 QUIC initial_rtt=15ms 尚未衰减完毕被误判为缓冲膨胀。
+                    if total_bytes >= 512 * 1024 && chunks >= 16 && chunks.is_multiple_of(8) {
+                        if let Some(cur_rtt) = conn
+                            .paths()
+                            .iter()
+                            .find(|p| p.is_selected())
+                            .map(|p| p.rtt().as_secs_f64() * 1000.0)
+                        {
+                            if cur_rtt > peak_loaded_rtt {
+                                peak_loaded_rtt = cur_rtt;
+                            }
+                        }
+                    }
+                }
+                Ok(Ok(_)) => break, // 正常 FIN（高速链路提前传完计划字节）
+                Err(_) => {
+                    // 采样时间窗届满（中低速或窄带链路）：主动发送 STOP_SENDING 止损并按已交付字节计算真实稳态带宽
+                    let _ = uni.stop(0u32.into());
+                    break;
+                }
+                Ok(Err(e)) => {
+                    if total_bytes >= 64 * 1024 {
+                        break;
+                    }
+                    return Err(NnError::Transport(format!("读取测速流中断: {e}")));
+                }
+            }
+        }
+
+        if let Some(cur_rtt) = conn
+            .paths()
+            .iter()
+            .find(|p| p.is_selected())
+            .map(|p| p.rtt().as_secs_f64() * 1000.0)
+        {
+            if cur_rtt > peak_loaded_rtt {
+                peak_loaded_rtt = cur_rtt;
+            }
+        }
+
+        // 剔除前 35% BBR 慢启动爬坡区间，取后 65% 稳态传输窗计算真实可持续吞吐
+        let bps = if samples.len() >= 2 && total_bytes >= 64 * 1024 {
+            let (t_first, b_first) = samples[0];
+            let (t_last, b_last) = *samples.last().unwrap();
+            let full_dt = t_last.saturating_duration_since(t_first).as_secs_f64();
+            let warmup_cutoff = t_first + Duration::from_secs_f64((full_dt * 0.35).max(0.0));
+            let (t0, b0) = samples
+                .iter()
+                .copied()
+                .find(|(ts, _)| *ts >= warmup_cutoff)
+                .filter(|(ts, b)| {
+                    t_last.saturating_duration_since(*ts).as_secs_f64() >= 0.005
+                        && b_last.saturating_sub(*b) >= 32 * 1024
+                })
+                .unwrap_or((t_first, b_first));
+            let dt = t_last.saturating_duration_since(t0).as_secs_f64();
+            let bytes = b_last.saturating_sub(b0);
+            if dt >= 0.002 && bytes >= 32 * 1024 {
+                ((bytes as f64) * 8.0 / dt) as u64
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+
+        Ok((bps, idle_rtt_ms, peak_loaded_rtt))
+    }
+
     pub fn paths(&self) -> Vec<PathSnapshot> {
-        NnEndpoint::inspect_paths(&self.conn)
+        let now = Instant::now();
+        let direct_cap_bps = u64::from(host_video::minor_bitrate_cap_mbps(
+            self.peer_minor,
+            &self.peer_video_capabilities,
+            &self.decoder,
+        ))
+        .saturating_mul(1_000_000);
+        let relay_cap_bps = u64::from(host_video::RELAY_HARD_CAP_BPS);
+        let host_fb = self
+            .host_feedback
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let host_fb_fresh = host_fb
+            .updated_at
+            .is_some_and(|ts| now.saturating_duration_since(ts) <= Duration::from_secs(6));
+
+        let mut samples = self.path_samples.lock().unwrap_or_else(|e| e.into_inner());
+        let mut live_ips: Vec<std::net::IpAddr> = Vec::new();
+        let mut out = Vec::new();
+
+        for p in self.conn.paths().iter() {
+            let remote_addr = match p.remote_addr() {
+                TransportAddr::Ip(sock) => {
+                    live_ips.push(sock.ip());
+                    format!("ip:{sock}")
+                }
+                TransportAddr::Relay(url) => format!("relay:{url}"),
+                other => format!("{other:?}"),
+            };
+            let ps = p.stats();
+            let rtt_ms = ps.rtt.as_secs_f64() * 1000.0;
+            let rx_bytes = ps.udp_rx.bytes;
+            let tx_bytes = ps.udp_tx.bytes;
+            let sent_pkts = ps.sent_packets;
+            let lost_pkts = ps.lost_packets;
+
+            let (rx_bps, tx_bps, peak_bps, loss_pct) = match samples.get_mut(&remote_addr) {
+                Some(prev) => {
+                    let dt = now.saturating_duration_since(prev.ts).as_secs_f64();
+                    if dt >= 0.25 {
+                        let d_rx = rx_bytes.saturating_sub(prev.rx_bytes);
+                        let d_tx = tx_bytes.saturating_sub(prev.tx_bytes);
+                        let d_sent = sent_pkts.saturating_sub(prev.sent_pkts);
+                        let d_lost = lost_pkts.saturating_sub(prev.lost_pkts);
+                        let r_bps = ((d_rx as f64) * 8.0 / dt) as u64;
+                        let t_bps = ((d_tx as f64) * 8.0 / dt) as u64;
+                        let l_pct = if d_sent >= 5 {
+                            ((d_lost as f32) * 100.0 / (d_sent as f32)).clamp(0.0, 100.0)
+                        } else {
+                            0.0
+                        };
+                        prev.ts = now;
+                        prev.rx_bytes = rx_bytes;
+                        prev.tx_bytes = tx_bytes;
+                        prev.sent_pkts = sent_pkts;
+                        prev.lost_pkts = lost_pkts;
+                        prev.last_rx_bps = r_bps;
+                        prev.last_tx_bps = t_bps;
+                        prev.peak_bps = prev.peak_bps.max(r_bps).max(t_bps);
+                        prev.last_loss_pct = l_pct;
+                        (r_bps, t_bps, prev.peak_bps, l_pct)
+                    } else {
+                        (
+                            prev.last_rx_bps,
+                            prev.last_tx_bps,
+                            prev.peak_bps,
+                            prev.last_loss_pct,
+                        )
+                    }
+                }
+                None => {
+                    samples.insert(
+                        remote_addr.clone(),
+                        PathSampleWindow {
+                            ts: now,
+                            rx_bytes,
+                            tx_bytes,
+                            sent_pkts,
+                            lost_pkts,
+                            last_rx_bps: 0,
+                            last_tx_bps: 0,
+                            peak_bps: 0,
+                            last_loss_pct: 0.0,
+                        },
+                    );
+                    (0, 0, 0, 0.0)
+                }
+            };
+
+            let protocol_cap_bps = if p.is_relay() {
+                relay_cap_bps
+            } else {
+                direct_cap_bps
+            };
+
+            // 选中路径优先采纳 Host 发送侧真实 BBRv3 瓶颈带宽（仅非空闲受限时视为实测值，杜绝静止桌面误报）
+            let (host_bbr_bps, queue_delay_ms, bandwidth_measured, max_bandwidth_bps) =
+                if p.is_selected() && host_fb_fresh && host_fb.is_relay == p.is_relay() {
+                    let q_delay = (host_fb.rtt_ms - host_fb.min_rtt_ms).max(0.0);
+                    let valid_host_bbr = host_fb
+                        .bbr_bandwidth_bps
+                        .filter(|&b| b > 0 && !host_fb.app_limited && host_fb.tx_bps >= 2_500_000);
+                    if let Some(hb) = valid_host_bbr {
+                        // 使用当前 Host BBR 实测带宽与当前实时收发吞吐（不混入历史峰值 peak_bps，
+                        // 避免链路中途降速/限速后被历史高点掩盖低带宽瓶颈）。
+                        let real_max = hb
+                            .max(host_fb.tx_bps)
+                            .max(rx_bps)
+                            .min(protocol_cap_bps);
+                        (hb, q_delay, true, real_max)
+                    } else {
+                        let est = estimate_path_max_bandwidth_bps(
+                            ps.bandwidth_estimate,
+                            ps.cwnd,
+                            rtt_ms,
+                            peak_bps,
+                            protocol_cap_bps,
+                        );
+                        (0, q_delay, false, est)
+                    }
+                } else {
+                    let est = estimate_path_max_bandwidth_bps(
+                        ps.bandwidth_estimate,
+                        ps.cwnd,
+                        rtt_ms,
+                        peak_bps,
+                        protocol_cap_bps,
+                    );
+                    (0, 0.0, false, est)
+                };
+
+            let is_low_bandwidth_trap = !p.is_relay()
+                && bandwidth_measured
+                && max_bandwidth_bps > 0
+                && max_bandwidth_bps < 35_000_000
+                && rtt_ms < 25.0;
+
+            out.push(PathSnapshot {
+                remote_addr,
+                is_selected: p.is_selected(),
+                is_direct_ip: p.is_ip(),
+                is_relay: p.is_relay(),
+                rtt_ms,
+                rx_bps,
+                tx_bps,
+                peak_bps,
+                max_bandwidth_bps,
+                protocol_cap_bps,
+                cwnd_bytes: ps.cwnd,
+                loss_pct: if p.is_selected() && host_fb_fresh {
+                    loss_pct.max(host_fb.loss_pct)
+                } else {
+                    loss_pct
+                },
+                is_probed_candidate: false,
+                host_bbr_bandwidth_bps: host_bbr_bps,
+                queue_delay_ms,
+                bandwidth_measured,
+                is_low_bandwidth_trap,
+            });
+        }
+        drop(samples);
+
+        const PROBE_BASELINE_CWND: u64 = 512 * 1024;
+        for &(sock, rtt_ms) in &self.local_probe_rtts {
+            if live_ips.contains(&sock.ip()) {
+                continue;
+            }
+            let max_bandwidth_bps = estimate_path_max_bandwidth_bps(
+                None,
+                PROBE_BASELINE_CWND,
+                rtt_ms,
+                0,
+                direct_cap_bps,
+            );
+            out.push(PathSnapshot {
+                remote_addr: format!("ip:{sock}"),
+                is_selected: false,
+                is_direct_ip: true,
+                is_relay: false,
+                rtt_ms,
+                rx_bps: 0,
+                tx_bps: 0,
+                peak_bps: 0,
+                max_bandwidth_bps,
+                protocol_cap_bps: direct_cap_bps,
+                cwnd_bytes: 0,
+                loss_pct: 0.0,
+                is_probed_candidate: true,
+                host_bbr_bandwidth_bps: 0,
+                queue_delay_ms: 0.0,
+                bandwidth_measured: false,
+                is_low_bandwidth_trap: false,
+            });
+        }
+
+        out
     }
 
     /// 采集主控端实时网络与吞吐遥测（下行/上行瞬时网速 bps、RTT、丢包率、BBR3 估算带宽与拥塞窗口）。
@@ -2479,7 +3868,10 @@ impl ControllerSession {
         };
 
         let paths = self.conn.paths();
-        let sel = paths.iter().find(|p| p.is_selected()).or_else(|| paths.iter().next());
+        let sel = paths
+            .iter()
+            .find(|p| p.is_selected())
+            .or_else(|| paths.iter().next());
         let (is_relay, remote_addr, rtt_ms, bbr_bandwidth_bps, cwnd_bytes) = sel
             .map(|p| {
                 let ps = p.stats();
@@ -2530,6 +3922,16 @@ impl ControllerSession {
                 if let Some(ref mut s) = stream {
                     if write_fast_input(s, &pkt).await.is_err() {
                         stream = None;
+                        if let Ok(mut fresh) = conn_writer.open_uni().await {
+                            let _ = fresh.set_priority(STREAM_PRIORITY_INPUT);
+                            if write_stream_kind(&mut fresh, StreamKind::Input)
+                                .await
+                                .is_ok()
+                                && write_fast_input(&mut fresh, &pkt).await.is_ok()
+                            {
+                                stream = Some(fresh);
+                            }
+                        }
                     }
                 }
             }
@@ -2593,7 +3995,11 @@ impl FastInputSender {
         // 鼠标移动优先走 QUIC Datagram（零流锁、零队头阻塞）；若对端/MTU 暂不支持则自动降级可靠输入流
         if matches!(pkt.action, InputAction::MouseMove { .. }) {
             if let Ok((hdr, None)) = pkt.encode_header() {
-                if self.conn.send_datagram(Bytes::copy_from_slice(&hdr)).is_ok() {
+                if self
+                    .conn
+                    .send_datagram(Bytes::copy_from_slice(&hdr))
+                    .is_ok()
+                {
                     return true;
                 }
             }
@@ -2657,6 +4063,14 @@ pub async fn receive_video_segment(
             "单向流类型期望 VideoSegment，收到 {kind:?}"
         )));
     }
+    receive_video_segment_body(recv, hub).await
+}
+
+/// 在已读取 `StreamKind::VideoSegment` 首字节后接收整条闭环 GOP 视频分段。
+pub async fn receive_video_segment_body(
+    mut recv: RecvStream,
+    hub: Arc<Mutex<VideoReceiverHub>>,
+) -> Result<SegmentRxSummary> {
     let seg_hdr = match read_video_segment_header(&mut recv).await {
         Ok(h) => h,
         Err(NnError::Io(_)) => {
@@ -2728,7 +4142,7 @@ pub async fn run_fec_datagram_receiver<F>(
 mod tests {
     use super::*;
 
-    async fn spawn_host(
+    pub(super) async fn spawn_host(
         identity: &DeviceIdentity,
         trust: TrustStore,
     ) -> (
@@ -2773,9 +4187,7 @@ mod tests {
         let full_ticket = host_ep
             .issue_ticket(60, PermissionMask::FULL_CONTROL)
             .unwrap();
-        let ro_ticket = host_ep
-            .issue_ticket(60, PermissionMask::READ_ONLY)
-            .unwrap();
+        let ro_ticket = host_ep.issue_ticket(60, PermissionMask::READ_ONLY).unwrap();
         {
             let mut st = host_state.lock().await;
             st.tickets.register(full_ticket.clone());
@@ -2798,12 +4210,26 @@ mod tests {
 
         let lease_id = session.acquire_input_lease(5000).await.unwrap();
         assert!(lease_id >= 1);
-        // 合法输入通过
-        session
+        assert!(session
             .send_input(
                 session.session_epoch,
                 1,
                 1,
+                1,
+                InputAction::KeyDown { scancode: 0x04 }
+            )
+            .await
+            .is_err());
+        let (wire, geometry, _) = session
+            .subscribe_target(ShareScope::Display { display_id: 0 }, None)
+            .await
+            .unwrap();
+        // 合法输入通过
+        session
+            .send_input(
+                session.session_epoch,
+                wire,
+                geometry,
                 1,
                 InputAction::KeyDown { scancode: 0x04 },
             )
@@ -2813,8 +4239,8 @@ mod tests {
         assert!(session
             .send_input(
                 session.session_epoch - 1,
-                1,
-                1,
+                wire,
+                geometry,
                 2,
                 InputAction::KeyDown { scancode: 0x05 },
             )
@@ -2902,8 +4328,7 @@ mod tests {
             host_ep.allowed_direct_addrs().to_vec(),
             vec![],
         );
-        let (ctrl_as_host_ep, _ctrl_state, ctrl_host_task) =
-            spawn_host(&ctrl_id, ctrl_trust).await;
+        let (ctrl_as_host_ep, _ctrl_state, ctrl_host_task) = spawn_host(&ctrl_id, ctrl_trust).await;
         let mut ctrl_addr = EndpointAddr::new(ctrl_as_host_ep.id());
         for a in ctrl_as_host_ep.allowed_direct_addrs() {
             ctrl_addr = ctrl_addr.with_ip_addr(*a);
@@ -2945,7 +4370,10 @@ mod tests {
         .await
         .unwrap();
 
-        let host_state = Arc::new(Mutex::new(HostState::new(host_ep.id(), TrustStore::default())));
+        let host_state = Arc::new(Mutex::new(HostState::new(
+            host_ep.id(),
+            TrustStore::default(),
+        )));
         let ticket = host_ep
             .issue_ticket(60, PermissionMask::FULL_CONTROL)
             .unwrap();
@@ -2974,7 +4402,10 @@ mod tests {
         .unwrap();
 
         // 触发 2 个并发窗口 × 每窗 3 个闭合 GOP 分段 × 每段 6 帧，并在窗 1 段 1 注入 RESET_STREAM
-        let planned = sess.start_video_bench(2, 3, 6, 16 * 1024, true).await.unwrap();
+        let planned = sess
+            .start_video_bench(2, 3, 6, 16 * 1024, true)
+            .await
+            .unwrap();
         assert_eq!(planned, 6);
 
         let hub = Arc::new(Mutex::new(VideoReceiverHub::default()));
@@ -2982,12 +4413,28 @@ mod tests {
         let hub_rx = Arc::clone(&hub);
         let rx_task = tokio::spawn(async move {
             let mut summaries = Vec::new();
-            for _ in 0..planned {
-                let stream = conn_rx.accept_uni().await.unwrap();
-                let h = Arc::clone(&hub_rx);
-                summaries.push(tokio::spawn(async move {
-                    receive_video_segment(stream, h).await.unwrap()
-                }));
+            while summaries.len() < planned as usize {
+                let mut stream = conn_rx.accept_uni().await.unwrap();
+                match read_stream_kind(&mut stream).await {
+                    Ok(StreamKind::VideoSegment) => {
+                        let h = Arc::clone(&hub_rx);
+                        summaries.push(tokio::spawn(async move {
+                            receive_video_segment_body(stream, h).await.unwrap()
+                        }));
+                    }
+                    Err(NnError::Io(_)) => {
+                        summaries.push(tokio::spawn(async move {
+                            SegmentRxSummary {
+                                window_epoch: 0,
+                                segment_id: 0,
+                                frames_delivered: 0,
+                                ended_by_reset: true,
+                            }
+                        }));
+                    }
+                    Ok(_) => continue,
+                    Err(e) => panic!("unexpected stream kind error: {e:?}"),
+                }
             }
             let mut out = Vec::new();
             for t in summaries {
@@ -3031,6 +4478,7 @@ mod tests {
 
         struct CountingHooks {
             moves: AtomicU64,
+            buttons: AtomicU64,
             keys: AtomicU64,
             imes: AtomicU64,
         }
@@ -3039,6 +4487,9 @@ mod tests {
                 match action {
                     InputAction::MouseMove { .. } => {
                         self.moves.fetch_add(1, Ordering::Relaxed);
+                    }
+                    InputAction::MouseDown { .. } | InputAction::MouseUp { .. } => {
+                        self.buttons.fetch_add(1, Ordering::Relaxed);
                     }
                     InputAction::KeyDown { .. } | InputAction::KeyUp { .. } => {
                         self.keys.fetch_add(1, Ordering::Relaxed);
@@ -3056,6 +4507,7 @@ mod tests {
         let (host_ep, host_state, host_task) = spawn_host(&host_id, TrustStore::default()).await;
         let hooks = Arc::new(CountingHooks {
             moves: AtomicU64::new(0),
+            buttons: AtomicU64::new(0),
             keys: AtomicU64::new(0),
             imes: AtomicU64::new(0),
         });
@@ -3078,13 +4530,17 @@ mod tests {
         .await
         .unwrap();
         sess.acquire_input_lease(10_000).await.unwrap();
+        let (wire, geometry, _) = sess
+            .subscribe_target(ShareScope::Display { display_id: 0 }, None)
+            .await
+            .unwrap();
 
         let fast = sess.create_fast_input_sender();
-        // 连续高频无阻塞发送 100 次 Datagram 鼠标移动 + 20 次二进制键盘 + 1 次 IME
+        // 连续高频无阻塞发送 100 次 Datagram 鼠标移动 + 2 次鼠标点击 + 20 次二进制键盘 + 1 次 IME
         for seq in 1..=100u64 {
             assert!(fast.send_fast(
-                1,
-                1,
+                wire,
+                geometry,
                 seq,
                 InputAction::MouseMove {
                     norm_x: (seq as f32) / 100.0,
@@ -3092,13 +4548,33 @@ mod tests {
                 },
             ));
         }
-        for seq in 101..=120u64 {
-            assert!(fast.send_fast(1, 1, seq, InputAction::KeyDown { scancode: 0x04 }));
+        assert!(fast.send_fast(
+            wire,
+            geometry,
+            101,
+            InputAction::MouseDown {
+                button: 1,
+                norm_x: 0.5,
+                norm_y: 0.5,
+            },
+        ));
+        assert!(fast.send_fast(
+            wire,
+            geometry,
+            102,
+            InputAction::MouseUp {
+                button: 1,
+                norm_x: 0.5,
+                norm_y: 0.5,
+            },
+        ));
+        for seq in 103..=122u64 {
+            assert!(fast.send_fast(wire, geometry, seq, InputAction::KeyDown { scancode: 0x04 }));
         }
         assert!(fast.send_fast(
-            1,
-            1,
-            121,
+            wire,
+            geometry,
+            123,
             InputAction::ImeCommit {
                 utf8: "极速中文".into(),
             }
@@ -3106,6 +4582,7 @@ mod tests {
 
         tokio::time::sleep(Duration::from_millis(80)).await;
         assert!(hooks.moves.load(Ordering::Relaxed) >= 50);
+        assert_eq!(hooks.buttons.load(Ordering::Relaxed), 2);
         assert_eq!(hooks.keys.load(Ordering::Relaxed), 20);
         assert_eq!(hooks.imes.load(Ordering::Relaxed), 1);
 
@@ -3113,6 +4590,61 @@ mod tests {
         drop(sess);
         host_task.abort();
         ctrl_ep.close().await;
+        host_ep.close().await;
+    }
+
+    #[tokio::test]
+    async fn reconnect_after_closed_session_immediately_reclaims_input_lease() {
+        let host_id = DeviceIdentity::generate();
+        let ctrl_id = DeviceIdentity::generate();
+        let (host_ep, host_state, host_task) = spawn_host(&host_id, TrustStore::default()).await;
+
+        let ticket = host_ep
+            .issue_ticket(60, PermissionMask::FULL_CONTROL)
+            .unwrap();
+        host_state.lock().await.tickets.register(ticket.clone());
+
+        let ctrl_ep1 = NnEndpoint::bind(&ctrl_id, NetworkPolicy::LoopbackOnly)
+            .await
+            .unwrap();
+        let mut sess1 = ControllerSession::connect_with_ticket(
+            &ctrl_ep1,
+            &ticket,
+            "ctrl-first",
+            PermissionMask::FULL_CONTROL,
+        )
+        .await
+        .unwrap();
+        sess1.acquire_input_lease(30_000).await.unwrap();
+        // 模拟网络突断：主动关闭旧连接，不等待 30s 租期自然过期
+        sess1.conn.close(0u32.into(), b"abrupt_drop");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let ctrl_ep2 = NnEndpoint::bind(&ctrl_id, NetworkPolicy::LoopbackOnly)
+            .await
+            .unwrap();
+        let mut host_addr = EndpointAddr::new(host_ep.id());
+        for a in host_ep.allowed_direct_addrs() {
+            host_addr = host_addr.with_ip_addr(*a);
+        }
+        let mut sess2 = ControllerSession::connect_persisted(
+            &ctrl_ep2,
+            &host_addr,
+            "ctrl-reconnect",
+            PermissionMask::FULL_CONTROL,
+        )
+        .await
+        .unwrap();
+        sess2
+            .acquire_input_lease(30_000)
+            .await
+            .expect("断连后重连应能立即回收旧会话租约");
+
+        drop(sess2);
+        drop(sess1);
+        host_task.abort();
+        ctrl_ep2.close().await;
+        ctrl_ep1.close().await;
         host_ep.close().await;
     }
 
@@ -3245,7 +4777,9 @@ mod tests {
         host_state.hooks = Some(Arc::new(FileSpy {
             files: Arc::clone(&received_files),
         }));
-        let ticket = host_ep.issue_ticket(60, PermissionMask::FULL_CONTROL).unwrap();
+        let ticket = host_ep
+            .issue_ticket(60, PermissionMask::FULL_CONTROL)
+            .unwrap();
         host_state.tickets.register(ticket.clone());
         let audio_tx = host_state.audio_sender();
         let state = Arc::new(Mutex::new(host_state));
@@ -3357,7 +4891,15 @@ mod tests {
             "READY_IPV6_DIRECT"
         );
         assert_eq!(
-            classify_nat_diag_code(false, "standby", true, true, false, Some(false), Some(false)),
+            classify_nat_diag_code(
+                false,
+                "standby",
+                true,
+                true,
+                false,
+                Some(false),
+                Some(false)
+            ),
             "READY_CONE_NAT"
         );
         assert_eq!(
@@ -3419,7 +4961,9 @@ mod tests {
         let full_ticket = host_ep
             .issue_ticket(300, PermissionMask::FULL_CONTROL)
             .unwrap();
-        let ro_ticket = host_ep.issue_ticket(300, PermissionMask::READ_ONLY).unwrap();
+        let ro_ticket = host_ep
+            .issue_ticket(300, PermissionMask::READ_ONLY)
+            .unwrap();
         host_state.tickets.register(full_ticket.clone());
         host_state.tickets.register(ro_ticket.clone());
         let shared = Arc::new(Mutex::new(host_state));
@@ -3497,10 +5041,26 @@ mod tests {
                     native_width: self.native.0,
                     native_height: self.native.1,
                     modes: vec![
-                        DisplayMode { width: 3840, height: 2160, refresh_hz: 60 },
-                        DisplayMode { width: 2560, height: 1440, refresh_hz: 120 },
-                        DisplayMode { width: 1920, height: 1200, refresh_hz: 60 },
-                        DisplayMode { width: 1920, height: 1080, refresh_hz: 120 },
+                        DisplayMode {
+                            width: 3840,
+                            height: 2160,
+                            refresh_hz: 60,
+                        },
+                        DisplayMode {
+                            width: 2560,
+                            height: 1440,
+                            refresh_hz: 120,
+                        },
+                        DisplayMode {
+                            width: 1920,
+                            height: 1200,
+                            refresh_hz: 60,
+                        },
+                        DisplayMode {
+                            width: 1920,
+                            height: 1080,
+                            refresh_hz: 120,
+                        },
                     ],
                 }
             }
@@ -3581,20 +5141,37 @@ mod tests {
         let modes = sess.get_display_modes(0).await.unwrap();
         assert_eq!((modes.current_width, modes.current_height), (3840, 2160));
         // 模拟 16:10 MacBook 请求匹配 1728×1117 -> 自动挑中 1920×1200（同 16:10 比例）
-        let switched = sess.set_display_mode(0, 1728, 1117, 60, true).await.unwrap();
-        assert_eq!((switched.current_width, switched.current_height), (1920, 1200));
+        let switched = sess
+            .set_display_mode(0, 1728, 1117, 60, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            (switched.current_width, switched.current_height),
+            (1920, 1200)
+        );
 
+        assert!(sess
+            .set_stream_preferences(StreamPreferences::default())
+            .await
+            .is_err());
+        assert!(hooks.last_prefs.lock().unwrap().is_none());
+        sess.acquire_input_lease(5000).await.unwrap();
         let applied = sess
             .set_stream_preferences(StreamPreferences {
                 max_fps: 120,
                 max_bitrate_mbps: 35,
                 show_remote_cursor: true,
+                ..Default::default()
             })
             .await
             .unwrap();
-        assert_eq!(applied.max_fps, 120);
+        assert_eq!(applied.max_fps, 60);
         assert_eq!(applied.max_bitrate_mbps, 35);
         assert!(applied.show_remote_cursor);
+        assert!(hooks.last_prefs.lock().unwrap().is_none());
+        sess.subscribe_target(ShareScope::Display { display_id: 0 }, None)
+            .await
+            .unwrap();
         assert_eq!(*hooks.last_prefs.lock().unwrap(), Some(applied));
 
         // 断开连接 -> Host 侧自动触发 on_session_disconnected 恢复原生 3840×2160

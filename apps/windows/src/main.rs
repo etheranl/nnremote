@@ -53,11 +53,18 @@ fn main() {
 
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--install-service") {
-        let _ = autostart::execute_install_service_cli();
+        let relaunch = args.iter().any(|a| a == "--relaunch");
+        let _ = autostart::execute_install_service_cli(relaunch);
         return;
     }
     if args.iter().any(|a| a == "--uninstall-service") {
         let _ = autostart::execute_uninstall_service_cli();
+        return;
+    }
+    if args.iter().any(|a| a == "--launch-service")
+        && !autostart::is_process_elevated()
+        && autostart::launch_installed_service()
+    {
         return;
     }
     let start_minimized = args.iter().any(|a| a == "--minimized" || a == "--service-host");

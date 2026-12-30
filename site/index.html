@@ -365,7 +365,7 @@
 
     <section class="hero">
       <div class="eyebrow">
-        <strong id="versionPill">v0.1.1</strong>
+        <strong id="versionPill">v0.2.0</strong>
         <span>·</span>
         <span data-i18n="pill.cdn">免登录边缘直链下载</span>
       </div>
@@ -671,11 +671,11 @@
   }
 
   function buildFallbackManifest() {
-    const tag = 'v0.1.1';
+    const tag = 'v0.2.0';
     const base = `https://github.com/etheranl/nnremote/releases/download/${tag}`;
     return {
       tag_name: tag,
-      version: '0.1.1',
+      version: '0.2.0',
       published_at: '',
       github_url: `https://github.com/etheranl/nnremote/releases/tag/${tag}`,
       sha256sums_url: `${base}/SHA256SUMS.txt`,
@@ -702,7 +702,7 @@
 
     const m = manifest || buildFallbackManifest();
     const dl = m.downloads || {};
-    document.getElementById('versionPill').textContent = m.tag_name || 'v0.1.1';
+    document.getElementById('versionPill').textContent = m.tag_name || 'v0.2.0';
     if (m.github_url) {
       document.getElementById('githubLink').href = m.github_url;
       document.getElementById('githubNavLink').href = m.github_url;

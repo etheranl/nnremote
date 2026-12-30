@@ -18,8 +18,7 @@ use crate::audio::{read_audio_packet, AudioPacket};
 use crate::file_transfer::{default_downloads_dir, receive_file_stream, ReceivedFileInfo};
 use crate::identity::{DeviceIdentity, PairingTicket, PermissionMask, TrustStore};
 use crate::media::{
-    read_video_frame, read_video_segment_header, EncodedAccessUnit, FrameKind,
-    NegotiatedVideoProfile, VideoCodec, VideoReceiverHub,
+    EncodedAccessUnit, FrameKind, NegotiatedVideoProfile, VideoCodec, VideoColorSpace,
 };
 use crate::policy::NetworkPolicy;
 use crate::proto::{
@@ -27,9 +26,10 @@ use crate::proto::{
     InputAction, StreamKind, StreamPreferences,
 };
 use crate::transport::{
-    handle_host_connection, run_fec_datagram_receiver, ControllerSession, FastInputSender,
-    HostHooks, HostState, NnEndpoint,
+    handle_host_connection, notify_display_color_change, ControllerSession, FastInputSender,
+    HostHooks, HostState, NnEndpoint, TargetDisplayState,
 };
+use crate::video_send::CaptureSpec;
 use crate::updater::{
     parse_github_release_json, parse_release_json_for_platform, parse_sha256sums_for_file,
     update_check_urls, update_check_urls_with_custom,
@@ -41,6 +41,8 @@ pub const NN_POLICY_LAN_AND_TAILNET: u8 = 2;
 pub const NN_POLICY_ALLOW_SELF_HOSTED_WAN: u8 = 3;
 pub const NN_POLICY_LOOPBACK_ONLY: u8 = 4;
 pub const NN_POLICY_PUBLIC_P2P: u8 = 5;
+pub const NN_POLICY_AUTO: u8 = 6;
+pub const NN_POLICY_LAN_ONLY: u8 = 7;
 
 pub const NN_SCOPE_SINGLE_WINDOW: u8 = 1;
 pub const NN_SCOPE_AUTHORIZED_APP: u8 = 2;
@@ -61,6 +63,112 @@ pub const NN_CURSOR_POINTER: u8 = 3;
 pub const NN_CURSOR_RESIZE_EW: u8 = 4;
 pub const NN_CURSOR_RESIZE_NS: u8 = 5;
 pub const NN_CURSOR_CROSSHAIR: u8 = 6;
+
+pub const NN_CODEC_H264_8BIT: u8 = 1;
+pub const NN_CODEC_HEVC_8BIT_MAIN: u8 = 2;
+pub const NN_CODEC_HEVC_10BIT_MAIN10: u8 = 3;
+pub const NN_CODEC_HEVC_8BIT_444: u8 = 4;
+pub const NN_CODEC_HEVC_10BIT_444: u8 = 5;
+
+pub const NN_COLOR_SDR_BT709: u8 = 0;
+pub const NN_COLOR_HDR10_PQ: u8 = 1;
+
+/// `caps_json` 边界校验硬长度上限（4 KiB，§3.4）。
+const MAX_CAPS_JSON_BYTES: usize = 4096;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct NnCaptureSpecC {
+    pub capture_id: u64,
+    pub scope_kind: u8,
+    pub target_id: u64,
+    pub codec: u8,
+    pub color_space: u8,
+    pub max_width: u32,
+    pub max_height: u32,
+    pub max_fps: u32,
+    pub max_bitrate_mbps: u32,
+    pub show_remote_cursor: bool,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NnTargetDisplayStateC {
+    pub hdr_active: bool,
+    pub sdr_white_nits: u16,
+    pub max_luminance_nits: u16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NnHostVideoCallbacksV2 {
+    pub user_ctx: *mut c_void,
+    pub prepare_capture: Option<extern "C" fn(*mut c_void, *const NnCaptureSpecC) -> i32>,
+    pub cancel_prepared_capture: Option<extern "C" fn(*mut c_void, u64)>,
+    pub activate_capture: Option<extern "C" fn(*mut c_void, *const NnCaptureSpecC)>,
+    pub on_target_bitrate: Option<extern "C" fn(*mut c_void, u64, u32, u8)>,
+    pub query_display_state:
+        Option<extern "C" fn(*mut c_void, u8, u64, *mut NnTargetDisplayStateC)>,
+}
+
+unsafe impl Send for NnHostVideoCallbacksV2 {}
+unsafe impl Sync for NnHostVideoCallbacksV2 {}
+
+impl NnHostVideoCallbacksV2 {
+    fn is_complete(&self) -> bool {
+        self.prepare_capture.is_some()
+            && self.cancel_prepared_capture.is_some()
+            && self.activate_capture.is_some()
+            && self.on_target_bitrate.is_some()
+    }
+}
+
+fn scope_to_c(scope: ShareScope) -> (u8, u64) {
+    match scope {
+        ShareScope::SingleWindow { window_id } => (NN_SCOPE_SINGLE_WINDOW, window_id),
+        ShareScope::AuthorizedApp { app_pid } => (NN_SCOPE_AUTHORIZED_APP, app_pid as u64),
+        ShareScope::Display { display_id } => (NN_SCOPE_DISPLAY, display_id as u64),
+    }
+}
+
+fn spec_to_c(spec: &CaptureSpec) -> NnCaptureSpecC {
+    let (scope_kind, target_id) = scope_to_c(spec.scope);
+    NnCaptureSpecC {
+        capture_id: spec.id,
+        scope_kind,
+        target_id,
+        codec: spec.profile.codec as u8,
+        color_space: spec.profile.color_space as u8,
+        max_width: spec.profile.max_width,
+        max_height: spec.profile.max_height,
+        max_fps: spec.profile.max_fps,
+        max_bitrate_mbps: spec.prefs.max_bitrate_mbps,
+        show_remote_cursor: spec.prefs.show_remote_cursor,
+    }
+}
+
+/// 严格解析 C-ABI `caps_json`：空指针返回保守默认；超 4 KiB 或非法 JSON 失败关闭返回 Err。
+fn parse_caps_json_bounded(ptr: *const c_char) -> Result<CodecCapabilities, ()> {
+    if ptr.is_null() {
+        return Ok(CodecCapabilities::default());
+    }
+    let cstr = unsafe { CStr::from_ptr(ptr) };
+    let bytes = cstr.to_bytes();
+    if bytes.is_empty() {
+        return Ok(CodecCapabilities::default());
+    }
+    if bytes.len() > MAX_CAPS_JSON_BYTES {
+        return Err(());
+    }
+    let text = std::str::from_utf8(bytes).map_err(|_| ())?;
+    let mut caps: CodecCapabilities = serde_json::from_str(text).map_err(|_| ())?;
+    if caps.max_width == 0 || caps.max_height == 0 || caps.max_fps == 0 {
+        return Err(());
+    }
+    caps.max_fps = caps.max_fps.min(144);
+    caps.max_bitrate_mbps = caps.max_bitrate_mbps.min(500);
+    Ok(caps)
+}
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -219,9 +327,75 @@ impl ExtraCallbacks {
 struct CBridgeHostHooks {
     cb: NnHostCallbacksC,
     extra: Arc<std::sync::Mutex<ExtraCallbacks>>,
+    video_v2: Option<NnHostVideoCallbacksV2>,
 }
 
 impl HostHooks for CBridgeHostHooks {
+    fn verifies_video_profile(&self) -> bool {
+        self.video_v2.as_ref().is_some_and(|v| v.is_complete())
+    }
+
+    fn query_target_display_state(&self, scope: ShareScope) -> TargetDisplayState {
+        let Some(v2) = self.video_v2 else {
+            return TargetDisplayState::default();
+        };
+        let Some(f) = v2.query_display_state else {
+            return TargetDisplayState::default();
+        };
+        let (kind, id) = scope_to_c(scope);
+        let mut out = NnTargetDisplayStateC::default();
+        f(v2.user_ctx, kind, id, &mut out);
+        TargetDisplayState {
+            hdr_active: out.hdr_active,
+            sdr_white_nits: out.sdr_white_nits,
+            max_luminance_nits: out.max_luminance_nits,
+        }
+    }
+
+    fn prepare_capture(&self, spec: &CaptureSpec) -> crate::Result<()> {
+        let Some(v2) = self.video_v2 else {
+            return Ok(());
+        };
+        let Some(f) = v2.prepare_capture else {
+            return Ok(());
+        };
+        let c_spec = spec_to_c(spec);
+        if f(v2.user_ctx, &c_spec) == 0 {
+            Ok(())
+        } else {
+            Err(crate::NnError::Transport("Mac Host 采集器准备失败".into()))
+        }
+    }
+
+    fn cancel_prepared_capture(&self, id: u64) {
+        if let Some(v2) = self.video_v2 {
+            if let Some(f) = v2.cancel_prepared_capture {
+                f(v2.user_ctx, id);
+            }
+        }
+    }
+
+    fn activate_capture(&self, spec: &CaptureSpec) {
+        if let Some(v2) = self.video_v2 {
+            if let Some(f) = v2.activate_capture {
+                let c_spec = spec_to_c(spec);
+                f(v2.user_ctx, &c_spec);
+                return;
+            }
+        }
+        self.on_subscribe(spec.id, spec.scope, &spec.profile);
+    }
+
+    fn on_target_bitrate(&self, id: u64, bitrate: u32, fec: u8) {
+        if let Some(v2) = self.video_v2 {
+            if let Some(f) = v2.on_target_bitrate {
+                f(v2.user_ctx, id, bitrate, fec);
+                return;
+            }
+        }
+        self.on_bitrate_target(bitrate, fec);
+    }
+
     fn on_subscribe(
         &self,
         window_epoch: u64,
@@ -455,7 +629,7 @@ pub struct NnHostHandle {
     endpoint: Option<NnEndpoint>,
     endpoint_id_str: String,
     state: Arc<Mutex<HostState>>,
-    video_tx: tokio::sync::broadcast::Sender<Arc<EncodedAccessUnit>>,
+    video_tx: crate::VideoPublisher,
     audio_tx: tokio::sync::broadcast::Sender<Arc<AudioPacket>>,
     extra_cb: Arc<std::sync::Mutex<ExtraCallbacks>>,
     accept_task: JoinHandle<()>,
@@ -464,11 +638,46 @@ pub struct NnHostHandle {
 pub struct NnControllerHandle {
     rt: Arc<Runtime>,
     endpoint: Option<NnEndpoint>,
-    session: Mutex<ControllerSession>,
+    session: Arc<Mutex<ControllerSession>>,
+    callback_gate: Arc<std::sync::RwLock<bool>>,
     fast_input: FastInputSender,
     session_epoch: u64,
     extra_cb: Arc<std::sync::Mutex<ExtraCallbacks>>,
     rx_task: JoinHandle<()>,
+    addr_refresh_task: Option<JoinHandle<()>>,
+}
+
+fn persist_observed_host_addrs(
+    dir: &std::path::Path,
+    host_id: EndpointId,
+    direct: &[std::net::SocketAddr],
+    relays: &[String],
+) {
+    if direct.is_empty() && relays.is_empty() {
+        return;
+    }
+    if let Ok(mut trust) = TrustStore::load_or_default(dir) {
+        if trust.refresh_known_host_addrs(host_id, direct, relays) {
+            let _ = trust.save(dir);
+        }
+    }
+}
+
+/// 连接建立 2.5s 后再采集一次 `conn.paths()`，确保从 Relay 升级为直连 IP 后自动刷新 `trust-store.json`。
+fn spawn_post_connect_addr_refresh(
+    rt: &Arc<Runtime>,
+    dir: PathBuf,
+    host_id: EndpointId,
+    session: Arc<Mutex<ControllerSession>>,
+) -> JoinHandle<()> {
+    rt.spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+        let (direct, relays) = {
+            let guard = session.lock().await;
+            (guard.observed_direct_addrs(), guard.observed_relay_urls())
+        };
+        persist_observed_host_addrs(&dir, host_id, &direct, &relays);
+    })
 }
 
 fn cstr_to_string(ptr: *const c_char) -> Option<String> {
@@ -494,6 +703,8 @@ fn parse_policy(code: u8, relay_url: Option<String>) -> Option<NetworkPolicy> {
         }
         NN_POLICY_LOOPBACK_ONLY => Some(NetworkPolicy::LoopbackOnly),
         NN_POLICY_PUBLIC_P2P => Some(NetworkPolicy::PublicP2P),
+        NN_POLICY_AUTO => Some(NetworkPolicy::Auto),
+        NN_POLICY_LAN_ONLY => Some(NetworkPolicy::LanOnly),
         _ => None,
     }
 }
@@ -510,62 +721,83 @@ fn ffi_guard<T>(fallback: T, f: impl FnOnce() -> T) -> T {
 
 fn spawn_controller_uni_rx(
     rt: &Arc<Runtime>,
-    conn_rx: iroh::endpoint::Connection,
+    session: &Arc<Mutex<ControllerSession>>,
+    callback_gate: Arc<std::sync::RwLock<bool>>,
     send_cb: SendControllerCb,
     extra_cb: Arc<std::sync::Mutex<ExtraCallbacks>>,
 ) -> JoinHandle<()> {
-    let hub = Arc::new(Mutex::new(VideoReceiverHub::default()));
+    let video_gate = callback_gate.clone();
+    let guard = session
+        .try_lock()
+        .expect("receiver created before controller is published");
+    let conn_rx = guard.conn.clone();
+    let receiver = guard.video_receiver(move |au| {
+        let live = video_gate.read().unwrap();
+        if !*live {
+            return false;
+        }
+        let hdr = NnVideoFrameHeaderC {
+            window_epoch: au.window_epoch,
+            geometry_epoch: au.geometry_epoch,
+            codec_config_gen: au.codec_config_gen,
+            segment_id: au.segment_id,
+            frame_seq: au.frame_seq,
+            pts_us: au.pts_us,
+            codec: au.codec as u8,
+            kind: au.kind as u8,
+            coded_width: au.coded_width,
+            coded_height: au.coded_height,
+            visible_width: au.visible_width,
+            visible_height: au.visible_height,
+        };
+        send_cb.invoke_video(&hdr, &au.payload);
+        true
+    });
+    drop(guard);
+    let session_weak = Arc::downgrade(session);
     let downloads_dir = default_downloads_dir();
     rt.spawn(async move {
         let conn_uni = conn_rx.clone();
-        let hub_uni = Arc::clone(&hub);
+        let hub_uni = receiver.clone();
+        let sess_ctrl = session_weak.clone();
         let uni_loop = async move {
             while let Ok(mut stream) = conn_uni.accept_uni().await {
-                let h = Arc::clone(&hub_uni);
+                let h = hub_uni.clone();
+                let gate = callback_gate.clone();
                 let cb = send_cb;
                 let extra = Arc::clone(&extra_cb);
                 let dl_dir = downloads_dir.clone();
+                let sess_for_color = sess_ctrl.clone();
                 tokio::spawn(async move {
                     let Ok(kind) = read_stream_kind(&mut stream).await else {
                         return;
                     };
                     match kind {
-                        StreamKind::VideoSegment => {
-                            let Ok(seg_hdr) = read_video_segment_header(&mut stream).await else {
-                                return;
-                            };
-                            while let Ok(Some(au)) = read_video_frame(&mut stream, &seg_hdr).await {
-                                let accepted = h.lock().await.accept_for_decode(&au);
-                                if accepted {
-                                    let hdr_c = NnVideoFrameHeaderC {
-                                        window_epoch: au.window_epoch,
-                                        geometry_epoch: au.geometry_epoch,
-                                        codec_config_gen: au.codec_config_gen,
-                                        segment_id: au.segment_id,
-                                        frame_seq: au.frame_seq,
-                                        pts_us: au.pts_us,
-                                        codec: au.codec as u8,
-                                        kind: au.kind as u8,
-                                        coded_width: au.coded_width,
-                                        coded_height: au.coded_height,
-                                        visible_width: au.visible_width,
-                                        visible_height: au.visible_height,
-                                    };
-                                    cb.invoke_video(&hdr_c, &au.payload);
-                                }
-                            }
-                        }
+                        StreamKind::VideoSegment => h.receive_stream(&mut stream).await,
                         StreamKind::Audio => {
                             while let Ok(Some(pkt)) = read_audio_packet(&mut stream).await {
                                 if let Ok(pcm) = pkt.decode_to_pcm() {
                                     let snap = *extra.lock().unwrap_or_else(|e| e.into_inner());
-                                    snap.invoke_audio(pkt.pts_us, pkt.sample_rate, pkt.channels, &pcm);
+                                    let live = gate.read().unwrap();
+                                    if !*live {
+                                        return;
+                                    }
+                                    snap.invoke_audio(
+                                        pkt.pts_us,
+                                        pkt.sample_rate,
+                                        pkt.channels,
+                                        &pcm,
+                                    );
                                 }
                             }
                         }
                         StreamKind::Bulk => {
                             if let Ok(info) = receive_file_stream(&mut stream, &dl_dir).await {
                                 let snap = *extra.lock().unwrap_or_else(|e| e.into_inner());
+                                let live = gate.read().unwrap();
+                                if !*live {
+                                    return;
+                                }
                                 snap.invoke_file(&info);
                             }
                         }
@@ -573,10 +805,64 @@ fn spawn_controller_uni_rx(
                             while let Ok(msg) = read_control_msg(&mut stream).await {
                                 match msg {
                                     ControlMsg::ClipboardInline { text_utf8, .. } => {
+                                        let live = gate.read().unwrap();
+                                        if !*live {
+                                            return;
+                                        }
                                         cb.invoke_clipboard(&text_utf8);
                                     }
                                     ControlMsg::CursorShape(update) => {
+                                        let live = gate.read().unwrap();
+                                        if !*live {
+                                            return;
+                                        }
                                         cb.invoke_cursor(&update);
+                                    }
+                                    ControlMsg::VideoColorState {
+                                        window_epoch,
+                                        codec_config_gen,
+                                        color_space,
+                                        max_luminance_nits,
+                                        sdr_white_nits,
+                                    } => {
+                                        if !*gate.read().unwrap() {
+                                            return;
+                                        }
+                                        if let Some(sess) = sess_for_color.upgrade() {
+                                            sess.lock().await.apply_video_color_state(
+                                                window_epoch,
+                                                codec_config_gen,
+                                                color_space,
+                                                max_luminance_nits,
+                                                sdr_white_nits,
+                                            );
+                                        }
+                                    }
+                                    ControlMsg::HostPathFeedback {
+                                        is_relay,
+                                        bbr_bandwidth_bps,
+                                        tx_bps,
+                                        abr_target_bps,
+                                        rtt_ms,
+                                        min_rtt_ms,
+                                        loss_pct,
+                                        app_limited,
+                                    } => {
+                                        if !*gate.read().unwrap() {
+                                            return;
+                                        }
+                                        if let Some(sess) = sess_for_color.upgrade() {
+                                            sess.lock().await.apply_host_path_feedback(
+                                                is_relay,
+                                                bbr_bandwidth_bps,
+                                                tx_bps,
+                                                abr_target_bps,
+                                                rtt_ms,
+                                                min_rtt_ms,
+                                                loss_pct,
+                                                app_limited,
+                                            );
+                                        }
                                     }
                                     _ => {}
                                 }
@@ -588,24 +874,7 @@ fn spawn_controller_uni_rx(
             }
         };
 
-        let fec_loop = run_fec_datagram_receiver(conn_rx, hub, move |au| {
-            let hdr_c = NnVideoFrameHeaderC {
-                window_epoch: au.window_epoch,
-                geometry_epoch: au.geometry_epoch,
-                codec_config_gen: au.codec_config_gen,
-                segment_id: au.segment_id,
-                frame_seq: au.frame_seq,
-                pts_us: au.pts_us,
-                codec: au.codec as u8,
-                kind: au.kind as u8,
-                coded_width: au.coded_width,
-                coded_height: au.coded_height,
-                visible_width: au.visible_width,
-                visible_height: au.visible_height,
-            };
-            send_cb.invoke_video(&hdr_c, &au.payload);
-        });
-
+        let fec_loop = receiver.run(conn_rx, session_weak);
         tokio::select! {
             _ = uni_loop => {}
             _ = fec_loop => {}
@@ -634,6 +903,7 @@ pub unsafe extern "C" fn nn_runtime_destroy(rt: *mut NnRuntimeHandle) {
     ffi_guard((), || {
         if !rt.is_null() {
             drop(unsafe { Box::from_raw(rt) });
+            nn_video_trace::flush();
         }
     });
 }
@@ -722,7 +992,7 @@ pub unsafe extern "C" fn nn_host_start_with_port(
         };
         let rt_arc = Arc::clone(&rt_ref.rt);
 
-        let Ok(ep) = rt_arc.block_on(NnEndpoint::bind_with_port(&identity, policy, udp_port)) else {
+        let Ok(ep) = rt_arc.block_on(NnEndpoint::bind_host(&identity, policy, udp_port)) else {
             return ptr::null_mut();
         };
         let endpoint_id_str = ep.id().to_string();
@@ -733,12 +1003,14 @@ pub unsafe extern "C" fn nn_host_start_with_port(
             hevc_10bit_main10: false,
             max_width: 3840,
             max_height: 2160,
-            max_fps: 120,
+            max_fps: 60,
+            ..Default::default()
         };
         let extra_cb = Arc::new(std::sync::Mutex::new(ExtraCallbacks::default()));
         host_state.hooks = Some(Arc::new(CBridgeHostHooks {
             cb: callbacks,
             extra: Arc::clone(&extra_cb),
+            video_v2: None,
         }));
         host_state.trust_save_dir = Some(dir.clone());
 
@@ -867,7 +1139,7 @@ pub unsafe extern "C" fn nn_host_revoke_controller(
         };
         let revoked = h.rt.block_on(async {
             let mut guard = h.state.lock().await;
-            let ok = guard.trust.revoke_controller(&ctrl_id);
+            let ok = guard.revoke_controller(&ctrl_id);
             if ok {
                 let _ = guard.trust.save(&h.data_dir);
             }
@@ -895,7 +1167,7 @@ pub unsafe extern "C" fn nn_host_update_windows_json(
             return -3;
         };
         h.rt.block_on(async {
-            h.state.lock().await.windows = windows;
+            h.state.lock().await.update_windows(windows);
         });
         0
     })
@@ -994,7 +1266,7 @@ pub unsafe extern "C" fn nn_host_push_video_frame(
             payload: Bytes::copy_from_slice(slice),
         });
         // 100% 无锁视频帧广播：不再抢占 Mutex<HostState> 或 block_on，杜绝与磁盘落盘/控制面竞争
-        let receivers = h.video_tx.send(au).unwrap_or(0);
+        let receivers = h.video_tx.send(au);
         receivers as i32
     })
 }
@@ -1026,7 +1298,7 @@ pub unsafe extern "C" fn nn_controller_connect_ticket(
     relay_url_or_null: *const c_char,
     ticket_str: *const c_char,
     client_label: *const c_char,
-    _support_hevc_8bit: bool,
+    support_hevc_8bit: bool,
     callbacks: NnControllerCallbacksC,
 ) -> *mut NnControllerHandle {
     ffi_guard(ptr::null_mut(), || {
@@ -1056,7 +1328,12 @@ pub unsafe extern "C" fn nn_controller_connect_ticket(
 
         let rt_arc = Arc::clone(&rt_ref.rt);
         let res = rt_arc.block_on(async {
-            let ep = NnEndpoint::bind(&identity, policy).await?;
+            let ep = NnEndpoint::bind(&identity, policy)
+                .await?
+                .with_decoder(CodecCapabilities {
+                    hevc_8bit_main: support_hevc_8bit,
+                    ..Default::default()
+                });
             let session = ControllerSession::connect_with_ticket(
                 &ep,
                 &ticket,
@@ -1071,14 +1348,18 @@ pub unsafe extern "C" fn nn_controller_connect_ticket(
             return ptr::null_mut();
         };
 
-        // 配对成功后自动写入出站 known_remote_hosts，供后续 1-click 免票据重连
-        if let Ok(host_id) = ticket.host_endpoint_id() {
+        // 配对成功后自动写入出站 known_remote_hosts，供后续 1-click 免票据重连，并合并实测直连地址
+        let paired_host_id = ticket.host_endpoint_id().ok();
+        if let Some(host_id) = paired_host_id {
             trust.upsert_known_host(
                 host_id,
                 format!("Host {}", &host_id.to_string()[..8]),
                 ticket.direct_addrs,
                 ticket.relay_urls,
             );
+            let observed_direct = session.observed_direct_addrs();
+            let observed_relays = session.observed_relay_urls();
+            trust.refresh_known_host_addrs(host_id, &observed_direct, &observed_relays);
             let _ = trust.save(&dir);
         }
 
@@ -1088,21 +1369,29 @@ pub unsafe extern "C" fn nn_controller_connect_ticket(
             session.create_fast_input_sender()
         };
         let extra_cb = Arc::new(std::sync::Mutex::new(ExtraCallbacks::default()));
+        let session = Arc::new(Mutex::new(session));
+        let callback_gate = Arc::new(std::sync::RwLock::new(true));
         let rx_task = spawn_controller_uni_rx(
             &rt_arc,
-            session.conn.clone(),
+            &session,
+            callback_gate.clone(),
             SendControllerCb(callbacks),
             Arc::clone(&extra_cb),
         );
+        let addr_refresh_task = paired_host_id.map(|hid| {
+            spawn_post_connect_addr_refresh(&rt_arc, dir, hid, Arc::clone(&session))
+        });
 
         Box::into_raw(Box::new(NnControllerHandle {
             rt: rt_arc,
             endpoint: Some(ep),
-            session: Mutex::new(session),
+            session,
+            callback_gate,
             fast_input,
             session_epoch,
             extra_cb,
             rx_task,
+            addr_refresh_task,
         }))
     })
 }
@@ -1118,7 +1407,7 @@ pub unsafe extern "C" fn nn_controller_connect_persisted(
     relay_url_or_null: *const c_char,
     host_endpoint_id: *const c_char,
     client_label: *const c_char,
-    _support_hevc_8bit: bool,
+    support_hevc_8bit: bool,
     callbacks: NnControllerCallbacksC,
 ) -> *mut NnControllerHandle {
     ffi_guard(ptr::null_mut(), || {
@@ -1167,7 +1456,12 @@ pub unsafe extern "C" fn nn_controller_connect_persisted(
 
         let rt_arc = Arc::clone(&rt_ref.rt);
         let res = rt_arc.block_on(async {
-            let ep = NnEndpoint::bind(&identity, policy).await?;
+            let ep = NnEndpoint::bind(&identity, policy)
+                .await?
+                .with_decoder(CodecCapabilities {
+                    hevc_8bit_main: support_hevc_8bit,
+                    ..Default::default()
+                });
             let session = ControllerSession::connect_persisted(
                 &ep,
                 &target,
@@ -1181,27 +1475,42 @@ pub unsafe extern "C" fn nn_controller_connect_persisted(
         let Ok((ep, session)) = res else {
             return ptr::null_mut();
         };
+        let observed_direct = session.observed_direct_addrs();
+        let observed_relays = session.observed_relay_urls();
+        persist_observed_host_addrs(&dir, host_id, &observed_direct, &observed_relays);
+
         let session_epoch = session.session_epoch;
         let fast_input = {
             let _enter = rt_arc.enter();
             session.create_fast_input_sender()
         };
         let extra_cb = Arc::new(std::sync::Mutex::new(ExtraCallbacks::default()));
+        let session = Arc::new(Mutex::new(session));
+        let callback_gate = Arc::new(std::sync::RwLock::new(true));
         let rx_task = spawn_controller_uni_rx(
             &rt_arc,
-            session.conn.clone(),
+            &session,
+            callback_gate.clone(),
             SendControllerCb(callbacks),
             Arc::clone(&extra_cb),
         );
+        let addr_refresh_task = Some(spawn_post_connect_addr_refresh(
+            &rt_arc,
+            dir,
+            host_id,
+            Arc::clone(&session),
+        ));
 
         Box::into_raw(Box::new(NnControllerHandle {
             rt: rt_arc,
             endpoint: Some(ep),
-            session: Mutex::new(session),
+            session,
+            callback_gate,
             fast_input,
             session_epoch,
             extra_cb,
             rx_task,
+            addr_refresh_task,
         }))
     })
 }
@@ -1211,6 +1520,90 @@ pub unsafe extern "C" fn nn_controller_connect_persisted(
 #[no_mangle]
 pub unsafe extern "C" fn nn_controller_session_epoch(ctrl: *const NnControllerHandle) -> u64 {
     ffi_guard(0, || unsafe { ctrl.as_ref() }.map_or(0, |c| c.session_epoch))
+}
+
+/// 顺序主动探测目标主机的各条独立通道（局域网 / Tailscale / 公网 P2P / 自建中继）真实吞吐与空载/满载延迟，
+/// 区分「低延迟低带宽」受限链路并给出综合最优通道推荐。返回 `ChannelProbeReport` JSON（由 `nn_string_free` 释放）。
+///
+/// # Safety
+/// `rt`、`data_dir`、`host_id_hex`、`client_label` 必须为有效指针，`relay_url` 可为空指针。
+#[no_mangle]
+pub unsafe extern "C" fn nn_probe_channels_json(
+    rt: *mut NnRuntimeHandle,
+    data_dir: *const c_char,
+    host_id_hex: *const c_char,
+    relay_url: *const c_char,
+    client_label: *const c_char,
+    high_spec_target: std::ffi::c_int,
+) -> *mut c_char {
+    ffi_guard(ptr::null_mut(), || {
+        let Some(rt_handle) = (unsafe { rt.as_ref() }) else {
+            return ptr::null_mut();
+        };
+        let Some(dir_str) = cstr_to_string(data_dir) else {
+            return ptr::null_mut();
+        };
+        let Some(host_hex) = cstr_to_string(host_id_hex) else {
+            return ptr::null_mut();
+        };
+        let Ok(host_id) = host_hex.parse::<EndpointId>() else {
+            return ptr::null_mut();
+        };
+        let relay = cstr_to_string(relay_url).filter(|s| !s.trim().is_empty());
+        let label = cstr_to_string(client_label).unwrap_or_else(|| "nn-probe".into());
+        let dir = PathBuf::from(dir_str);
+        let Ok(identity) = DeviceIdentity::load_or_create(&dir) else {
+            return ptr::null_mut();
+        };
+        let Ok(mut trust) = TrustStore::load_or_default(&dir) else {
+            return ptr::null_mut();
+        };
+        let caps = CodecCapabilities {
+            h264_8bit: true,
+            hevc_8bit_main: true,
+            hevc_10bit_main10: true,
+            max_width: 3840,
+            max_height: 2160,
+            max_fps: if high_spec_target != 0 { 144 } else { 60 },
+            hevc_8bit_444: high_spec_target != 0,
+            hevc_10bit_444: high_spec_target != 0,
+            hdr10_pq: high_spec_target != 0,
+            max_bitrate_mbps: 500,
+            max_fps_444: 0,
+            max_fps_hdr10: 0,
+        };
+        let report = rt_handle.rt.block_on(crate::channel_probe::probe_channels_for_host(
+            &identity,
+            &trust,
+            host_id,
+            relay.as_deref(),
+            &label,
+            &caps,
+            high_spec_target != 0,
+        ));
+        // 将本轮实测可达的直连地址按评分降序提前写入 trust-store，淘汰失活的旧内网 IP 优先级
+        let mut verified_direct: Vec<(f64, std::net::SocketAddr)> = report
+            .channels
+            .iter()
+            .filter(|c| c.reachable && !c.is_relay)
+            .filter_map(|c| {
+                c.remote_addr
+                    .strip_prefix("ip:")
+                    .and_then(|s| s.parse::<std::net::SocketAddr>().ok())
+                    .map(|sock| (c.score, sock))
+            })
+            .collect();
+        verified_direct.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let ordered_addrs: Vec<std::net::SocketAddr> =
+            verified_direct.into_iter().map(|(_, s)| s).collect();
+        if !ordered_addrs.is_empty() && trust.refresh_known_host_addrs(host_id, &ordered_addrs, &[])
+        {
+            let _ = trust.save(&dir);
+        }
+        serde_json::to_string(&report)
+            .map(into_c_string)
+            .unwrap_or(ptr::null_mut())
+    })
 }
 
 /// # Safety
@@ -1533,7 +1926,16 @@ pub unsafe extern "C" fn nn_controller_disconnect(ctrl: *mut NnControllerHandle)
             return;
         }
         let mut c = unsafe { Box::from_raw(ctrl) };
+        // Detached stream tasks may still carry a copy of user_ctx. Drain callbacks
+        // before returning control of its lifetime to the C caller.
+        *c.callback_gate.write().unwrap() = false;
+        if let Some(t) = c.addr_refresh_task.take() {
+            t.abort();
+        }
         c.rx_task.abort();
+        c.rt.block_on(async {
+            c.session.lock().await.stop_video();
+        });
         if let Some(ep) = c.endpoint.take() {
             c.rt.block_on(ep.close());
         }
@@ -1858,6 +2260,8 @@ pub unsafe extern "C" fn nn_controller_set_stream_prefs(
             max_fps,
             max_bitrate_mbps,
             show_remote_cursor,
+            prefer_444: false,
+            prefer_hdr: false,
         };
         match c
             .rt
@@ -1866,6 +2270,61 @@ pub unsafe extern "C" fn nn_controller_set_stream_prefs(
             Ok(_) => 0,
             Err(_) => -2,
         }
+    })
+}
+
+/// # Safety
+/// The handle must remain live during this call. Free the returned JSON with nn_string_free.
+#[no_mangle]
+pub unsafe extern "C" fn nn_controller_video_status_v1(
+    ctrl: *mut NnControllerHandle,
+    window_epoch: u64,
+) -> *mut c_char {
+    ffi_guard(ptr::null_mut(), || {
+        let Some(c) = (unsafe { ctrl.as_ref() }) else {
+            return ptr::null_mut();
+        };
+        c.rt.block_on(async {
+            let session = c.session.lock().await;
+            let Some((limit, fps, geometry, broken)) = session.video_status(window_epoch) else {
+                return ptr::null_mut();
+            };
+            let confirmed = session.verifies_video_profile;
+            let color = session.video_color_snapshot(window_epoch);
+            let (color_space, chroma, sdr_white_nits, max_lum, cfg_gen, codec_code) = match color {
+                Some(c) => (
+                    if c.color_space == VideoColorSpace::Hdr10PqBt2020 {
+                        "hdr10_pq"
+                    } else {
+                        "sdr"
+                    },
+                    if c.codec.is_444() { "444" } else { "420" },
+                    c.sdr_white_nits,
+                    c.max_luminance_nits,
+                    c.codec_config_gen,
+                    c.codec as u8,
+                ),
+                None => ("sdr", "420", 203, 0, 0, 0),
+            };
+            into_c_string(
+                serde_json::json!({
+                    "negotiatedLimit": limit,
+                    "effectiveFps": confirmed.then_some(fps),
+                    "confirmed": confirmed,
+                    "peerMinor": session.peer_minor,
+                    "lastAccepted": session.last_preference_accepted,
+                    "geometry": geometry,
+                    "brokenThrough": broken,
+                    "colorSpace": color_space,
+                    "chroma": chroma,
+                    "sdrWhiteNits": sdr_white_nits,
+                    "maxLuminanceNits": max_lum,
+                    "codecConfigGen": cfg_gen,
+                    "codec": codec_code
+                })
+                .to_string(),
+            )
+        })
     })
 }
 
@@ -1987,5 +2446,446 @@ pub unsafe extern "C" fn nn_extract_sha256_for_file(
         parse_sha256sums_for_file(&sums, &fname)
             .map(into_c_string)
             .unwrap_or(ptr::null_mut())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn nn_video_trace_point(
+    stage: u8,
+    window: u64,
+    segment: u64,
+    sequence: u64,
+    value: u64,
+) {
+    use nn_video_trace::Stage;
+    let stage = match stage {
+        1 => Stage::Decoded,
+        2 => Stage::Presented,
+        3 => Stage::Render,
+        _ => return,
+    };
+    nn_video_trace::record(stage, window, segment, sequence, 0, value);
+}
+
+/// # Safety
+/// v2 Host 入口：保留 `udp_port`，对 `caps_json` 施加 4 KiB 严格校验，仅当 `video_v2_or_null` 完整提供确认回调时广播 `minor = 2`。
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn nn_host_start_v2(
+    rt: *mut NnRuntimeHandle,
+    data_dir: *const c_char,
+    policy_code: u8,
+    relay_url_or_null: *const c_char,
+    udp_port: u16,
+    caps_json: *const c_char,
+    callbacks: NnHostCallbacksC,
+    video_v2_or_null: *const NnHostVideoCallbacksV2,
+) -> *mut NnHostHandle {
+    ffi_guard(ptr::null_mut(), || {
+        let Some(rt_ref) = (unsafe { rt.as_ref() }) else {
+            return ptr::null_mut();
+        };
+        let Some(dir_str) = cstr_to_string(data_dir) else {
+            return ptr::null_mut();
+        };
+        let Some(policy) = parse_policy(policy_code, cstr_to_string(relay_url_or_null)) else {
+            return ptr::null_mut();
+        };
+        let Ok(mut caps) = parse_caps_json_bounded(caps_json) else {
+            return ptr::null_mut();
+        };
+        let video_v2 = unsafe { video_v2_or_null.as_ref() }.copied();
+        let confirmed_v2 = video_v2.as_ref().is_some_and(|v| v.is_complete());
+        if !confirmed_v2 {
+            // 未提供完整确认回调时强制降回保守能力（<= 60 fps，禁用 HDR / 4:4:4）
+            caps.max_fps = caps.max_fps.min(60);
+            caps.hevc_8bit_444 = false;
+            caps.hevc_10bit_444 = false;
+            caps.hdr10_pq = false;
+            caps.hevc_10bit_main10 = false;
+            caps.max_bitrate_mbps = caps.max_bitrate_mbps.min(80);
+        }
+
+        let dir = PathBuf::from(dir_str);
+        let Ok(identity) = DeviceIdentity::load_or_create(&dir) else {
+            return ptr::null_mut();
+        };
+        let Ok(trust) = TrustStore::load_or_default(&dir) else {
+            return ptr::null_mut();
+        };
+        let rt_arc = Arc::clone(&rt_ref.rt);
+        let Ok(ep) = rt_arc.block_on(NnEndpoint::bind_host(&identity, policy, udp_port)) else {
+            return ptr::null_mut();
+        };
+        let endpoint_id_str = ep.id().to_string();
+        let mut host_state = HostState::new(ep.id(), trust);
+        host_state.host_capabilities = caps;
+        let extra_cb = Arc::new(std::sync::Mutex::new(ExtraCallbacks::default()));
+        host_state.hooks = Some(Arc::new(CBridgeHostHooks {
+            cb: callbacks,
+            extra: Arc::clone(&extra_cb),
+            video_v2,
+        }));
+        host_state.trust_save_dir = Some(dir.clone());
+
+        let video_tx = host_state.video_sender();
+        let audio_tx = host_state.audio_sender();
+        let state = Arc::new(Mutex::new(host_state));
+        let ep_accept = ep.endpoint().clone();
+        let st_accept = Arc::clone(&state);
+        let save_dir = dir.clone();
+        let accept_task = rt_arc.spawn(async move {
+            while let Some(incoming) = ep_accept.accept().await {
+                let st = Arc::clone(&st_accept);
+                let d = save_dir.clone();
+                tokio::spawn(async move {
+                    if let Ok(conn) = incoming.await {
+                        if handle_host_connection(conn, Arc::clone(&st)).await.is_ok() {
+                            let snapshot = st.lock().await.trust.clone();
+                            let _ = snapshot.save(&d);
+                        }
+                    }
+                });
+            }
+        });
+
+        Box::into_raw(Box::new(NnHostHandle {
+            rt: rt_arc,
+            data_dir: dir,
+            endpoint: Some(ep),
+            endpoint_id_str,
+            state,
+            video_tx,
+            audio_tx,
+            extra_cb,
+            accept_task,
+        }))
+    })
+}
+
+/// # Safety
+/// Host 通知目标显示器 HDR 状态或 SDR 白点发生变更，由 `nn-core` 门控定向推送或热切。
+#[no_mangle]
+pub unsafe extern "C" fn nn_host_notify_display_color_change_v1(
+    host: *mut NnHostHandle,
+    scope_kind: u8,
+    target_id: u64,
+    hdr_active: bool,
+    sdr_white_nits: u16,
+    max_luminance_nits: u16,
+) -> i32 {
+    ffi_guard(-99, || {
+        let Some(h) = (unsafe { host.as_ref() }) else {
+            return -1;
+        };
+        let scope = match scope_kind {
+            NN_SCOPE_SINGLE_WINDOW => ShareScope::SingleWindow {
+                window_id: target_id,
+            },
+            NN_SCOPE_AUTHORIZED_APP => ShareScope::AuthorizedApp {
+                app_pid: target_id as u32,
+            },
+            NN_SCOPE_DISPLAY => ShareScope::Display {
+                display_id: target_id as u32,
+            },
+            _ => return -2,
+        };
+        let state = Arc::clone(&h.state);
+        let display = TargetDisplayState {
+            hdr_active,
+            sdr_white_nits,
+            max_luminance_nits,
+        };
+        h.rt.spawn(async move {
+            notify_display_color_change(&state, scope, display).await;
+        });
+        0
+    })
+}
+
+/// # Safety
+/// v2 票据连接入口：接受实测 `caps_json`（4 KiB 严格校验，非法直接失败关闭）。
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn nn_controller_connect_ticket_v2(
+    rt: *mut NnRuntimeHandle,
+    data_dir: *const c_char,
+    policy_code: u8,
+    relay_url_or_null: *const c_char,
+    ticket_str: *const c_char,
+    client_label: *const c_char,
+    caps_json: *const c_char,
+    callbacks: NnControllerCallbacksC,
+) -> *mut NnControllerHandle {
+    ffi_guard(ptr::null_mut(), || {
+        let Some(rt_ref) = (unsafe { rt.as_ref() }) else {
+            return ptr::null_mut();
+        };
+        let Some(dir_str) = cstr_to_string(data_dir) else {
+            return ptr::null_mut();
+        };
+        let Some(raw_ticket) = cstr_to_string(ticket_str) else {
+            return ptr::null_mut();
+        };
+        let Ok(caps) = parse_caps_json_bounded(caps_json) else {
+            return ptr::null_mut();
+        };
+        let label = cstr_to_string(client_label).unwrap_or_else(|| "macos-controller".into());
+        let Some(policy) = parse_policy(policy_code, cstr_to_string(relay_url_or_null)) else {
+            return ptr::null_mut();
+        };
+        let dir = PathBuf::from(dir_str);
+        let Ok(identity) = DeviceIdentity::load_or_create(&dir) else {
+            return ptr::null_mut();
+        };
+        let Ok(mut trust) = TrustStore::load_or_default(&dir) else {
+            return ptr::null_mut();
+        };
+        let Ok(ticket) = PairingTicket::decode(&raw_ticket) else {
+            return ptr::null_mut();
+        };
+
+        let rt_arc = Arc::clone(&rt_ref.rt);
+        let res = rt_arc.block_on(async {
+            let ep = NnEndpoint::bind(&identity, policy)
+                .await?
+                .with_decoder(caps);
+            let session = ControllerSession::connect_with_ticket(
+                &ep,
+                &ticket,
+                label,
+                PermissionMask::FULL_CONTROL,
+            )
+            .await?;
+            Ok::<_, crate::NnError>((ep, session))
+        });
+
+        let Ok((ep, session)) = res else {
+            return ptr::null_mut();
+        };
+        let paired_host_id = ticket.host_endpoint_id().ok();
+        if let Some(host_id) = paired_host_id {
+            trust.upsert_known_host(
+                host_id,
+                format!("Host {}", &host_id.to_string()[..8]),
+                ticket.direct_addrs,
+                ticket.relay_urls,
+            );
+            let observed_direct = session.observed_direct_addrs();
+            let observed_relays = session.observed_relay_urls();
+            trust.refresh_known_host_addrs(host_id, &observed_direct, &observed_relays);
+            let _ = trust.save(&dir);
+        }
+
+        let session_epoch = session.session_epoch;
+        let fast_input = {
+            let _enter = rt_arc.enter();
+            session.create_fast_input_sender()
+        };
+        let extra_cb = Arc::new(std::sync::Mutex::new(ExtraCallbacks::default()));
+        let session = Arc::new(Mutex::new(session));
+        let callback_gate = Arc::new(std::sync::RwLock::new(true));
+        let rx_task = spawn_controller_uni_rx(
+            &rt_arc,
+            &session,
+            callback_gate.clone(),
+            SendControllerCb(callbacks),
+            Arc::clone(&extra_cb),
+        );
+        let addr_refresh_task = paired_host_id.map(|hid| {
+            spawn_post_connect_addr_refresh(&rt_arc, dir, hid, Arc::clone(&session))
+        });
+
+        Box::into_raw(Box::new(NnControllerHandle {
+            rt: rt_arc,
+            endpoint: Some(ep),
+            session,
+            callback_gate,
+            fast_input,
+            session_epoch,
+            extra_cb,
+            rx_task,
+            addr_refresh_task,
+        }))
+    })
+}
+
+/// # Safety
+/// v2 免票据持久化重连入口：接受实测 `caps_json`（4 KiB 严格校验，非法直接失败关闭）。
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn nn_controller_connect_persisted_v2(
+    rt: *mut NnRuntimeHandle,
+    data_dir: *const c_char,
+    policy_code: u8,
+    relay_url_or_null: *const c_char,
+    host_endpoint_id: *const c_char,
+    client_label: *const c_char,
+    caps_json: *const c_char,
+    callbacks: NnControllerCallbacksC,
+) -> *mut NnControllerHandle {
+    ffi_guard(ptr::null_mut(), || {
+        let Some(rt_ref) = (unsafe { rt.as_ref() }) else {
+            return ptr::null_mut();
+        };
+        let Some(dir_str) = cstr_to_string(data_dir) else {
+            return ptr::null_mut();
+        };
+        let Some(host_str) = cstr_to_string(host_endpoint_id) else {
+            return ptr::null_mut();
+        };
+        let Ok(host_id) = host_str.parse::<EndpointId>() else {
+            return ptr::null_mut();
+        };
+        let Ok(caps) = parse_caps_json_bounded(caps_json) else {
+            return ptr::null_mut();
+        };
+        let label = cstr_to_string(client_label).unwrap_or_else(|| "macos-controller".into());
+        let relay_opt = cstr_to_string(relay_url_or_null);
+        let Some(policy) = parse_policy(policy_code, relay_opt.clone()) else {
+            return ptr::null_mut();
+        };
+        let dir = PathBuf::from(dir_str);
+        let Ok(identity) = DeviceIdentity::load_or_create(&dir) else {
+            return ptr::null_mut();
+        };
+        let Ok(trust) = TrustStore::load_or_default(&dir) else {
+            return ptr::null_mut();
+        };
+        let Some(known) = trust.get_known_host(&host_id) else {
+            return ptr::null_mut();
+        };
+
+        let mut target = EndpointAddr::new(host_id);
+        for a in &known.direct_addrs {
+            target = target.with_ip_addr(*a);
+        }
+        for r in &known.relay_urls {
+            if let Ok(u) = r.parse() {
+                target = target.with_relay_url(u);
+            }
+        }
+        if let Some(extra_relay) = relay_opt {
+            if let Ok(u) = extra_relay.parse() {
+                target = target.with_relay_url(u);
+            }
+        }
+
+        let rt_arc = Arc::clone(&rt_ref.rt);
+        let res = rt_arc.block_on(async {
+            let ep = NnEndpoint::bind(&identity, policy)
+                .await?
+                .with_decoder(caps);
+            let session = ControllerSession::connect_persisted(
+                &ep,
+                &target,
+                label,
+                PermissionMask::FULL_CONTROL,
+            )
+            .await?;
+            Ok::<_, crate::NnError>((ep, session))
+        });
+
+        let Ok((ep, session)) = res else {
+            return ptr::null_mut();
+        };
+        let observed_direct = session.observed_direct_addrs();
+        let observed_relays = session.observed_relay_urls();
+        persist_observed_host_addrs(&dir, host_id, &observed_direct, &observed_relays);
+
+        let session_epoch = session.session_epoch;
+        let fast_input = {
+            let _enter = rt_arc.enter();
+            session.create_fast_input_sender()
+        };
+        let extra_cb = Arc::new(std::sync::Mutex::new(ExtraCallbacks::default()));
+        let session = Arc::new(Mutex::new(session));
+        let callback_gate = Arc::new(std::sync::RwLock::new(true));
+        let rx_task = spawn_controller_uni_rx(
+            &rt_arc,
+            &session,
+            callback_gate.clone(),
+            SendControllerCb(callbacks),
+            Arc::clone(&extra_cb),
+        );
+        let addr_refresh_task = Some(spawn_post_connect_addr_refresh(
+            &rt_arc,
+            dir,
+            host_id,
+            Arc::clone(&session),
+        ));
+
+        Box::into_raw(Box::new(NnControllerHandle {
+            rt: rt_arc,
+            endpoint: Some(ep),
+            session,
+            callback_gate,
+            fast_input,
+            session_epoch,
+            extra_cb,
+            rx_task,
+            addr_refresh_task,
+        }))
+    })
+}
+
+/// # Safety
+/// v2 流媒体偏好热切入口（支持 144 fps、500 Mbps、prefer_444、prefer_hdr）。
+#[no_mangle]
+pub unsafe extern "C" fn nn_controller_set_stream_prefs_v2(
+    ctrl: *mut NnControllerHandle,
+    max_fps: u32,
+    max_bitrate_mbps: u32,
+    show_remote_cursor: bool,
+    prefer_444: bool,
+    prefer_hdr: bool,
+) -> i32 {
+    ffi_guard(-99, || {
+        let Some(c) = (unsafe { ctrl.as_ref() }) else {
+            return -1;
+        };
+        let prefs = StreamPreferences {
+            max_fps,
+            max_bitrate_mbps,
+            show_remote_cursor,
+            prefer_444,
+            prefer_hdr,
+        };
+        match c
+            .rt
+            .block_on(async { c.session.lock().await.set_stream_preferences(prefs).await })
+        {
+            Ok(_) => 0,
+            Err(_) => -2,
+        }
+    })
+}
+
+/// # Safety
+/// RD-056: 按 VIEW 权限上报当前活跃 window_epoch / codec_config_gen 连续异步硬解失败以触发排除降级。
+#[no_mangle]
+pub unsafe extern "C" fn nn_controller_report_decode_failure_v1(
+    ctrl: *mut NnControllerHandle,
+    window_epoch: u64,
+    failed_codec_config_gen: u32,
+    failed_codec: u8,
+) -> i32 {
+    ffi_guard(-99, || {
+        let Some(c) = (unsafe { ctrl.as_ref() }) else {
+            return -1;
+        };
+        let Ok(codec) = VideoCodec::from_u8(failed_codec) else {
+            return -2;
+        };
+        match c.rt.block_on(async {
+            c.session
+                .lock()
+                .await
+                .report_decode_failure(window_epoch, failed_codec_config_gen, codec)
+                .await
+        }) {
+            Ok(()) => 0,
+            Err(_) => -3,
+        }
     })
 }

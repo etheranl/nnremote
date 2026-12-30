@@ -19,8 +19,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/etheranl/nnremote/releases/latest"><img src="https://img.shields.io/badge/Version-v0.1.1-38BDF8?style=flat-square" alt="Version" /></a>
-  <a href="../CHANGELOG.md"><img src="https://img.shields.io/badge/Changelog-v0.1.1-34D399?style=flat-square" alt="Changelog" /></a>
+  <a href="https://github.com/etheranl/nnremote/releases/latest"><img src="https://img.shields.io/badge/Version-v0.2.0-38BDF8?style=flat-square" alt="Version" /></a>
+  <a href="../CHANGELOG.md"><img src="https://img.shields.io/badge/Changelog-v0.2.0-34D399?style=flat-square" alt="Changelog" /></a>
   <img src="https://img.shields.io/badge/Plateformes-macOS%20%7C%20Win%20%7C%20iOS%20%7C%20Android%20%7C%20Web-6366F1?style=flat-square" alt="Plateformes" />
   <a href="../LICENSE-MIT"><img src="https://img.shields.io/badge/Licence-MIT%20%2F%20Apache--2.0-94A3B8?style=flat-square" alt="Licence" /></a>
 </p>
@@ -80,7 +80,7 @@ La plupart des logiciels de bureau à distance imposent un compromis frustrant :
 | **Isolation LAN / Tailscale** | **✅ Fail-closed** | 🟡 Manuel | ❌ Non | 🟡 LAN seul |
 | **Résilience Wi-Fi (0-RTT)** | **✅ SIMD RS-FEC** | 🟡 Baisse FPS | ✅ Propriétaire | 🟡 Basique LAN |
 | **QR sans compte** | **✅ QR unique** | 🟡 ID + mot de passe | ❌ Compte requis | 🟡 Code PIN |
-| **Poids du téléchargement** | [Taille des fichiers](https://github.com/etheranl/nnremote/releases/tag/v0.1.1) | 🟡 ~30 Mo (Flutter) | 🟡 ~113 Mo | 🟡 ~75 Mo (Qt) |
+| **Poids du téléchargement** | [Taille des fichiers](https://github.com/etheranl/nnremote/releases/tag/v0.2.0) | 🟡 ~30 Mo (Flutter) | 🟡 ~113 Mo | 🟡 ~75 Mo (Qt) |
 | **Navigateur sans install** | **✅ WebRTC** | 🟡 Config requise | ❌ App requise | ❌ App requise |
 
 ---
@@ -120,23 +120,23 @@ Tous les chiffres proviennent directement du binaire release (`nn-cli`) et sont 
 
 ---
 
-## Télécharger (`v0.1.1`)
+## Télécharger (`v0.2.0`)
 
-[Tous les fichiers v0.1.1](https://github.com/etheranl/nnremote/releases/tag/v0.1.1) et [notes de version](../CHANGELOG.md).
+[Tous les fichiers v0.2.0](https://github.com/etheranl/nnremote/releases/tag/v0.2.0) et [notes de version](../CHANGELOG.md).
 
 | Plateforme | Fichier | Prérequis |
 | --- | --- | --- |
-| **macOS** | [`NNRemote-v0.1.1-macos-arm64.dmg`](https://github.com/etheranl/nnremote/releases/download/v0.1.1/NNRemote-v0.1.1-macos-arm64.dmg) / [`.zip`](https://github.com/etheranl/nnremote/releases/download/v0.1.1/NNRemote-v0.1.1-macos-arm64.zip) | Apple Silicon, macOS 14+ |
-| **Windows (Installeur)** | [`NNRemote-v0.1.1-windows-x64-setup.exe`](https://github.com/etheranl/nnremote/releases/download/v0.1.1/NNRemote-v0.1.1-windows-x64-setup.exe) | Windows 10 2004+ / 11 (x64) + service UAC |
-| **Windows (Portable)** | [`NNRemote-v0.1.1-windows-x64.exe`](https://github.com/etheranl/nnremote/releases/download/v0.1.1/NNRemote-v0.1.1-windows-x64.exe) / [`.zip`](https://github.com/etheranl/nnremote/releases/download/v0.1.1/NNRemote-v0.1.1-windows-x64.zip) | Exécutable autonome sans installation |
-| **Android** | [`NNRemote-v0.1.1-android-universal.apk`](https://github.com/etheranl/nnremote/releases/download/v0.1.1/NNRemote-v0.1.1-android-universal.apk) | Android 8.0+ (`arm64-v8a` &amp; `x86_64`) |
-| **Web / Linux &amp; macOS** | [`nn-web-v0.1.1-linux-x64.tar.gz`](https://github.com/etheranl/nnremote/releases/download/v0.1.1/nn-web-v0.1.1-linux-x64.tar.gz) / [`macos-arm64`](https://github.com/etheranl/nnremote/releases/download/v0.1.1/nn-web-v0.1.1-macos-arm64.tar.gz) | Passerelle navigateur WebRTC |
-| **Empreintes** | [`SHA256SUMS.txt`](https://github.com/etheranl/nnremote/releases/download/v0.1.1/SHA256SUMS.txt) | `sha256sum -c SHA256SUMS.txt` |
+| **macOS** | [`NNRemote-v0.2.0-macos-arm64.dmg`](https://github.com/etheranl/nnremote/releases/download/v0.2.0/NNRemote-v0.2.0-macos-arm64.dmg) / [`.zip`](https://github.com/etheranl/nnremote/releases/download/v0.2.0/NNRemote-v0.2.0-macos-arm64.zip) | Apple Silicon, macOS 14+ |
+| **Windows (Installeur)** | [`NNRemote-v0.2.0-windows-x64-setup.exe`](https://github.com/etheranl/nnremote/releases/download/v0.2.0/NNRemote-v0.2.0-windows-x64-setup.exe) | Windows 10 2004+ / 11 (x64) + service UAC |
+| **Windows (Portable)** | [`NNRemote-v0.2.0-windows-x64.exe`](https://github.com/etheranl/nnremote/releases/download/v0.2.0/NNRemote-v0.2.0-windows-x64.exe) / [`.zip`](https://github.com/etheranl/nnremote/releases/download/v0.2.0/NNRemote-v0.2.0-windows-x64.zip) | Exécutable autonome sans installation |
+| **Android** | [`NNRemote-v0.2.0-android-universal.apk`](https://github.com/etheranl/nnremote/releases/download/v0.2.0/NNRemote-v0.2.0-android-universal.apk) | Android 8.0+ (`arm64-v8a` &amp; `x86_64`) |
+| **Web / Linux &amp; macOS** | [`nn-web-v0.2.0-linux-x64.tar.gz`](https://github.com/etheranl/nnremote/releases/download/v0.2.0/nn-web-v0.2.0-linux-x64.tar.gz) / [`macos-arm64`](https://github.com/etheranl/nnremote/releases/download/v0.2.0/nn-web-v0.2.0-macos-arm64.tar.gz) | Passerelle navigateur WebRTC |
+| **Empreintes** | [`SHA256SUMS.txt`](https://github.com/etheranl/nnremote/releases/download/v0.2.0/SHA256SUMS.txt) | `sha256sum -c SHA256SUMS.txt` |
 
 Sous **Windows**, consultez la version et le commit dans **Paramètres → Mises à jour**.
 
 > [!IMPORTANT]
-> **Android v0.1.0** utilise une clé temporaire. La désinstallation efface les données locales. Notez vos réglages et assurez-vous de pouvoir refaire le jumelage. Désinstallez l’ancienne version, installez la v0.1.1 et jumelez à nouveau vos appareils.
+> **Android v0.1.0** utilise une clé temporaire. La désinstallation efface les données locales. Notez vos réglages et assurez-vous de pouvoir refaire le jumelage. Désinstallez l’ancienne version, installez la v0.2.0 et jumelez à nouveau vos appareils.
 
 ---
 

@@ -544,8 +544,8 @@ struct InFlightFecFrame {
 #[derive(Debug)]
 pub struct FecFrameReassembler {
     max_inflight: usize,
-    frames: HashMap<(u64, u64), InFlightFecFrame>,
-    order: VecDeque<(u64, u64)>,
+    frames: HashMap<(u64, u64, u64), InFlightFecFrame>,
+    order: VecDeque<(u64, u64, u64)>,
     pub recovered_frames: u64,
     pub recovered_with_parity: u64,
 }
@@ -581,7 +581,7 @@ impl FecFrameReassembler {
     pub fn push_datagram(&mut self, raw: &[u8]) -> Result<Option<(FecShardHeader, Bytes)>> {
         let hdr = FecShardHeader::decode(raw)?;
         let shard_body = &raw[FecShardHeader::WIRE_LEN..];
-        let key = (hdr.window_epoch, hdr.frame_seq);
+        let key = (hdr.window_epoch, hdr.segment_id, hdr.frame_seq);
         let k = hdr.data_shards as usize;
         let m = hdr.parity_shards as usize;
 
@@ -606,6 +606,21 @@ impl FecFrameReassembler {
         let entry = self.frames.get_mut(&key).unwrap();
         if entry.completed {
             return Ok(None);
+        }
+        let expected = FecShardHeader {
+            shard_index: hdr.shard_index,
+            ..entry.hdr
+        };
+        if expected != hdr
+            || shard_body.is_empty()
+            || entry
+                .shards
+                .iter()
+                .flatten()
+                .next()
+                .is_some_and(|s| s.len() != shard_body.len())
+        {
+            return Err(NnError::Protocol("同一帧的纠错分片元数据不一致".into()));
         }
         let idx = hdr.shard_index as usize;
         if idx >= entry.shards.len() {
@@ -706,6 +721,18 @@ mod tests {
             payload: payload.clone(),
         };
         let dgrams = encode_au_to_fec_datagrams(&au, 25).unwrap();
+        // A reused frame number in another segment must not complete this assembly.
+        let mut isolated = FecFrameReassembler::default();
+        assert!(isolated.push_datagram(&dgrams[0]).unwrap().is_none());
+        let mut changed = dgrams[1].to_vec();
+        let mut h = FecShardHeader::decode(&changed).unwrap();
+        h.codec_config_gen += 1;
+        changed[..FecShardHeader::WIRE_LEN].copy_from_slice(&h.encode());
+        assert!(isolated.push_datagram(&changed).is_err());
+        h.segment_id += 1;
+        changed[..FecShardHeader::WIRE_LEN].copy_from_slice(&h.encode());
+        assert!(isolated.push_datagram(&changed).unwrap().is_none());
+        assert_eq!(isolated.frames.len(), 2);
         let mut rx = FecFrameReassembler::default();
         let mut got = None;
         // 丢掉第 0、1、2 三个连续突发包
